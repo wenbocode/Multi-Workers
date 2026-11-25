@@ -521,6 +521,36 @@ def _decode_wire(data: bytes) -> tuple[str, str, bool]:
         return data.decode("latin-1"), "latin-1", True
 
 
+def _cut_at_utf8_boundary(data: bytes) -> bytes:
+    """Drop only the trailing UTF-8 sequence that a read cap split.
+
+    A JSON body longer than the read window used to fail the strict decode as
+    soon as the cut landed inside one multibyte character, which turned the
+    whole stored capture into a latin-1 byte view. The incomplete tail is at
+    most 3 bytes; removing it lets ``_decode_wire`` decide. Nothing is decoded
+    or replaced here, and a body that is not UTF-8 elsewhere still takes the
+    latin-1 view. Callers apply this to a cut head only, never to a whole body.
+    """
+    for back in range(1, 4):
+        if back > len(data):
+            return data
+        lead = data[-back]
+        if lead & 0xC0 == 0x80:
+            continue  # continuation byte: the lead byte is further back
+        if lead < 0x80:
+            width = 1
+        elif 0xC2 <= lead <= 0xDF:
+            width = 2
+        elif 0xE0 <= lead <= 0xEF:
+            width = 3
+        elif 0xF0 <= lead <= 0xF4:
+            width = 4
+        else:
+            return data  # not a UTF-8 lead byte: leave the strict decode to refuse
+        return data if back >= width else data[:-back]
+    return data
+
+
 def _trim_to_bytes(text: str, encoding: str, cap: int) -> tuple[str, bytes, bool]:
     data = text.encode(encoding)
     if len(data) <= cap:
@@ -682,6 +712,8 @@ class WireScope:
         head_cap = self.segment_cap + self.read_window
         read_capped = wire_len > head_cap
         head = data[:head_cap]
+        if read_capped:
+            head = _cut_at_utf8_boundary(head)
         text, encoding, decode_errors = _decode_wire(head)
 
         if self.redact is None:

@@ -81,6 +81,27 @@ def revision(payload, field):
     return decision_drafts.digest([field in payload, value])
 
 
+def check_only_of(payload):
+    """``check_only`` as a boolean, or ``None`` when the value is not one.
+
+    Tool callers have sent the flag as the words ``"true"`` / ``"false"``; the
+    two word forms and ``null`` (absent, like the other optional fields) mean
+    the same as the JSON boolean. Numbers, arrays and other strings stay invalid.
+    """
+    value = payload.get("check_only")
+    if value is None:
+        return False
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        word = value.strip().lower()
+        if word == "true":
+            return True
+        if word == "false":
+            return False
+    return None
+
+
 def repair(path, state, identity, payload, field, instruction):
     issue = state.get("issue")
     if issue is None or ORDER[field] > ORDER[issue["field"]]:
@@ -146,8 +167,8 @@ def operate(root, store, key, payload, authorized):
                      instruction=FIX["event_id"])
     identity.setdefault("event_id", ledger._stable_event_id("receipt", key, decision_id, stage))
     scope = decision_drafts.digest([key, decision_id, stage])
-    check = payload.get("check_only", False)
-    if not isinstance(check, bool):
+    check = check_only_of(payload)
+    if check is None:
         return reply(identity, "refused", action="repair-receipt", field="check_only", code="invalid-field",
                      instruction=FIX["check_only"])
     if not authorized():

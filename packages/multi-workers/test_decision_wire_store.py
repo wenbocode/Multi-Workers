@@ -502,6 +502,76 @@ def test_capture_scrubs_a_secret_split_at_the_read_boundary(tmp_path, redactor):
     assert SECRET_B[:8] not in cap.text.encode(cap.encoding)
 
 
+@pytest.mark.parametrize("partial", [1, 2, 3])
+def test_capture_read_cut_inside_a_multibyte_char_stays_utf8(tmp_path, redactor, partial):
+    # A 4-byte character: the read cap lands 1, 2 or 3 bytes into the 16th one.
+    scope = wire.WireScope(
+        sink=tmp_path / "wire.jsonl", project_id="p", redact=redactor, segment_cap=60, read_window=partial
+    )
+    raw = "\U0001f600".encode() * 50
+    cap = scope.capture(raw)
+    assert cap.read_capped is True
+    # The cut head now fits the segment cap exactly: no segment trim, but the
+    # body continues, so the capture is still not byte-exact.
+    assert cap.byte_exact is False
+    assert cap.encoding == "utf-8"
+    assert cap.decode_errors is False
+    stored = cap.text.encode("utf-8")
+    assert stored == raw[: len(stored)] == "\U0001f600".encode() * 15
+    assert cap.stored_len == len(stored)
+    assert cap.captured_redacted_sha256 == hashlib.sha256(stored).hexdigest()
+    assert cap.wire_len == len(raw)
+
+
+@pytest.mark.parametrize(
+    "lead", ["\u4e2d", "\u00e9", "\U0001f600"], ids=["cjk-3-byte", "latin-1-supplement-2-byte", "emoji-4-byte"]
+)
+def test_capture_read_cut_on_a_character_boundary_keeps_every_byte(tmp_path, redactor, lead):
+    width = len(lead.encode("utf-8"))
+    scope = wire.WireScope(
+        sink=tmp_path / "wire.jsonl", project_id="p", redact=redactor, segment_cap=60, read_window=width
+    )
+    raw = lead.encode("utf-8") * 200
+    cap = scope.capture(raw)
+    assert cap.read_capped is True
+    assert cap.encoding == "utf-8"
+    assert cap.decode_errors is False
+    assert cap.text.encode("utf-8") == lead.encode("utf-8") * (60 // width)
+
+
+def test_cjk_request_body_over_the_read_window_stays_utf8_at_default_caps(tmp_path, redactor):
+    # The pilot shape: a dp-QG request body of 78,096 B whose 28,672 B read cut
+    # landed inside one character and turned the whole capture into latin-1.
+    scope = wire.WireScope(sink=tmp_path / "wire.jsonl", project_id="p", redact=redactor)
+    head_cap = scope.segment_cap + scope.read_window
+    prefix = '{"material":{"review_findings":"'.encode("utf-8")
+    raw = prefix + "\u4e2d".encode("utf-8") * 30000 + b'"}}'
+    cap = scope.capture(raw)
+    assert len(raw) > head_cap
+    assert (head_cap - len(prefix)) % 3 != 0  # the cut really splits a character
+    assert cap.read_capped is True and cap.truncated is True
+    assert cap.encoding == "utf-8"
+    assert cap.decode_errors is False
+    stored = cap.text.encode("utf-8")
+    assert stored == raw[: len(stored)]
+    assert scope.segment_cap - len(stored) < 3
+    assert cap.stored_len == len(stored)
+
+
+@pytest.mark.parametrize("tail", [b"\xff\xfe", b"\xc3\x28", b"\xf8\x80\x80\x80"])
+def test_capture_stays_a_latin1_view_when_the_body_is_not_utf8_elsewhere(tmp_path, redactor, tail):
+    scope = wire.WireScope(
+        sink=tmp_path / "wire.jsonl", project_id="p", redact=redactor, segment_cap=64, read_window=10
+    )
+    raw = b'{"note":"' + tail + "\u4e2d".encode("utf-8") * 60
+    cap = scope.capture(raw)
+    assert cap.read_capped is True
+    assert cap.encoding == "latin-1"
+    assert cap.decode_errors is True
+    assert cap.text.encode("latin-1") == raw[: cap.stored_len]
+    assert cap.stored_len == 64
+
+
 def test_capture_of_none_is_not_recorded(scope):
     assert scope.capture(None) is None
     row = wire.attempt_start_event(scope, wire.new_call(), request=None, url_path="/x")

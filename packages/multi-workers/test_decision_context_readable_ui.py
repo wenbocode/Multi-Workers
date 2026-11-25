@@ -500,6 +500,7 @@ function captureBlocks() {
       capture: block.getAttribute("data-capture"),
       attempt: block.getAttribute("data-attempt"),
       format: block.getAttribute("data-format"),
+      encoding: block.getAttribute("data-encoding"),
       status: block.getAttribute("data-status"),
       statusText: nodeTextOf(findFirst(block, '[data-testid="capture-status"]')),
       text: pre ? pre.textContent : null,
@@ -1648,6 +1649,136 @@ def test_request_and_response_show_formatted_text_and_copy_the_raw_capture(tmp_p
         if block["capture"] == "response" and block["attempt"] == "0"
     ][0]
     assert "已复制" in (copy_status or ""), copy_status
+
+
+CJK_BODY = json.dumps(
+    {"material": {"review_findings": "F-001 数据契约缺少空值语义，补齐后重验。"}},
+    ensure_ascii=False,
+).encode("utf-8")
+
+
+def _latin1_copy(body: bytes, cap: int | None = None) -> dict:
+    """What the wire store kept before its read cut respected UTF-8 boundaries."""
+    kept = body if cap is None else body[:cap]
+    return _capture_copy(
+        kept.decode("latin-1"),
+        encoding="latin-1",
+        decode_errors=True,
+        byte_exact=cap is None,
+        wire_len=len(body),
+        stored_len=len(kept),
+        truncated=cap is not None,
+        read_capped=cap is not None,
+        captured_redacted_sha256=hashlib.sha256(kept).hexdigest(),
+    )
+
+
+def _replace_request_capture(node, matches, replacement: dict) -> bool:
+    """Swap the first stored request capture ``matches(copy)`` accepts (any depth)."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key == "request" and isinstance(value, dict) and matches(value):
+                node[key] = replacement
+                return True
+            if _replace_request_capture(value, matches, replacement):
+                return True
+    elif isinstance(node, list):
+        for item in node:
+            if _replace_request_capture(item, matches, replacement):
+                return True
+    return False
+
+
+def _is_plain_state_copy(copy: dict) -> bool:
+    try:
+        return json.loads(copy.get("text") or "") == {"state": {"a": 1}}
+    except ValueError:
+        return False
+
+
+def _assert_latin1_view(result: dict, snapshot: str, copied: str, stored: dict, cap: int | None) -> None:
+    view = next(block for block in _snapshot(result, snapshot)["captures"] if block["capture"] == "request")
+    assert view["encoding"] == "latin-1"
+    assert "latin-1 字节视图，按 UTF-8 还原显示" in (view["statusText"] or "")
+    text = view["text"] or ""
+    assert "数据契约缺少空值语义" in text, text
+    assert "\u00e5" not in text and "\u00e4" not in text, "no latin-1 mojibake in the view"
+    if cap is None:
+        assert view["format"] == "json"
+        assert json.loads(text)["material"]["review_findings"] == "F-001 数据契约缺少空值语义，补齐后重验。"
+        assert view["status"] == "complete"
+    else:
+        assert view["status"] == "truncated"
+        assert "截断" in (view["statusText"] or "")
+        # Only the character the storage cut itself may be unreadable.
+        assert text.count("\ufffd") <= 1, text[-12:]
+    # The copy is the stored string, character for character, never the restored view.
+    assert _snapshot(result, copied)["clipboard"] == [stored["text"]]
+
+
+@pytest.mark.parametrize("cap", [None, 120], ids=["complete", "truncated"])
+def test_dag_request_latin1_byte_view_is_shown_as_utf8_and_copied_as_stored(tmp_path, cap):
+    payloads = _published_payloads()
+    alpha = payloads["alpha"]
+    detail = _published_v2_detail(payloads["detailByOpaque"][alpha]["body"]["data"])
+    stored = _latin1_copy(CJK_BODY, cap=cap)
+    request = next(node for node in detail["body"]["data"]["workbench"]["nodes"] if node["id"] == "request")
+    request["detail"]["attempts"][0]["request"] = stored
+    request["detail"]["attempts"][0]["capture_status"] = "ok" if cap is None else "partial"
+    scenario = {
+        "hash": "#boot=dom-boot-code",
+        "bootstrap": wb._bootstrap(payloads["token"]),
+        "history": payloads["default"],
+        "detailByOpaque": {alpha: detail},
+        "steps": [
+            {
+                "type": "click",
+                "target": '[data-testid="record-dag-open"][data-opaque="' + alpha + '"]',
+            },
+            {"type": "click", "target": '[data-testid="dag-node"][data-node-id="request"]', "snapshot": "request"},
+            {
+                "type": "click",
+                "target": '[data-testid="capture-copy"][data-scope="dag"][data-capture="request"][data-attempt="0"]',
+                "snapshot": "copied-request",
+            },
+        ],
+    }
+    result = _run_dom(tmp_path, scenario)
+
+    _assert_latin1_view(result, "request", "copied-request", stored, cap)
+
+
+def test_log_detail_latin1_byte_view_is_shown_as_utf8_and_copied_as_stored(tmp_path):
+    payload = _log_detail_with_real_captures(tmp_path)
+    stored = _latin1_copy(CJK_BODY)
+    assert _replace_request_capture(payload["gamma"]["body"], _is_plain_state_copy, stored)
+    scenario = {
+        "hash": "#boot=dom-boot-code",
+        "bootstrap": {"status": 200, "body": _envelope({"page_token": payload["token"]})},
+        "history": payload["gammaList"],
+        "historyByFilterKey": {"mw-gamma": payload["gammaList"], "mw-alpha": payload["alphaList"]},
+        "detailByOpaque": {
+            payload["gammaOpaque"]: payload["gamma"],
+            payload["alphaOpaque"]: payload["alpha"],
+        },
+        "steps": [
+            {"type": "setValue", "target": "#filter-key", "value": "mw-gamma"},
+            {"type": "click", "target": "#filter-apply"},
+            {
+                "type": "click",
+                "target": '[data-testid="record-open"][data-opaque="' + payload["gammaOpaque"] + '"]',
+                "snapshot": "gamma-log",
+            },
+            {
+                "type": "click",
+                "target": '[data-testid="capture-copy"][data-scope="log"][data-capture="request"]',
+                "snapshot": "copied-request",
+            },
+        ],
+    }
+    result = _run_dom(tmp_path, scenario)
+
+    _assert_latin1_view(result, "gamma-log", "copied-request", stored, None)
 
 
 def test_log_detail_defaults_to_time_task_role_captures_receipt_and_errors(tmp_path):

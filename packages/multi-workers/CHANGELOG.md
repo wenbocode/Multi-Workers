@@ -209,6 +209,12 @@
 
 ### Fixed
 
+- `decision_receipt` reads `check_only` from `"true"` / `"false"` (case- and whitespace-insensitive) and `null` like the JSON boolean, so a word-form flag no longer bounces off the ledger with `invalid-field`. Other values are still refused.
+
+- Wire captures whose read cap splits a multibyte UTF-8 character are stored as UTF-8 instead of a whole-text latin-1 byte view. Only the incomplete trailing sequence (at most 3 bytes) is dropped before the strict decode; bodies that are not UTF-8 elsewhere keep the lossless latin-1 view.
+
+- The decision dashboard shows stored `latin-1` captures decoded as UTF-8 and marks them as byte views. The stored text, its hash and the raw copy are unchanged.
+
 - Prepared quality decisions accept an explicit empty finding map, derive remaining findings from the selected IDs, and bind current criteria separately from historical mentions. Contract freezing and decision preparation both parse multi-layer verification entries.
 
 - Fixed runtime code identity scans descending into excluded `.tmp`, `test`, `dist` and `__pycache__` directories, avoiding large framework-cache walks during service startup and stale-code checks.

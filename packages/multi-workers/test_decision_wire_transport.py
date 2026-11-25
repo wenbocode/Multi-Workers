@@ -267,6 +267,30 @@ def test_non_utf8_response_is_captured_losslessly_before_decode(
     assert response["byte_exact"] is False
 
 
+def test_cjk_request_over_the_read_window_is_captured_as_utf8(
+    server: _Server, tmp_path: pathlib.Path
+) -> None:
+    server.push({"body": _ok_body()})
+    scope = _scope(tmp_path, redactor=wire.SubstringRedactor([SECRET]))
+    # 64 + 10 = 74 bytes splits the 3-byte characters the client sends raw.
+    scope.segment_cap = 64
+    scope.read_window = 10
+    client = _client(_cfg(server), scope)
+
+    result = client.decide({"note": "\u4e2d" * 200}, QUESTIONS)
+
+    assert result["available"] is True
+    received = server.requests[0]
+    request = _kind(_rows(scope.sink), "attempt-start")[0]["request"]
+    assert len(received["body"]) > scope.segment_cap + scope.read_window
+    assert request["read_capped"] is True
+    assert request["encoding"] == "utf-8"
+    assert request["decode_errors"] is False
+    stored = request["text"].encode("utf-8")
+    assert stored == received["body"][: len(stored)]
+    assert request["stored_len"] == len(stored)
+
+
 # ── credential safety set ──────────────────────────────────────────────────
 
 

@@ -148,6 +148,8 @@
 
 ### Fixed
 
+- The PM `decision_receipt` tool declares `check_only` as a boolean, so callers send a boolean instead of the word form the ledger refused.
+
 - MW PM now reuses persisted independent review evidence when closing a task after a handoff. Done still checks the current evidence and required approvals.
 
 - Fixed unbounded memory growth when a shell command contains multiple PowerShell here-strings. Write-surface scanning now searches for each closing marker after its opener.

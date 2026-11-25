@@ -616,6 +616,54 @@
     }
   }
 
+  // A stored capture keeps its bytes (decision_wire): `encoding: "latin-1"` is a
+  // lossless byte view of a body the strict UTF-8 decode refused, not text to
+  // read. Only the on-page view is decoded back to UTF-8 here; the stored
+  // string, its hash and the raw copy stay exactly as recorded.
+  function decodeUtf8Bytes(bytes) {
+    let out = "";
+    let i = 0;
+    while (i < bytes.length) {
+      const lead = bytes[i];
+      let width = 0;
+      if (lead < 0x80) width = 1;
+      else if (lead >= 0xc2 && lead <= 0xdf) width = 2;
+      else if (lead >= 0xe0 && lead <= 0xef) width = 3;
+      else if (lead >= 0xf0 && lead <= 0xf4) width = 4;
+      let code = -1;
+      if (width > 0 && i + width <= bytes.length) {
+        code = width === 1 ? lead : lead & (0x7f >> width);
+        for (let k = 1; k < width; k += 1) {
+          const part = bytes[i + k];
+          if ((part & 0xc0) !== 0x80) {
+            code = -1;
+            break;
+          }
+          code = (code << 6) | (part & 0x3f);
+        }
+        if (code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) code = -1;
+      }
+      if (code < 0) {
+        out += "\ufffd";
+        i += 1;
+        continue;
+      }
+      out += String.fromCodePoint(code);
+      i += width;
+    }
+    return out;
+  }
+
+  function captureViewText(copy) {
+    const stored = copy && typeof copy === "object" ? copy.text : undefined;
+    if (typeof stored !== "string" || copy.encoding !== "latin-1") return stored;
+    const bytes = new Uint8Array(stored.length);
+    for (let i = 0; i < stored.length; i += 1) bytes[i] = stored.charCodeAt(i) & 0xff;
+    return decodeUtf8Bytes(bytes);
+  }
+
+  const LATIN1_VIEW_NOTE = "latin-1 字节视图，按 UTF-8 还原显示";
+
   function formatCaptureText(text) {
     // The stored capture is the only authority: valid JSON is shown pretty,
     // anything else is shown verbatim. The raw string is never rewritten for
@@ -645,12 +693,16 @@
     if (copy.redactions) marks.push("已脱敏 " + String(copy.redactions) + " 处");
     if (copy.truncated === true) marks.push("已截断（存储正文不完整）");
     if (copy.byte_exact !== true && !copy.truncated) marks.push("非逐字节原文");
-    if (marks.length) {
+    // How the stored text is shown; it says nothing about completeness.
+    const byteView = copy.encoding === "latin-1";
+    if (byteView) marks.push(LATIN1_VIEW_NOTE);
+    if (marks.length > (byteView ? 1 : 0)) {
       return {
         status: copy.truncated === true ? "truncated" : "redacted",
         text: marks.join(" · ") + "（复制得到的是当前存储正文，不是完整原文）",
       };
     }
+    if (byteView) return { status: "complete", text: "完整原文 · " + LATIN1_VIEW_NOTE };
     return { status: "complete", text: "完整原文" };
   }
 
@@ -722,8 +774,10 @@
       holder.appendChild(block);
       return block;
     }
-    const formatted = formatCaptureText(copy.text);
+    // The view reads the stored bytes; the copy below keeps the stored string.
+    const formatted = formatCaptureText(captureViewText(copy));
     block.setAttribute("data-format", formatted.kind);
+    block.setAttribute("data-encoding", typeof copy.encoding === "string" ? copy.encoding : "");
     const raw = String(copy.text);
     const copyButton = el("button", {
       type: "button",
@@ -2716,14 +2770,18 @@
         " · read_capped=" + flag(copy.read_capped) +
         " · boundary_scrubbed=" + flag(copy.boundary_scrubbed) +
         " · text_omitted=" + flag(copy.text_omitted) +
-        " · output_omitted=" + flag(copy.output_omitted)
+        " · output_omitted=" + flag(copy.output_omitted) +
+        " · encoding=" + missing(copy.encoding)
     ));
     block.appendChild(line("wire_len / stored_len", missing(copy.wire_len) + " / " + missing(copy.stored_len)));
     block.appendChild(line("captured_redacted_sha256", missing(copy.captured_redacted_sha256)));
     if (copy.output_omitted === true) {
       block.appendChild(el("p", { class: "muted", text: "本次列表输出省略正文（打开详情可读；正文仍只存在于 wire 存储层）。" }));
     } else if (typeof copy.text === "string") {
-      block.appendChild(el("pre", { class: "copy-text", text: copy.text }));
+      block.appendChild(el("pre", { class: "copy-text", text: captureViewText(copy) }));
+      if (copy.encoding === "latin-1") {
+        block.appendChild(el("p", { class: "muted", text: "存储为 latin-1 字节视图，此处按 UTF-8 还原显示；正文不是存储字符串本身。" }));
+      }
       if (copy.byte_exact !== true) {
         block.appendChild(el("p", { class: "muted", text: "已脱敏或截断：本次正文不是逐字节原文。" }));
       }
@@ -2867,7 +2925,7 @@
     captured.forEach(function (attempt) {
       const copy = attempt && attempt.request;
       if (material || !copy || typeof copy.text !== "string" || copy.truncated || copy.read_capped || copy.output_omitted || copy.text_omitted) return;
-      const parsed = parseJson(copy.text);
+      const parsed = parseJson(captureViewText(copy));
       const body = parsed.ok && parsed.value;
       if (body && body.state && typeof body.state === "object" && !Array.isArray(body.state)) material = body.state;
     });

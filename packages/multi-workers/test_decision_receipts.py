@@ -69,6 +69,11 @@ def test_reopen_as_current_claim_and_reuse_formal_decision(tmp_path, monkeypatch
     assert invoke(PAYLOAD)["status"] == "duplicate"
     assert invoke({**PAYLOAD, "action": "continue"})["code"] == "event-conflict"
     assert invoke({**PAYLOAD, "check_only": True})["status"] == "duplicate"
+    # A tool caller may send the flag as a word; the real CLI reads it like the boolean.
+    for word in ("true", "TRUE", " false "):
+        assert invoke({**PAYLOAD, "check_only": word})["status"] == "duplicate"
+    refused = invoke({**PAYLOAD, "check_only": "yes"})
+    assert refused["status"] == "refused" and refused["next"]["field"] == "check_only"
     events = ledger.read_lifecycle(store).events
     assert [row["event_id"] for row in receipts(store)] == [EVENT]
     assert sum(row["kind"] == "request" for row in events) == 1
@@ -88,6 +93,33 @@ def test_copied_ledger_does_not_grant_a_binding(tmp_path):
     local.sink.write_bytes(foreign.sink.read_bytes())
     assert operate(tmp_path / "local", local)["next"]["action"] == "recover-receipt-binding"
     assert not receipts(local)
+
+
+@pytest.mark.parametrize("value", [True, "true", "TRUE", " true "], ids=repr)
+def test_check_only_true_forms_read_the_ledger_without_writing(tmp_path, value):
+    store = accepted(tmp_path)
+    result = operate(tmp_path, store, check_only=value)
+    assert result["status"] == "not-recorded"
+    assert result["next"]["action"] == "retry-receipt"
+    assert not receipts(store)
+
+
+@pytest.mark.parametrize("value", [False, "false", "False", " false ", None], ids=repr)
+def test_check_only_false_forms_record_the_receipt(tmp_path, value):
+    store = accepted(tmp_path)
+    result = operate(tmp_path, store, check_only=value)
+    assert result["status"] == "written"
+    assert [row["event_id"] for row in receipts(store)] == [EVENT]
+
+
+@pytest.mark.parametrize("value", ["yes", "1", "on", 1, 0, [], [True]], ids=repr)
+def test_check_only_keeps_refusing_values_that_are_not_a_boolean(tmp_path, value):
+    store = accepted(tmp_path)
+    result = operate(tmp_path, store, check_only=value)
+    assert result["status"] == "refused"
+    assert result["next"]["field"] == "check_only"
+    assert result["next"]["done_when"] == decision_receipts.FIX["check_only"]
+    assert not receipts(store)
 
 
 def test_writer_repair_is_bounded_and_resumes_after_valid_correction(tmp_path):

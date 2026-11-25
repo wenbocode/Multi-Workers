@@ -768,7 +768,29 @@ describe("ask_decision anti-retry breaker", () => {
 	});
 });
 
-// ── 9. eight-DP registry parity + argv contract ─────────────────────────────
+// ── 9. PM receipt schema (persistent PM branch) ─────────────────────────────
+
+describe("decision_receipt PM schema", () => {
+	it("declares check_only as a boolean so the caller sends a boolean, not a word", () => {
+		const projectDir = makeTempDir("mw-receipt-schema-");
+		const { capture, pi } = api();
+		registerAskDecisionTool(pi, {
+			projectDir,
+			tracePath: path.join(projectDir, "trace.log"),
+			initiatorRole: "pm",
+			persistentPmReceipts: true,
+		});
+		const parameters = toolOf(capture, DECISION_RECEIPT_TOOL).parameters as {
+			properties?: Record<string, unknown>;
+			additionalProperties?: unknown;
+		};
+		expect(parameters.properties?.check_only).toMatchObject({ type: "boolean" });
+		// Invalid receipt fields must still reach the PM handler for a repair step.
+		expect(parameters.additionalProperties).toBe(true);
+	});
+});
+
+// ── 10. eight-DP registry parity + argv contract ────────────────────────────
 
 describe("ask_decision registry parity", () => {
 	const registryPath = fileURLToPath(new URL("../../../multi-workers/decision_points.py", import.meta.url));

@@ -2550,7 +2550,9 @@ export const DECISION_RECEIPT_PARAMETERS = Type.Object(
 	{ additionalProperties: false },
 );
 
-// Invalid receipt fields must reach the PM handler so it can return a repair step.
+/** PM receipt parameters: the ledger-backed branch. Every field stays open so an
+ *  invalid receipt reaches the PM handler and gets a repair step; only the flag
+ *  that is always a boolean is typed, so callers send `true` not "true". */
 const PM_RECEIPT_PARAMETERS = Type.Object(
 	{
 		decision_id: Type.Optional(Type.Unknown({ description: "The original formal decision ID" })),
@@ -2567,7 +2569,7 @@ const PM_RECEIPT_PARAMETERS = Type.Object(
 			}),
 		),
 		check_only: Type.Optional(
-			Type.Unknown({ description: "Set to true to check the original event without writing" }),
+			Type.Boolean({ description: "Set to true to check the original event without writing" }),
 		),
 	},
 	{ additionalProperties: true },
