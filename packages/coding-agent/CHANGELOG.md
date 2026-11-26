@@ -148,6 +148,10 @@
 
 ### Fixed
 
+- The PM `ask_decision` dp-QG notice accepts two machine-readable codes: `qg-review-incomplete` (the PM's own review is missing or has non-met criteria) and `qg-independent-review-required` (all criteria are met but no current independent review is bound). Guidance states that zero findings without a binding is refused before any model call, and that a bound review keeps `pass` and `fix` on the ballot. Takes effect after a bundle rebuild and window restart; source alone is not deployed.
+
+- The PM `ask_decision` result now carries the frozen dp-QG `ballot_notice` through to the one-line JSON when `pass` was withheld for a missing current independent review. Malformed notices are dropped, and the PM guidance states that `model_context.reasons` does not decide whether `fix` is on the ballot. Takes effect after a bundle rebuild and window restart; source alone is not deployed.
+
 - The PM `decision_receipt` tool declares `check_only` as a boolean, so callers send a boolean instead of the word form the ledger refused.
 
 - MW PM now reuses persisted independent review evidence when closing a task after a handoff. Done still checks the current evidence and required approvals.

@@ -39,6 +39,7 @@ import {
 	type LifecycleRunner,
 	missingDecisionStateFields,
 	parseDecisionJson,
+	parseQgBallotNotice,
 	type RawDecideResult,
 	registerAskDecisionTool,
 	runAskDecision,
@@ -787,6 +788,106 @@ describe("decision_receipt PM schema", () => {
 		expect(parameters.properties?.check_only).toMatchObject({ type: "boolean" });
 		// Invalid receipt fields must still reach the PM handler for a repair step.
 		expect(parameters.additionalProperties).toBe(true);
+	});
+});
+
+// ── 9b. dp-QG ballot notice ─────────────────────────────────────────────────
+
+describe("dp-QG ballot notice", () => {
+	const notice = {
+		code: "qg-independent-review-required",
+		withheld: ["pass"],
+		eligible: ["fix"],
+		reason: "pass requires current independently verified AC/VC evidence bound to the same key",
+	};
+	const incompleteNotice = {
+		...notice,
+		code: "qg-review-incomplete",
+		reason: "model_context.review is missing or still has non-met criteria",
+	};
+
+	const qgMaterial = (): Record<string, unknown> => ({
+		review_requirements: "All four locked AC are met.",
+		review_evidence: ["review.md:1"],
+		review_findings: "F-001 is an optional hardening item.",
+		uncovered_scope: "runtime deployment is out of scope",
+	});
+
+	const qgPreparation = (): DecisionPreparation => ({
+		prepared_at: "2026-11-25T00:00:00Z",
+		basis_catalog: [
+			{
+				id: "basis-pass",
+				text: "The independent review meets every criterion.",
+				material_refs: ["review_evidence"],
+				applies_to: ["pass"],
+			},
+			{ id: "basis", text: "Repair the reported finding.", material_refs: ["review_findings"], applies_to: ["fix"] },
+			{
+				id: "basis-reopen",
+				text: "Resolve a conflict in the locked criteria.",
+				material_refs: ["review_requirements"],
+				applies_to: ["reopen"],
+			},
+		],
+	});
+
+	function qgReply(extra: Record<string, unknown>): FakeReply {
+		return (request) => {
+			const envelope = JSON.parse(request.input) as { meta: { logical_id: string } };
+			const stdout = JSON.stringify({
+				...JSON.parse(okStdout({}, envelope.meta.logical_id)),
+				decision_id: `dp-QG:${envelope.meta.logical_id}`,
+				answers: { qg_verdict: { value: "fix" }, basis_id: { value: "basis" } },
+				...extra,
+			});
+			return { status: 0, stdout, stderr: "", timedOut: false };
+		};
+	}
+
+	it("prepares pass and fix criteria instead of letting reasons decide fix", () => {
+		const projectDir = makeTempDir("mw-qg-guidance-");
+		const { capture, pi } = api();
+		registerAskDecisionTool(pi, { projectDir, tracePath: path.join(projectDir, "trace.log") });
+		const tool = toolOf(capture, ASK_DECISION_TOOL);
+		const guidance = (tool.promptGuidelines ?? []).find((line) => line.startsWith("For dp-QG prepare"));
+		expect(guidance).toContain("model_context.reasons does not decide whether fix is on the ballot");
+		expect(guidance).toContain("ballot_notice");
+		expect(guidance).toContain("reopen still requires basis_issue");
+		expect(guidance).toContain("refused before any model call");
+		expect(guidance).toContain("qg-review-incomplete");
+		expect(guidance).toContain("qg-independent-review-required");
+		expect((tool as { description?: string }).description).toContain("ballot_notice");
+	});
+
+	it("accepts only the frozen notice shape, never an invented claim", () => {
+		expect(parseQgBallotNotice(notice)).toEqual(notice);
+		expect(parseQgBallotNotice(incompleteNotice)).toEqual(incompleteNotice);
+		expect(parseQgBallotNotice({ ...notice, code: "some-other-code" })).toBeUndefined();
+		expect(parseQgBallotNotice({ ...notice, withheld: ["pass", 1] })).toBeUndefined();
+		expect(parseQgBallotNotice({ ...notice, reason: null })).toBeUndefined();
+		expect(parseQgBallotNotice(null)).toBeUndefined();
+	});
+
+	it("carries a well-formed notice into the available payload and drops malformed ones", async () => {
+		for (const [childNotice, expected] of [
+			[notice, notice],
+			[incompleteNotice, incompleteNotice],
+			[{ ...notice, code: "invented" }, undefined],
+		] as const) {
+			const projectDir = makeTempDir("mw-qg-notice-");
+			const { runner } = fakeRunner(qgReply({ ballot_notice: childNotice }));
+			const outcome = await baseAsk(projectDir, runner, {
+				dp: "dp-QG",
+				material: qgMaterial(),
+				preparation: qgPreparation(),
+			});
+			const payload = parseText(outcome.text);
+			expect(payload.available, outcome.text).toBe(true);
+			if (!payload.available) throw new Error("unreachable");
+			if (expected === undefined) expect(payload.ballot_notice).toBeUndefined();
+			else expect(payload.ballot_notice).toEqual(expected);
+		}
 	});
 });
 

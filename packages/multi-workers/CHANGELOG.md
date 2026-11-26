@@ -209,6 +209,10 @@
 
 ### Fixed
 
+- dp-QG with zero declared findings and no current independent review binding is now refused before any model call instead of sending a one-option `fix` ballot. A prepared fix basis still keeps `fix` on the ballot when `pass` is independently bound or when findings exist. `ballot_notice` distinguishes an incomplete `model_context.review` (`qg-review-incomplete`) from a missing binding (`qg-independent-review-required`) and survives send-time refusals. Verified through `mw decide run --json` with a real hash-bound independent Quality Gate Report; binding checks and the `pass` post-selection check are unchanged.
+
+- dp-QG no longer lets the PM's declared findings decide whether `fix` is on the ballot: a prepared fix basis is enough, even with an explicit empty finding map. `pass` still requires a current independently verified AC/VC review bound to the same key; when that binding is missing, the prepared result and `mw decide run --json` report a `ballot_notice` naming the withheld conclusion instead of silently sending a one-option ballot. `reopen` still requires `basis_issue`.
+
 - `decision_receipt` reads `check_only` from `"true"` / `"false"` (case- and whitespace-insensitive) and `null` like the JSON boolean, so a word-form flag no longer bounces off the ledger with `invalid-field`. Other values are still refused.
 
 - Wire captures whose read cap splits a multibyte UTF-8 character are stored as UTF-8 instead of a whole-text latin-1 byte view. Only the incomplete trailing sequence (at most 3 bytes) is dropped before the strict decode; bodies that are not UTF-8 elsewhere keep the lossless latin-1 view.

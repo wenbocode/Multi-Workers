@@ -2156,6 +2156,10 @@ def _decide_run_prepared(
         result["preparation_status"] = request_result["preparation_status"]
     if "input_diagnostics" in request_result:
         result["input_diagnostics"] = request_result["input_diagnostics"]
+    if request_result.get("ballot_notice") is not None:
+        # dp-QG withheld a conclusion; report the concrete reason with the
+        # answer instead of silently sending a one-option ballot.
+        result["ballot_notice"] = request_result["ballot_notice"]
     file_evidence = getattr(client, "last_file_evidence", None)
     result["file_evidence"] = [dict(dependency) for dependency in (file_evidence or [])]
     if book_meta is not None:
@@ -7539,8 +7543,8 @@ def _decide_draft(args: argparse.Namespace, project: pathlib.Path) -> int:
                     issues.append({"field": field, "issue": message or problem})
             if result.get("status") != "ready" and not issues:
                 issues.append({"field": "preparation", "issue": result.get("detail") or result.get("reason")})
-            response = {k: result[k] for k in ("snapshot", "choices", "criteria", "historical_references", "sources")
-                        if k in result}
+            response = {k: result[k] for k in ("snapshot", "choices", "criteria", "historical_references", "sources",
+                                               "ballot_notice") if k in result}
             response.update({k: diagnostics[k] for k in ("allowed_fields", "allowed_fields_truncated", "truncated") if k in diagnostics})
             status = "needs-repair" if issues else "ready"
             if result.get("reason") not in {None, decision.REASON_INPUT_INCOMPLETE, decision.REASON_BUDGET_EXHAUSTED}:

@@ -856,9 +856,13 @@ def prepared_selection_options(
         # The shared preparation rejects its coverage issues before transport.
         entry_choices = _dpts.resolve_entry_choices(dp_id, material)
     zero_findings = dp_id == "dp-QG" and _dpts.decision_model_context.qg_zero_findings(catalog, context)
+    # An explicit empty finding map must not erase a prepared ``fix`` basis:
+    # when the caller already proved fix is an eligible conclusion, render it.
+    # A caller without QG binding facts keeps the older zero-findings behavior.
+    skip_zero_fix = zero_findings and "fix" not in (eligible_choices or ())
     reasons = context.get("reasons") if isinstance(context, Mapping) else None
     for choice in entry_choices:
-        if zero_findings and choice == "fix":
+        if skip_zero_fix and choice == "fix":
             continue
         # Conditional choices retain their prepared criteria. The host checks
         # the selected branch's preconditions after decoding the frozen pair.

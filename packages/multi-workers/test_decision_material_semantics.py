@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+import mw
 from autopilot import contract_guard
 import test_dp_consolidation_cli as cli
 from test_dp_consolidation_cli import _all_entries_enabled
@@ -50,10 +51,16 @@ def test_qg_findings_partition(tmp_path, monkeypatch, isolated_credentials, sele
     if wire == "reopenA":
         env["material"]["basis_issue"] = "The approved criteria conflict on whether the export is required."
     preview = invoke(tmp_path, monkeypatch, dp, env)
+    # A prepared fix basis keeps `fix` on the ballot only when there are
+    # current findings or a current independent review binding. With zero
+    # findings and no binding, the pre-send refusal applies instead of spending
+    # one model call on a single forced `fix`. An empty ballot (no fix basis,
+    # no basis_issue) is the existing independent-review refusal.
+    has_fix_basis = selected is not None
     needs_review = not reasons and wire != "reopenA" and not error_field
     ready = not error_field and not needs_review
     assert preview["status"] == ("ready" if ready else "needs-repair"), preview
-    calls = reply_with(monkeypatch, wire, expect_candidate=wire != "fixA" or bool(reasons))
+    calls = reply_with(monkeypatch, wire, expect_candidate=wire != "passA")
     result = submit(tmp_path, monkeypatch, dp, env, preview if ready else None)
     if error_field:
         assert not calls and result["reason"] == "input-incomplete"
@@ -61,13 +68,76 @@ def test_qg_findings_partition(tmp_path, monkeypatch, isolated_credentials, sele
     elif needs_review:
         assert not calls and result["reason"] == "input-incomplete"
         assert preview["issues"][0]["code"] == "qg-independent-review-required"
-    elif not reasons:
+        assert preview.get("ballot_notice") is None and result.get("ballot_notice") is None
+    elif not has_fix_basis:
         assert preview["choices"] == ["reopen"]
+        assert "ballot_notice" not in preview and "ballot_notice" not in result
         assert len(calls) == 1 and "fixA" not in json.loads(calls[0][0])["questions"]["decision_selection"]["criteria"]
         assert result["available"] and result["choice"] == "reopen"
     else:
         assert len(calls) == 1 and result["choice"] == "fix"
         assert result["finding_ids"] == selected and result["remaining_ids"] == sorted(set(reasons) - set(selected))
+        assert result["ballot_notice"]["withheld"] == ["pass"]
+        assert result["ballot_notice"]["eligible"] == ["fix"]
+
+
+def test_qg_current_review_binding_keeps_pass_and_fix_on_ballot(tmp_path, monkeypatch, isolated_credentials):
+    """The PM's declared findings no longer predecide the verdict."""
+    dp = "dp-QG"
+    env = cli._envelope(dp, "qg-bound-ballot")
+    env["preparation"]["model_context"] = {"reasons": {"F1": "An assertion is missing."}}
+    env["preparation"]["basis_catalog"] = [
+        {"id": choice, "text": text, "applies_to": [choice], "material_refs": ["review_findings"]}
+        for choice, text in (("pass", "Independent proof meets the contract."),
+                             ("fix", "Repair the selected product finding."),
+                             ("reopen", "Resolve a conflict in the contract."))
+    ]
+    env["preparation"]["basis_catalog"][1]["finding_ids"] = ["F1"]
+    # A real L3 sign-off writes this binding. Inject the same fact at both
+    # read sites so the isolated fixture exercises the real CLI request path.
+    binding = {"source": "independent-review", "scope": []}
+    monkeypatch.setattr(mw, "_decide_qg_review", lambda key_dir, key, prep: (frozenset(), binding))
+    monkeypatch.setattr(mw.decision_signoff_result, "current_scoped_qg_binding",
+                        lambda key_dir, key, scope: binding)
+    preview = invoke(tmp_path, monkeypatch, dp, env)
+    assert preview["status"] == "ready" and preview["choices"] == ["fix", "pass"], preview
+    assert "ballot_notice" not in preview
+    calls = reply_with(monkeypatch, "passA")
+    result = submit(tmp_path, monkeypatch, dp, env, preview)
+    assert result["available"] and result["choice"] == "pass", result
+    assert "ballot_notice" not in result
+    assert len(calls) == 1
+    criteria = json.loads(calls[0][0])["questions"]["decision_selection"]["criteria"]
+    assert "passA" in criteria and "fixA" in criteria and "reopenA" not in criteria
+
+
+def test_qg_zero_findings_with_binding_keeps_pass_and_fix_on_ballot(tmp_path, monkeypatch, isolated_credentials):
+    """The D4 narrowing keeps the core feature when pass is independently bound."""
+    dp = "dp-QG"
+    env = cli._envelope(dp, "qg-bound-zero-findings")
+    env["preparation"]["model_context"] = {"reasons": {}}
+    env["preparation"]["basis_catalog"] = [
+        {"id": choice, "text": text, "applies_to": [choice], "material_refs": ["review_findings"]}
+        for choice, text in (("pass", "Independent proof meets the contract."),
+                             ("fix", "Repair the current findings."),
+                             ("reopen", "Resolve a conflict in the contract."))
+    ]
+    env["preparation"]["basis_catalog"][1]["finding_ids"] = []
+    binding = {"source": "independent-review", "scope": []}
+    monkeypatch.setattr(mw, "_decide_qg_review", lambda key_dir, key, prep: (frozenset(), binding))
+    monkeypatch.setattr(mw.decision_signoff_result, "current_scoped_qg_binding",
+                        lambda key_dir, key, scope: binding)
+    preview = invoke(tmp_path, monkeypatch, dp, env)
+    assert preview["status"] == "ready" and preview["choices"] == ["fix", "pass"], preview
+    assert "ballot_notice" not in preview
+    calls = reply_with(monkeypatch, "fixA")
+    result = submit(tmp_path, monkeypatch, dp, env, preview)
+    assert result["available"] and result["choice"] == "fix", result
+    assert result["finding_ids"] == [] and result["remaining_ids"] == []
+    assert result.get("ballot_notice") is None
+    assert len(calls) == 1
+    criteria = json.loads(calls[0][0])["questions"]["decision_selection"]["criteria"]
+    assert "fixA" in criteria and "passA" in criteria and "reopenA" not in criteria
 
 
 def test_historical_scope_is_provenance_not_current_review(tmp_path, monkeypatch, isolated_credentials):

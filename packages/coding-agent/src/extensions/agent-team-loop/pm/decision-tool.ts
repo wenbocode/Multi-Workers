@@ -289,6 +289,19 @@ export interface DecisionFeedbackResult {
 	reason?: string;
 }
 
+/** The two machine-readable dp-QG diagnoses; an unknown code is dropped. */
+const QG_BALLOT_NOTICE_CODES = ["qg-independent-review-required", "qg-review-incomplete"] as const;
+export type QgBallotNoticeCode = (typeof QG_BALLOT_NOTICE_CODES)[number];
+
+/** A dp-QG conclusion withheld from the ballot, with its concrete reason.
+ * Diagnosis only: it never changes `available`, `answers` or the receipt. */
+export interface QgBallotNotice {
+	code: QgBallotNoticeCode;
+	withheld: string[];
+	eligible: string[];
+	reason: string;
+}
+
 export interface AskDecisionAvailable {
 	available: true;
 	decision_id: string;
@@ -314,6 +327,12 @@ export interface AskDecisionAvailable {
 	/** True only when an identical matter was already answered/failed and the
 	 * cached frozen feedback is replayed instead of sending a new DP request. */
 	matter_suppressed?: true;
+	/** Set only when dp-QG withheld `pass`: `qg-review-incomplete` when the
+	 *  PM's own review is missing or has non-met criteria, otherwise
+	 *  `qg-independent-review-required` when no current independent AC/VC
+	 *  evidence is bound to the same key. Passed through verbatim from
+	 *  `mw decide run --json`; absent on every other path. */
+	ballot_notice?: QgBallotNotice;
 }
 
 /** The dp25 sign CLI's receipt, mapped 1:1 (no derived success).
@@ -587,6 +606,23 @@ export function attachDecisionFeedback(
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/** Accept only the frozen dp-QG notice shape from a child reply. An unknown
+ *  code or a malformed field is dropped rather than guessed into a claim. */
+export function parseQgBallotNotice(value: unknown): QgBallotNotice | undefined {
+	if (
+		!isRecord(value) ||
+		typeof value.code !== "string" ||
+		!(QG_BALLOT_NOTICE_CODES as readonly string[]).includes(value.code)
+	)
+		return undefined;
+	const strings = (item: unknown): string[] | undefined =>
+		Array.isArray(item) && item.every((entry) => typeof entry === "string") ? [...item] : undefined;
+	const withheld = strings(value.withheld);
+	const eligible = strings(value.eligible);
+	if (withheld === undefined || eligible === undefined || typeof value.reason !== "string") return undefined;
+	return { code: value.code as QgBallotNoticeCode, withheld, eligible, reason: value.reason };
 }
 
 /** True for the active IDs the tool exposes (and therefore for every id Python can
@@ -1904,6 +1940,7 @@ async function runMaterialAskDecision(
 		return refused();
 	}
 	const latency = typeof response.latency_ms === "number" ? response.latency_ms : Date.now() - started;
+	const ballotNotice = parseQgBallotNotice(response.ballot_notice);
 	const payload: AskDecisionAvailable = {
 		available: true,
 		decision_id: decisionId,
@@ -1917,6 +1954,7 @@ async function runMaterialAskDecision(
 		latency_ms: latency,
 		selection,
 		basis,
+		...(ballotNotice === undefined ? {} : { ballot_notice: ballotNotice }),
 	};
 	// The asker really received the selection => `consumed` is a fact, not a
 	// completion. `executed`/`settled` stay with the explicit receipt op.
@@ -2979,6 +3017,7 @@ export function registerAskDecisionTool(pi: ExtensionAPI, options: AskDecisionTo
 		description:
 			"Ask the external decision service for a human-style ruling on a gated decision point. " +
 			"Returns ONE line of JSON: {available, decision_id, mode, acted, answers, confidence_source, latency_ms}" +
+			" plus ballot_notice when dp-QG withheld pass for an incomplete review or a missing independent binding" +
 			", plus {selection, feedback} on the prepared material path. A direct PM dp-gate-approve lookup returns gate_route only and never issues a decision. Every decision attempt carries decision_feedback " +
 			"(frozen T01 classification with origin/stage/raw_reason/category/effect_state/stop_scope/gaps). " +
 			"For dp-w-type, action=pm-select-type transfers type selection to the owning PM using the original card and prepared basis; continue through dispatch_worker. " +
@@ -3016,7 +3055,7 @@ export function registerAskDecisionTool(pi: ExtensionAPI, options: AskDecisionTo
 			"Submit once to prepare and request a ruling. Set preview=true only to inspect without sending. For repairs reuse draft_ref with changes containing repair_id and value. Omit unchanged material. A review conflict concerns that field only.",
 			"Use the existing tool for the stated recovery action and check its result. When a matter is paused, take another ready action that is already authorized, if available.",
 			...Object.values(DECISION_MATERIAL_PROMPTS),
-			"For dp-QG prepare pass and reopen criteria from the current review. Put current unresolved findings in model_context.reasons. Use reasons: {} when there are none. Otherwise prepare fix criteria and list only the selected finding_ids; the host derives remaining_ids. Run independent review of the applicable criteria before asking.",
+			"For dp-QG prepare both pass and fix criteria from the current review; model_context.reasons does not decide whether fix is on the ballot. Put current unresolved findings in model_context.reasons and use reasons: {} when there are none; prepare fix criteria and list only the selected finding_ids (the host derives remaining_ids). pass additionally requires a current independently verified AC/VC review bound to the same key; with one, pass and fix are both on the ballot even when reasons is empty, and without one the request with zero findings is refused before any model call. When pass is withheld on a non-empty ballot, ballot_notice.code says why: qg-review-incomplete means complete model_context.review first, qg-independent-review-required means obtain a current independent review binding. Notice reasons are diagnoses, never an available pass. reopen still requires basis_issue. Run independent review of the applicable criteria before asking.",
 			"Prepare material, a separately timestamped basis_catalog, and model_context. Summarize the goal, deviation, event and evidence in desc. Define acronyms in terminology. " +
 				"Define material codes in enum_meanings. Add named references with their text or an authorized file and inclusive line range. " +
 				"For dp-QG and dp-sign-key, list the current AC/VC results in review. " +

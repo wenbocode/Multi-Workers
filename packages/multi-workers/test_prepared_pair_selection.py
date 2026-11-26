@@ -107,6 +107,25 @@ def test_all_prepared_entries_send_one_pair_and_normalize_business_result(dp, mo
     assert raw["answers"] == {"decision_selection": {"value": selected_id, "confidence": 0.87}}
 
 
+def test_qg_zero_findings_keep_a_prepared_fix_when_fix_is_eligible():
+    """An empty finding map is a statement, not a reason to erase ``fix``."""
+    book = case("dp-QG")
+    book["preparation"]["model_context"] = {"reasons": {}}
+    for item in book["preparation"]["basis_catalog"]:
+        if "fix" in item["applies_to"]:
+            item["finding_ids"] = []
+            item["remaining_ids"] = []
+    material, preparation = book["material"], book["preparation"]
+    legacy = backends.prepared_selection_options("dp-QG", material, preparation)
+    assert "fixA" not in legacy  # no QG binding facts: old behavior unchanged
+    eligible = backends.prepared_selection_options(
+        "dp-QG", material, preparation, eligible_choices=("fix",)
+    )
+    assert list(eligible) == ["fixA"]
+    assert eligible["fixA"]["choice"] == "fix"
+    assert eligible["fixA"]["finding_ids"] == [] and eligible["fixA"]["remaining_ids"] == []
+
+
 def test_distinct_repair_reasons_have_distinct_fix_options():
     book = case("dp-QG")
     book["preparation"]["basis_catalog"].append({

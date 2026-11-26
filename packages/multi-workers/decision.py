@@ -203,7 +203,115 @@ _PREPARED_RESULT_FIELDS = (
     "model",
     "confidence_source",
     "latency_ms",
+    "ballot_notice",
 )
+
+#: A dp-QG conclusion withheld from the ballot carries its own reason. The
+#: notice is a display/diagnosis fact only; it never changes ``available``,
+#: ``choice`` or the recorded answer.
+QG_BALLOT_NOTICE_CODE = "qg-independent-review-required"
+QG_REVIEW_INCOMPLETE_CODE = "qg-review-incomplete"
+
+
+def _qg_review_incomplete(preparation: object) -> bool:
+    """The PM's own review cannot supply a scope of all-met AC/VC ids."""
+    context = preparation.get("model_context") if isinstance(preparation, Mapping) else None
+    review = context.get("review") if isinstance(context, Mapping) else None
+    return not isinstance(review, Mapping) or not review or not all(
+        isinstance(item, Mapping) and item.get("status") == "met" for item in review.values()
+    )
+
+
+def _qg_fix_basis_prepared(preparation: object) -> bool:
+    """A fix conclusion is legal only when the PM prepared a fix basis.
+
+    The PM's ``model_context.reasons`` map describes findings; it must not
+    decide whether the service is allowed to return ``fix``. An empty explicit
+    finding map is a real statement, not a reason to erase the conclusion.
+    """
+    if not isinstance(preparation, Mapping):
+        return False
+    catalog = preparation.get("basis_catalog")
+    if not isinstance(catalog, Sequence) or isinstance(catalog, (str, bytes)):
+        return False
+    return any(
+        isinstance(item, Mapping)
+        and isinstance(item.get("applies_to"), (list, tuple))
+        and "fix" in item["applies_to"]
+        for item in catalog
+    )
+
+
+def _qg_ballot_choices(
+    dp: str,
+    material: object,
+    preparation: object,
+    qg_review: tuple[frozenset[str], Mapping | None] | None,
+    protocol: object,
+) -> tuple[str, ...] | None:
+    """dp-QG conclusions backed by a prepared basis and current evidence.
+
+    ``pass`` keeps the independently verified review precheck, ``fix`` needs
+    a prepared fix basis (not declared findings), and ``reopen`` keeps the
+    substantive ``basis_issue`` precondition. A zero-findings ``fix`` is only
+    an independent choice when ``pass`` is also legal: without a current
+    binding the caller refuses before sending instead of spending one model
+    call on a single forced conclusion. ``None`` means the caller did not
+    supply QG binding facts and the ordinary entry choices apply.
+    """
+    if dp != "dp-QG" or qg_review is None:
+        return None
+    _, binding = qg_review
+    pass_legal = binding is not None and not protocol.entry_choice_issues(dp, "pass", material)
+    eligible = []
+    if pass_legal:
+        eligible.append("pass")
+    context = preparation.get("model_context") if isinstance(preparation, Mapping) else None
+    catalog = preparation.get("basis_catalog") if isinstance(preparation, Mapping) else None
+    zero_findings = bool(protocol.decision_model_context.qg_zero_findings(catalog, context))
+    if _qg_fix_basis_prepared(preparation) and (pass_legal or not zero_findings):
+        eligible.append("fix")
+    if not protocol.entry_choice_issues(dp, "reopen", material):
+        eligible.append("reopen")
+    return tuple(eligible)
+
+
+def _qg_ballot_notice(
+    dp: str,
+    material: object,
+    preparation: object,
+    qg_review: tuple[frozenset[str], Mapping | None] | None,
+    eligible_choices: tuple[str, ...] | None,
+    protocol: object,
+) -> dict | None:
+    """Name why ``pass`` was withheld: an incomplete review or no binding.
+
+    A ``basis_issue`` excludes ``pass`` for a material reason, and an empty
+    ballot is already refused by ``_qg_independent_review_required``; neither
+    case gets a notice. The two codes are machine-readable diagnoses only;
+    they never claim that ``pass`` is available or change the result.
+    """
+    if (
+        dp != "dp-QG"
+        or qg_review is None
+        or qg_review[1] is not None
+        or not eligible_choices
+        or "pass" in eligible_choices
+        or protocol.entry_choice_issues(dp, "pass", material)
+    ):
+        return None
+    incomplete = _qg_review_incomplete(preparation)
+    return {
+        "code": QG_REVIEW_INCOMPLETE_CODE if incomplete else QG_BALLOT_NOTICE_CODE,
+        "withheld": ["pass"],
+        "eligible": list(eligible_choices),
+        "reason": (
+            "model_context.review is missing or still has non-met criteria; complete the current review before requesting QG"
+            if incomplete else
+            "pass requires current independently verified AC/VC evidence bound to the same key"
+        ),
+    }
+
 
 #: Frozen question vocabulary (FIX-R: the constants are typed at the source so
 #: ``QUESTION_TYPES`` and the :data:`QuestionSpec` union cannot drift apart).
@@ -1936,18 +2044,8 @@ class DecisionClient:
                         "no request sent"
                     ),
                 )
-        eligible_choices = None
-        if dp == "dp-QG" and qg_review is not None:
-            context = preparation.get("model_context") if isinstance(preparation, Mapping) else None
-            reasons = context.get("reasons") if isinstance(context, Mapping) else None
-            eligible = []
-            if qg_review[1] is not None and not protocol.entry_choice_issues(dp, "pass", material):
-                eligible.append("pass")
-            if isinstance(reasons, Mapping) and reasons:
-                eligible.append("fix")
-            if not protocol.entry_choice_issues(dp, "reopen", material):
-                eligible.append("reopen")
-            eligible_choices = tuple(eligible)
+        eligible_choices = _qg_ballot_choices(dp, material, preparation, qg_review, protocol)
+        ballot_notice = _qg_ballot_notice(dp, material, preparation, qg_review, eligible_choices, protocol)
         # 3. Role -> complete material -> complete prepared basis (zero POST).
         issues = tuple(
             protocol.prepared_request_issues(
@@ -2121,13 +2219,15 @@ class DecisionClient:
         try:
             self._validate_input(state, questions)
         except DecisionInputError as exc:
-            return self._prepared(start, dp=dp, reason=REASON_INPUT_INCOMPLETE, detail=_scrub_detail(exc))
+            return self._prepared(start, dp=dp, reason=REASON_INPUT_INCOMPLETE, detail=_scrub_detail(exc),
+                                  ballot_notice=ballot_notice)
         if not protocol.decision_material_sources._fits(
             state, questions, self.cfg.max_state_bytes, self.cfg.max_total_tokens,
             self.cfg.max_state_plus_question_tokens,
         ):
             return self._prepared(start, dp=dp, reason=REASON_BUDGET_EXHAUSTED,
-                                  detail="prepared request exceeds the configured material budget")
+                                  detail="prepared request exceeds the configured material budget",
+                                  ballot_notice=ballot_notice)
         if preview_only or expected_snapshot is not None:
             identity = [dp, state, questions, options, self.last_file_evidence, protocol.get_decision_point(dp).questions_version,
                         self.cfg.max_questions, self.cfg.max_state_bytes, self.cfg.max_total_tokens,
@@ -2138,7 +2238,8 @@ class DecisionClient:
             if expected_snapshot is not None and digest != expected_snapshot:
                 return self._prepared(start, dp=dp, reason=REASON_INPUT_INCOMPLETE,
                                       issues=(("preparation", "prepared snapshot changed; preview current evidence"),),
-                                      detail="prepared snapshot changed; no request sent")
+                                      detail="prepared snapshot changed; no request sent",
+                                      ballot_notice=ballot_notice)
             if preview_only:
                 references = state.get("references", {})
                 return {"status": "ready", "snapshot": digest, "attempts": 0, "transport": "not-sent",
@@ -2148,7 +2249,8 @@ class DecisionClient:
                         "historical_references": {name: entry for name, entry in references.items()
                                                   if entry["kind"] == "historical-criterion"},
                         "sources": [{"path": item["path"], "lines": item["included_lines"]}
-                                    for item in state.get("evidence_sources", [])]}
+                                    for item in state.get("evidence_sources", [])],
+                        **({"ballot_notice": ballot_notice} if ballot_notice is not None else {})}
         # Retain a separate decode contract: the caller and injected backend
         # may mutate their own mappings while the network call is in flight.
         # A wire option always means the pair rendered before that call.
@@ -2170,6 +2272,7 @@ class DecisionClient:
                     "prepared request rejected by the transport input contract "
                     f"({_scrub_detail(exc)}); no request sent"
                 ),
+                ballot_notice=ballot_notice,
             )
         finally:
             self._pinned_credential_snapshot = previous_pin
@@ -2192,6 +2295,7 @@ class DecisionClient:
                 reason=response.get("reason"),
                 detail=self.last_detail
                 or f"transport unavailable: {response.get('reason')}",
+                ballot_notice=ballot_notice,
                 **shared,
             )
         raw_answers = response.get("answers") or {}
@@ -2207,6 +2311,7 @@ class DecisionClient:
                 issues=(("decision_selection", str(exc)),),
                 detail="the answered selection is not a prepared legal pair; no second call made",
                 answers=raw_answers,
+                ballot_notice=ballot_notice,
                 **shared,
             )
         choice = (answers.get(business_qid) or {}).get("value")
@@ -2225,6 +2330,7 @@ class DecisionClient:
                     "no default selection applied, no second call made"
                 ),
                 answers=answers,
+                ballot_notice=ballot_notice,
                 **shared,
             )
         selected = options[raw_answers[decision_backends.PREPARED_SELECTION_QUESTION_ID]["value"]]
@@ -2241,6 +2347,7 @@ class DecisionClient:
             prepared_at=str(frozen_preparation["prepared_at"]),
             answers=answers,
             business_decisions=1,
+            ballot_notice=ballot_notice,
             **shared,
         )
 
@@ -2284,6 +2391,7 @@ class DecisionClient:
         model: str | None = None,
         confidence_source: str = CONFIDENCE_SOURCE_UNKNOWN,
         latency_ms: int | None = None,
+        ballot_notice: dict | None = None,
     ) -> dict:
         """Build one frozen :data:`_PREPARED_RESULT_FIELDS` mapping (never raises)."""
         if reason is not None and reason not in _PREPARED_REASONS:
@@ -2321,6 +2429,7 @@ class DecisionClient:
                 "model": _redact(str(model)) if model else None,
                 "confidence_source": confidence_source,
                 "latency_ms": int(latency),
+                "ballot_notice": dict(ballot_notice) if isinstance(ballot_notice, Mapping) else None,
             }
         )
         return result
