@@ -38,6 +38,38 @@ describe("replan context and triggers", () => {
 		}
 	});
 
+	it("accepts the lightweight amend action in the replan tool schema", () => {
+		const tools: ToolDefinition[] = [];
+		registerReplanTool(
+			{ registerTool: (tool: ToolDefinition) => tools.push(tool) } as unknown as ExtensionAPI,
+			".",
+			() => "self",
+		);
+		const tool = tools[0];
+		if (!tool) throw new Error("replan tool missing");
+		const plan = {
+			action: "amend",
+			reason: "correct an artifact path in the failed review card",
+			units: [
+				{
+					id: "fixed",
+					markdown: "type: review\ntimeout: 30\n",
+					depends_on: [],
+					resources: [],
+					covers: ["AC-001"],
+					reuse: "the original card",
+					first_check: "read the corrected path",
+					expected: "a report file",
+				},
+			],
+		};
+		expect(Check(tool.parameters, { operation: "preview", key: "demo", plan })).toBe(true);
+		expect(Check(tool.parameters, { operation: "preview", key: "demo", plan: { ...plan, action: "unknown" } })).toBe(
+			false,
+		);
+		expect(tool.description).toContain("plan.action=amend");
+	});
+
 	it.each(["done", "failed", "needs-clarification", "lost"] as const)(
 		"scopes %s readback instructions and delivers each terminal only once",
 		async (status) => {

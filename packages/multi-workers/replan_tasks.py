@@ -132,6 +132,132 @@ def closure_coverage(plan: str, design: str) -> dict:
     return closure
 
 
+AMEND_TERMINAL = frozenset({"failed", "needs-clarification", "lost"})
+AMEND_IMMUTABLE_SECTIONS = ("写入允许面", "写入禁止面", "验收命令")
+
+
+def card_header_fields(markdown: str) -> dict[str, str]:
+    head = re.split(r"(?m)^##[ \t]", markdown, maxsplit=1)[0]
+    fields = {}
+    for line in head.splitlines():
+        match = re.fullmatch(r"([A-Za-z_][\w-]*):[ \t]*(.*)", line.strip())
+        if match:
+            fields[match.group(1)] = match.group(2).strip()
+    return fields
+
+
+def card_immutable_sections(markdown: str) -> dict[str, str]:
+    return {name: scope_review.section(markdown, 2, name) or "" for name in AMEND_IMMUTABLE_SECTIONS}
+
+
+def amendment_family(project: Path, key_dir: Path, card_ref: str) -> tuple[set[str], int]:
+    """Cards produced by amend from one root, plus unsuccessful runs in that family."""
+    producers = {}
+    for record in records(key_dir):
+        if record["state"] == "applied" and record.get("plan", {}).get("action") == "amend":
+            for unit in record["plan"]["units"]:
+                producers.setdefault(card_identity(f"tasks/{unit['id']}.md"), record)
+    family = {card_identity(card_ref)}
+    frontier = [card_identity(card_ref)]
+    while frontier:
+        producer = producers.get(frontier.pop())
+        if producer and (parent := card_identity(producer["source"]["card"])) not in family:
+            family.add(parent)
+            frontier.append(parent)
+    changed = True
+    while changed:
+        changed = False
+        for child, record in producers.items():
+            if card_identity(record["source"]["card"]) in family and child not in family:
+                family.add(child)
+                changed = True
+    failures = 0
+    for row in worker_rows(project, key_dir.name):
+        if row["status"] not in AMEND_TERMINAL:
+            continue
+        head = body(key_dir / "workers" / identifier(row["task_key"]) / "task.md")
+        used = card_identity(mw_common.read_task_header_scalar(head, "card_path") or "")
+        if used in family:
+            failures += 1
+    return family, failures
+
+
+def applied_amendment(key_dir: Path, ref: str) -> tuple[dict, dict] | None:
+    for record in records(key_dir):
+        if record["state"] == "applied" and record.get("plan", {}).get("action") == "amend":
+            for unit in record["plan"]["units"]:
+                if card_identity(f"tasks/{unit['id']}.md") == card_identity(ref):
+                    return record, unit
+    return None
+
+
+def validate_amendment(project: Path, key_dir: Path, current: dict, plan: dict, unit: dict, md: str) -> int:
+    """A text-only successor: same scope, same write face, one failed run."""
+    facts = current["facts"]
+    if facts.get("status") not in AMEND_TERMINAL:
+        raise ValueError("amend: the source worker must be failed, needs-clarification or lost; use the existing plan")
+    if plan.get("retained"):
+        raise ValueError("amend: retained obligations are not allowed; use narrow/split")
+    coverage = set(current["coverage"])
+    if not unit["covers"] or set(unit["covers"]) != coverage:
+        raise ValueError(f"amend: covers must stay {sorted(coverage)}; use narrow/split")
+    if not isinstance(plan.get("reason"), str) or len(plan["reason"].strip()) < 8:
+        raise ValueError("amend: name the concrete card defect being corrected")
+    run_id = facts.get("run_id")
+    if not isinstance(run_id, str) or not run_id:
+        raise ValueError("amend: the failed run id is unavailable; use narrow/split")
+    if mw_common.read_task_header_scalar(md, "parent_worker_run") != run_id:
+        raise ValueError(f"amend: parent_worker_run must name the failed run {run_id}")
+    parent_ref = facts["card"]
+    parent_path = source_card(key_dir, parent_ref)
+    if not parent_path.is_file():
+        raise ValueError(f"amend: parent card {parent_ref} is unavailable")
+    parent_text = body(parent_path).replace("\r\n", "\n")
+    ignored = "parent_worker_run"
+    parent_fields = {k: v for k, v in card_header_fields(parent_text).items() if k != ignored}
+    new_fields = {k: v for k, v in card_header_fields(md).items() if k != ignored}
+    if parent_fields != new_fields:
+        raise ValueError("amend: card headers other than parent_worker_run must stay unchanged")
+    if card_immutable_sections(parent_text) != card_immutable_sections(md):
+        raise ValueError("amend: write face, forbidden face and acceptance command must stay unchanged")
+    parent_unit = next((u for r in records(key_dir) if r["state"] in {"applied", "publishing"}
+                       for u in r["plan"]["units"]
+                       if card_identity(f"tasks/{u['id']}.md") == card_identity(parent_ref)), None)
+    if sorted(unit["depends_on"]) != (sorted(parent_unit["depends_on"]) if parent_unit else []):
+        raise ValueError("amend: dependencies must match the parent card; use narrow/split")
+    parent_resources = parent_unit.get("resources") if parent_unit else None
+    if (parent_resources or []) != (unit.get("resources") or []):
+        raise ValueError("amend: declared resources must match the parent card")
+    _, failures = amendment_family(project, key_dir, parent_ref)
+    if failures >= 2:
+        raise ValueError("escalation-required: this card family has at least two unsuccessful runs; "
+                         "use narrow/split with a full plan and scope review")
+    return failures
+
+
+def amendment_evidence(project: Path, key_dir: Path, record: dict, current: dict, unit: dict,
+                       version: str, failures: int) -> dict:
+    """Machine approval frozen with the plan: no hand-written scope-review entry."""
+    parent_ref = current["facts"]["card"]
+    parent_path = source_card(key_dir, parent_ref)
+    published = {"id": record["id"], "version": version}
+    sections = card_immutable_sections(unit["markdown"])
+    return {
+        "kind": "lightweight-amendment",
+        "version": version,
+        "parent_card": parent_ref,
+        "parent_card_sha256": mw_common.sha256_eol_normalized(parent_path),
+        "card": f"tasks/{unit['id']}.md",
+        "card_sha256": hashlib.sha256(card_text(published, unit).encode("utf-8")).hexdigest(),
+        "source_run": current["facts"]["run_id"],
+        "coverage": sorted(unit["covers"]),
+        "immutable_sections_sha256": hashlib.sha256(
+            "\n".join(f"{name}={text}" for name, text in sections.items()).encode("utf-8")).hexdigest(),
+        "failures": failures,
+        "reason": record["plan"]["reason"],
+    }
+
+
 def timestamp(value: object) -> datetime | None:
     if isinstance(value, str):
         try:
@@ -368,7 +494,7 @@ def applied_lineage(known: list[dict], ref: str) -> list[tuple[dict, dict]]:
         if ref in seen or len(matches) != 1:
             raise ValueError("cyclic or ambiguous replan ancestry")
         record, unit = matches[0]
-        if record["state"] != "applied" or record["plan"]["action"] not in {"narrow", "split"}:
+        if record["state"] != "applied" or record["plan"]["action"] not in {"narrow", "split", "amend"}:
             raise ValueError("incomplete applied replan ancestry")
         lineage.append((record, unit))
         seen.add(ref)
@@ -381,14 +507,17 @@ def applied_lineage(known: list[dict], ref: str) -> list[tuple[dict, dict]]:
 def preview(project: Path, key_dir: Path, current: dict, plan: dict) -> dict:
     units = plan["units"]
     choice = plan["action"]
-    if choice not in {"split", "narrow", "direct-exec", "escalate", "schedule"}:
+    if choice not in {"split", "narrow", "amend", "direct-exec", "escalate", "schedule"}:
         raise ValueError("unknown disposition")
     if not isinstance(plan.get("reason"), str) or not plan["reason"].strip():
         raise ValueError("explain the remaining work or scheduling decision")
     if not isinstance(units, list) or (choice == "split" and len(units) < 2) or (
-        choice == "narrow" and len(units) != 1) or (choice not in {"narrow", "split"} and units):
+        choice in {"narrow", "amend"} and len(units) != 1) or (
+            choice not in {"narrow", "split", "amend"} and units):
         raise ValueError("split requires multiple units; narrow requires one; other actions publish no cards")
     retained = plan.get("retained", {})
+    if choice == "amend" and retained:
+        raise ValueError("amend: retained obligations are not allowed; use narrow/split")
     if not isinstance(retained, dict) or not all(isinstance(v, str) and v.strip() for v in retained.values()):
         raise ValueError("retained obligations require evidence or a named remaining owner")
     proofs = retained_proof(project, key_dir, current, retained)
@@ -404,6 +533,7 @@ def preview(project: Path, key_dir: Path, current: dict, plan: dict) -> dict:
     coverage = set(retained)
     graph, faces, resources = {}, {}, {}
     source = current["facts"]
+    amend_failures = 0
     if units and source["status"] == "unstarted":
         lineage = applied_lineage(records(key_dir), source["card"])
         if lineage:
@@ -421,6 +551,8 @@ def preview(project: Path, key_dir: Path, current: dict, plan: dict) -> dict:
             if not isinstance(unit.get(field), str) or not unit[field].strip():
                 raise ValueError(f"{stem}: missing {field}")
         md = unit["markdown"].replace("\r\n", "\n").replace("\r", "\n")
+        if choice == "amend":
+            amend_failures = validate_amendment(project, key_dir, current, plan, unit, md)
         if deadline_parent and mw_common.read_task_header_scalar(md, "parent_worker_run") != deadline_parent:
             raise ValueError(f"{stem}: parent_worker_run must name the timed-out run {deadline_parent}")
         role = mw_common.read_task_header_scalar(md, "type")
@@ -502,15 +634,19 @@ def preview(project: Path, key_dir: Path, current: dict, plan: dict) -> dict:
     scope = scope_review.Scope(key_dir)
     if scope.reviews is not None:
         scope.check_plan()
-        review = scope.review("replans", version)
-        if review["anchor"] not in current["coverage"]:
-            raise ValueError("scope-review: replan must retain an anchor from the original task")
-        for unit in units:
-            if not set(unit["covers"]).issubset(current["coverage"]):
-                raise ValueError(f"scope-review: {unit['id']} adds coverage outside the original task")
+        if choice != "amend":
+            review = scope.review("replans", version)
+            if review["anchor"] not in current["coverage"]:
+                raise ValueError("scope-review: replan must retain an anchor from the original task")
+            for unit in units:
+                if not set(unit["covers"]).issubset(current["coverage"]):
+                    raise ValueError(f"scope-review: {unit['id']} adds coverage outside the original task")
+        elif set(units[0]["covers"]) != set(current["coverage"]):
+            raise ValueError("scope-review: amend must retain the original coverage")
     return {"version": version, "basis_id": "replan-" + version[:24], "action": choice,
             "initial_batch": existing[:1] or [s for s in ordered if not waiting[s]],
-            "ready_existing": existing, "waiting": waiting}
+            "ready_existing": existing, "waiting": waiting,
+            **({"amend_failures": amend_failures} if choice == "amend" else {})}
 
 
 def decision(project: Path, key: str, source: dict, prepared: dict, ref: str):
@@ -696,6 +832,11 @@ def execute(project: Path, req: dict) -> dict:
             raise ValueError("source already handled; select its remaining successor")
         plan = req["plan"] if op == "preview" else record["plan"]
         verdict = preview(project, key_dir, current, plan)
+        if op == "apply" and plan["action"] == "amend":
+            expected = amendment_evidence(project, key_dir, record, current, plan["units"][0],
+                                          verdict["version"], verdict["amend_failures"])
+            if record.get("amendment") != expected:
+                raise ValueError("amendment evidence changed; preview again")
         if op == "preview":
             if record["state"] == "publishing":
                 if record["snapshot"] == current["snapshot"]:
@@ -717,6 +858,10 @@ def execute(project: Path, req: dict) -> dict:
                                                         ("plan", "version", "snapshot", "decision_id", "action_evidence",
                                                          "decision_source", "applied_claim")})
             record.update(state="previewed", source=current["facts"], plan=plan, version=verdict["version"], snapshot=req["snapshot"])
+            if plan["action"] == "amend":
+                record["amendment"] = amendment_evidence(
+                    project, key_dir, record, current, plan["units"][0],
+                    verdict["version"], verdict["amend_failures"])
             save(target, record)
             return {**verdict, "snapshot": current["snapshot"], "issue": record["id"],
                     "live_workers": current["live_workers"]}
@@ -1047,6 +1192,25 @@ def scope_dispatch_refusal(key_dir: Path, ref: str, pin: str | None, *, allow_ca
         if scope.reviews is None:
             return None
         scope.check_plan()
+        amendment = applied_amendment(key_dir, ref)
+        if amendment:
+            record, unit = amendment
+            evidence = record.get("amendment")
+            card = key_dir / ref
+            exact = mw_common.sha256_eol_normalized(card) if card.is_file() and card.resolve() == card else ""
+            parent_ref = evidence.get("parent_card") if isinstance(evidence, dict) else None
+            parent = key_dir / parent_ref if isinstance(parent_ref, str) and parent_ref.casefold().startswith("tasks/") else None
+            parent_hash = (mw_common.sha256_eol_normalized(parent)
+                           if parent and parent.is_file() and parent.resolve() == parent else "")
+            if (not isinstance(evidence, dict) or not exact
+                    or card_identity(str(evidence.get("card", ""))) != card_identity(ref)
+                    or evidence.get("card_sha256") != exact or (pin and pin != exact)
+                    or not parent_hash or evidence.get("parent_card_sha256") != parent_hash
+                    or evidence.get("source_run") != record["source"].get("run_id")
+                    or evidence.get("coverage") != sorted(unit["covers"])
+                    or evidence.get("failures") != 1):
+                raise ValueError(f"{ref}: lightweight amendment evidence is missing or changed")
+            return None
         review = scope.check_card(ref, pin)
         anchors = scope.task_anchors.get(Path(ref).stem.casefold().removeprefix("t-"), set())
         if review["anchor"] in anchors:
@@ -1140,7 +1304,7 @@ def admission(project: Path, owner: str, task: str, ref: str, *, attempt: int = 
     # A dependent keeps its original edge when an upstream card is split again
     # or closed by the PM. A takeover still inherits the card's prerequisites.
     replacements = {by_card[r["source"]["card"]][1]["id"]: {u["id"] for u in r["plan"]["units"]}
-                    for r in known if r["state"] == "applied" and r["plan"]["action"] in {"split", "narrow"}
+                    for r in known if r["state"] == "applied" and r["plan"]["action"] in {"split", "narrow", "amend"}
                     and r["source"]["card"] in by_card
                     and all(str(ref).startswith("evidence/") for ref in r["plan"].get("retained", {}).values())}
     rows_by_task = {row["task_key"]: row for row in rows}

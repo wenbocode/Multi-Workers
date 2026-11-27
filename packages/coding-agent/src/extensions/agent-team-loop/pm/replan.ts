@@ -70,7 +70,8 @@ export function registerReplanTool(pi: ExtensionAPI, project: string, claim: () 
 		description:
 			"Replan when remaining work must change, a retry is refused by replan-required, or the user requests replanning. Inspect the specific task and reuse issue/snapshot until source evidence changes. Routine resume and successful completion follow the existing plan. Key inventory defaults to a bounded issues page and counts. Request section/offset only as needed. Preview the proposed change, then apply the frozen plan. " +
 			"Apply split, narrow and direct-exec directly as the PM, with acceptance evidence for completed takeover work. A decision_id is optional for these actions. Escalate requires a matching dp-pm-steer decision_id. When preparing a steering decision, use preview.basis_id and omit DP task_key for an unstarted card. For a started card use facts.task. When applying escalations or decision-backed takeovers, first perform the action and pass its executed decision_receipt event_id as action_evidence. Schedule reorders existing independent work. " +
-			"For changed historical deadline evidence, use inspect_deadline_recovery with card and exact parent run, review the observed differences, then authorize_deadline_recovery with the same card, parent, snapshot and recovery_reason. Dispatch an approved ordinary successor with its card timeout. A successor that declares a fixed child budget uses a fresh PM stage allocation.",
+			"For changed historical deadline evidence, use inspect_deadline_recovery with card and exact parent run, review the observed differences, then authorize_deadline_recovery with the same card, parent, snapshot and recovery_reason. Dispatch an approved ordinary successor with its card timeout. A successor that declares a fixed child budget uses a fresh PM stage allocation. " +
+			"Three tiers: L0 normal resume, worker success and existing ready cards follow the current plan without replan_tasks; L1 use plan.action=amend once after a failed/needs-clarification/lost run to correct card text (wrong paths, delivery format) while keeping headers, write face, acceptance command, covers and dependencies unchanged, with parent_worker_run bound to the failed run; the framework freezes a machine amendment record instead of requiring hand-written scope-review approvals. L2 after a second unsuccessful run in the same card family, or for any scope/dependency/authority change, use narrow/split (and a dp-pm-steer decision for escalate); amend then refuses with escalation-required.",
 		parameters: Type.Object({
 			operation: Type.Union([
 				Type.Literal("inspect"),
@@ -107,6 +108,7 @@ export function registerReplanTool(pi: ExtensionAPI, project: string, claim: () 
 					action: Type.Union([
 						Type.Literal("split"),
 						Type.Literal("narrow"),
+						Type.Literal("amend"),
 						Type.Literal("direct-exec"),
 						Type.Literal("escalate"),
 						Type.Literal("schedule"),

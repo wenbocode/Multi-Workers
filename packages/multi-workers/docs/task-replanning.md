@@ -12,6 +12,18 @@
 
 正常接续、worker 成功和继续派发现有任务沿用当前计划，不例行调用重规划。剩余工作确需调整、重派被 `replan-required` 拒绝或用户要求重划时，优先检查具体 `task`。同一任务证据未变时复用已有 `issue` / `snapshot`；只有提出计划变更才调用 `preview`，来源变化或工具报告快照失效后重新检查。
 
+## 三级重规划（L0 / L1 / L2）
+
+| 层级 | 触发 | PM 动作 |
+| --- | --- | --- |
+| L0 | worker 成功、正常接续、计划里还有现成可派卡 | 沿用当前计划直接派发，不调用 `replan_tasks` |
+| L1 | 同一张卡第一次 `failed` / `needs-clarification` / `lost`，且缺陷只在卡文本（工件路径笔误、交付格式漏写 `report.md`、上下文表述） | `preview` 用 `action=amend`，`apply` 后按原派发入口发后继卡 |
+| L2 | 同一卡家族累计两次不达预期，或需要改 AC/范围/依赖/资源/写面、拆卡、上抛 | `narrow` / `split`；`escalate` 仍需匹配的 `dp-pm-steer` 裁决 |
+
+`amend` 只发布一张后继卡，逐项约束：`parent_worker_run` 必须等于失败运行的 `run_id`；除该表头项外，卡的其余表头、`写入允许面`、`写入禁止面`、`验收命令` 与原卡逐字相同；`covers` 等于原覆盖、`retained` 为空、依赖与 `resources` 等于父卡；`reason` 写明具体缺陷。满足这些条件时，`preview` 把机器修订记录（父卡/新卡 sha256、父 run、coverage、不可变章节 sha256、失败次数、理由）冻结进 `evidence/replan/<issue>.json` 的 `amendment` 块，`apply` 复核同一份记录；派发准入按该记录重算哈希，因此 L1 不要求在 `scope-review.json` 里预写 `replans[version]` 或 `cards[ref]` 审批。计划级 `scope-review.json` 的 `plan` 复核仍然有效。
+
+失败次数按「原卡 + 由 `amend` 发布的后继卡」这一卡家族累计，换 `task_key` 不重置。累计达到 2 时 `preview(action=amend)` 返回 `escalation-required:`，点名 `narrow`/`split`；同一张修订卡的重派仍被 `replan-required` 拒绝。机器修订记录被改动或卡被改字时，派发准入返回 `scope-review` 拒绝，不会静默放行。
+
 key 级 `inspect` 默认只返回 `issues` 的一页（需处理事项优先）和各列表的 `counts`。需要时指定 `section: issues | cards | workers | applied_plans`，以 `offset` / `limit` 翻页，默认 20 条，上限 50 条。`page` 返回总数与 `next_offset`。单任务检查使用 `evidence_refs` 提供项目相对路径，PM 只在需要时读取原卡、报告或其他证据。后端继续根据完整材料计算快照，preview 和派发校验仍检查全部在途任务。
 
 | PM 工具操作 | 输入 | 结果 |

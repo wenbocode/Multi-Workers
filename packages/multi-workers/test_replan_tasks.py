@@ -3,8 +3,12 @@ import copy
 import hashlib
 import json
 import os
+import re
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -15,6 +19,7 @@ import decision_lifecycle
 import decision_wire
 import mw_common
 import replan_tasks as rp
+import scope_review
 from autopilot import conductor, dispatch, timeline as timeline_mod
 
 
@@ -945,3 +950,188 @@ def test_trim_inventory_only_surfaces_active_workers(fixture):
     assert result["workers"] == [{"task": "live", "status": "running"}]
     assert result["active_workers"] == 1
     assert result["total_workers"] == 2
+
+
+AMEND_GOAL = (
+    "Goal ID: demo/GOAL-01\n"
+    "目标: 只读复核同一份合同证据并交付报告。\n"
+    "范围边界: 只核对现有工件，不改验收标准。\n"
+    "停止条件: 报告存在且逐项判定完整。"
+)
+AMEND_REASON = "three artifact paths in the card pointed at the project root instead of the key directory"
+
+
+def amend_fixture(tmp_path):
+    """A failed run in a key whose plan/card reviews are active."""
+    project = tmp_path.resolve()
+    key = project / ".agenticdoc" / "demo"
+    put(key.parent / "target.yml", "active: single\n")
+    put(key.parent / "_index.parallel", "| demo | active | EXECUTE | host:1 | | | now |\n")
+    base = card("original", "AC-001 AC-002")
+    put(key / "tasks/base.md", base)
+    put(key / "spec.md", "## §0 Goal Alignment\n### spec_goal\n" + AMEND_GOAL
+        + "\n\n## AC\n| AC-001 | 合同 |\n| AC-002 | 证据 |\n")
+    put(key / "plan.md", "## 保留任务\n| 任务 | 产出 |\n| --- | --- |\n| T-fix | 复核 |\n"
+        "## 闭环覆盖\n| AC-001 | T-fix | VC-001 |\n| AC-002 | T-fix | VC-002 |\n")
+    put(key / "design.md", "### 必要功能路径\n| FLOW-001 | 只读入口 | 报告 | VC-001 |\n")
+    verdict = {"verdict": "approve", "anchor": "AC-001", "entry": "read",
+               "failure": "无报告", "minimum": "写报告"}
+    ledger = {"goal_sha256": scope_review.sha(AMEND_GOAL),
+              "plan_sha256": scope_review.sha(scope_review.read(key / "plan.md")),
+              "plan": {"T-fix": verdict},
+              "cards": {"tasks/base.md": {**verdict, "sha256": dispatch.card_digest(key / "tasks/base.md")}}}
+    put(key / scope_review.REVIEW_FILE, json.dumps(ledger, ensure_ascii=False))
+    folder = key / "workers" / "old"
+    put(folder / "task.md", "type: coding\ncard_path: tasks/base.md\ntimeout: 1\n\n## 要求\nold\n")
+    run = {"run_id": "old@2026-11-17T00:00:00Z", "task_key": "old", "owner_key": "demo",
+           "status": "failed", "started_at": "2026-11-17T00:00:00Z", "ended_at": "2026-11-17T00:01:00Z"}
+    put(folder / "run.json", json.dumps(run))
+    put(folder / "output.md", "no product\n")
+    row = {"task_key": "old", "status": "failed", "task_path": str(folder / "task.md"),
+           "cli": "pi", "provider": "timi", "dispatched_at": run["started_at"],
+           "updated_at": run["ended_at"], "model": "", "origin": "manual"}
+    mw_common.upsert_worker_row(mw_common.workers_path(project), row)
+    return project, key, folder, row, base
+
+
+def cli(project, operation, **args):
+    """The real PM entry: requestReplan spawns replan_tasks.py with JSON on stdin."""
+    payload = json.dumps({"project": str(project), "key": "demo", "claim": "host:1",
+                          "operation": operation, **args})
+    result = subprocess.run([sys.executable, "-B", "-X", "utf8", str(Path(rp.__file__).resolve())],
+                            input=payload, capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+def amended_card(original, requirement, run_id):
+    text = re.sub(r"(?m)^parent_worker_run:.*\n", "", original)
+    text = text.replace("timeout: 8\n", f"timeout: 8\nparent_worker_run: {run_id}\n")
+    return re.sub(r"(?ms)^## 要求\n.*?(?=\n## )", "## 要求\n" + requirement, text)
+
+
+def amend_unit(inspected, original, name="fixed", requirement="AC-001 AC-002 corrected path", **overrides):
+    value = {"id": name, "markdown": amended_card(original, requirement, inspected["facts"]["run_id"]),
+             "covers": list(inspected["coverage"]), "depends_on": [], "resources": [],
+             "reuse": "the original card", "first_check": "read the corrected path",
+             "expected": "a report file"}
+    value.update(overrides)
+    return value
+
+
+def amend_plan(unit_value, reason=AMEND_REASON):
+    return {"action": "amend", "reason": reason, "retained": {}, "units": [unit_value]}
+
+
+def test_amend_publishes_via_cli_without_scope_approval(tmp_path):
+    project, key, _folder, _row, base = amend_fixture(tmp_path)
+    inspected = cli(project, "inspect", task="old")
+    assert inspected["ok"] is True, inspected
+    unit_value = amend_unit(inspected, base)
+    plan = amend_plan(unit_value)
+    prepared = cli(project, "preview", issue=inspected["issue"], snapshot=inspected["snapshot"], plan=plan)
+    assert prepared["ok"] is True, prepared
+    applied = cli(project, "apply", issue=inspected["issue"], snapshot=inspected["snapshot"],
+                  version=prepared["version"], plan=plan)
+    assert applied["ok"] is True, applied
+    published = key / "tasks/fixed.md"
+    assert published.is_file()
+    record = json.loads(rp.body(next((key / "evidence" / "replan").glob("*.json"))))
+    evidence = record["amendment"]
+    assert evidence["kind"] == "lightweight-amendment"
+    assert evidence["source_run"] == "old@2026-11-17T00:00:00Z"
+    assert evidence["parent_card"] == "tasks/base.md"
+    assert evidence["parent_card_sha256"] == mw_common.sha256_eol_normalized(key / "tasks/base.md")
+    assert evidence["card_sha256"] == mw_common.sha256_eol_normalized(published)
+    assert evidence["coverage"] == sorted(unit_value["covers"])
+    assert evidence["failures"] == 1
+    assert evidence["version"] == prepared["version"]
+    ledger = json.loads(rp.body(key / scope_review.REVIEW_FILE))
+    assert prepared["version"] not in ledger.get("replans", {})
+    assert "tasks/fixed.md" not in ledger.get("cards", {})
+    assert cli(project, "admission", task="fixed", card="tasks/fixed.md") == {"ok": True, "reason": None}
+
+
+def test_amend_rejects_scope_header_and_face_changes(tmp_path):
+    project, key, _folder, _row, base = amend_fixture(tmp_path)
+    inspected = tool(project, "inspect", task="old")
+    args = {name: inspected[name] for name in ("issue", "snapshot")}
+    good = amend_unit(inspected, base)
+
+    def refused(unit_value, match, reason=AMEND_REASON):
+        with pytest.raises(ValueError, match=match):
+            tool(project, "preview", **args, plan=amend_plan(unit_value, reason))
+
+    refused({**good, "covers": ["AC-001"]}, "covers must stay")
+    refused({**good, "depends_on": ["other"]}, "dependencies must match")
+    refused(good, "concrete card defect", reason="x")
+    with pytest.raises(ValueError, match="retained obligations"):
+        tool(project, "preview", **args, plan={**amend_plan(good), "retained": {"AC-002": "evidence/x.md"}})
+    changed_header = good["markdown"].replace("timeout: 8\n", "timeout: 9\n")
+    refused({**good, "markdown": changed_header}, "headers other than parent_worker_run")
+    changed_face = good["markdown"].replace("- src/original.py", "- src/other.py")
+    refused({**good, "markdown": changed_face}, "write face")
+    wrong_run = amended_card(base, "AC-001 AC-002 corrected path", "some-other-run")
+    refused({**good, "markdown": wrong_run}, "parent_worker_run must name the failed run")
+    assert not (key / "tasks/fixed.md").exists()
+    mw_common.update_status(project, "old", "done")
+    done = tool(project, "inspect", task="old")
+    with pytest.raises(ValueError, match="source worker must be failed"):
+        tool(project, "preview", issue=done["issue"], snapshot=done["snapshot"],
+             plan=amend_plan(amend_unit(done, base)))
+
+
+def test_amend_escalates_after_second_failure(tmp_path):
+    project, key, _folder, _row, base = amend_fixture(tmp_path)
+    inspected = cli(project, "inspect", task="old")
+    plan = amend_plan(amend_unit(inspected, base))
+    prepared = cli(project, "preview", issue=inspected["issue"], snapshot=inspected["snapshot"], plan=plan)
+    assert prepared["ok"] is True, prepared
+    assert cli(project, "apply", issue=inspected["issue"], snapshot=inspected["snapshot"],
+               version=prepared["version"], plan=plan)["ok"] is True
+    assert cli(project, "admission", task="fixed", card="tasks/fixed.md")["ok"] is True
+    second = key / "workers" / "fixed2"
+    put(second / "task.md", "type: coding\ncard_path: tasks/fixed.md\ntimeout: 1\n\n## 要求\nretry\n")
+    run = {"run_id": "fixed2@2026-11-17T00:05:00Z", "task_key": "fixed2", "owner_key": "demo",
+           "status": "needs-clarification", "started_at": "2026-11-17T00:05:00Z",
+           "ended_at": "2026-11-17T00:06:00Z"}
+    put(second / "run.json", json.dumps(run))
+    put(second / "output.md", "no product\n")
+    mw_common.upsert_worker_row(mw_common.workers_path(project), {
+        "task_key": "fixed2", "status": "needs-clarification", "task_path": str(second / "task.md"),
+        "cli": "pi", "provider": "timi", "dispatched_at": run["started_at"],
+        "updated_at": run["ended_at"], "model": "", "origin": "manual"})
+    second_inspect = cli(project, "inspect", task="fixed2")
+    assert second_inspect["ok"] is True, second_inspect
+    parent = rp.body(key / "tasks/fixed.md")
+    second_plan = amend_plan(amend_unit(second_inspect, parent, name="fixed3"))
+    refused = cli(project, "preview", issue=second_inspect["issue"],
+                  snapshot=second_inspect["snapshot"], plan=second_plan)
+    assert refused["ok"] is False
+    assert refused["reason"].startswith("escalation-required:")
+    assert "narrow/split" in refused["reason"]
+    blocked = cli(project, "admission", task="fixed", card="tasks/fixed.md")
+    assert blocked["ok"] is False
+    assert blocked["reason"].startswith("replan-required:")
+    assert not (key / "tasks/fixed3.md").exists()
+
+
+def test_amend_normalizes_omitted_resources(tmp_path):
+    """Omitted resources and an explicit empty list both mean no exclusive resource."""
+    project, key, _folder, _row, base = amend_fixture(tmp_path)
+    inspected = cli(project, "inspect", task="old")
+    unit_value = amend_unit(inspected, base)
+    omitted = {name: value for name, value in unit_value.items() if name != "resources"}
+    plan = amend_plan(omitted)
+    prepared = cli(project, "preview", issue=inspected["issue"], snapshot=inspected["snapshot"], plan=plan)
+    assert prepared["ok"] is True, prepared
+    assert cli(project, "apply", issue=inspected["issue"], snapshot=inspected["snapshot"],
+               version=prepared["version"], plan=plan)["ok"] is True
+    assert (key / "tasks/fixed.md").is_file()
+    unrelated = amend_fixture(tmp_path / "second")
+    project2, key2, _folder2, _row2, base2 = unrelated
+    inspected2 = cli(project2, "inspect", task="old")
+    args2 = {name: inspected2[name] for name in ("issue", "snapshot")}
+    with pytest.raises(ValueError, match="declared resources"):
+        tool(project2, "preview", **args2, plan=amend_plan(amend_unit(inspected2, base2, resources=["gpu"])))
+    assert not (key2 / "tasks/fixed.md").exists()

@@ -4,6 +4,10 @@
 
 ### Added
 
+- The `replan_tasks` tool now accepts `plan.action=amend` and its description states the L0/L1/L2 trigger rules: L0 routine continuation without replanning, L1 one text-only card correction after a failed run, L2 `narrow`/`split` after a second failure or any scope change. Takes effect after a bundle rebuild and window `/reload`; source alone is not deployed.
+
+- `ask_decision` accepts a zero-field dp-QG call: `material` and `preparation` may be omitted, and the latest assistant text from the real session branch is bounded and forwarded as `window_text`. The returned `selection` and `basis` are mapped from the backend's authoritative `choice` / `basis_id` / `basis_text` with an answer-consistency check; explicit envelopes, the ordinary multi-choice ballot and the `pass` qualification chain are unchanged. Takes effect after a bundle rebuild and window `/reload`.
+
 - Added host-observed PM write journaling (mw-key-write-journal): `tool_result` events from successful `write`, `edit` and statically parseable `bash` writes append to `.agenticdoc/<key>/write-journal.jsonl`; worker windows are skipped because their `trace.log` already records writes. All of `.agenticdoc/` is excluded, ambiguous active keys are not guessed, and journal failures never fail a tool call. `advance_phase` with target `done` now finalizes the key change set through `change_set.py` and reports `CHANGE-SET: <path>` (or a loud unavailable/failed marker). Takes effect after `mw build --install` and a window `/reload`; source alone is not deployed.
 
 - Added `/mw context compact-model [provider/model|clear]` to choose a compact model in the current window's memory. Manual, automatic and overflow compaction use the selected provider's authentication and limits while task requests keep their model.

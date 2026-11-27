@@ -12,6 +12,10 @@
 
 ### Added
 
+- Added a lightweight `amend` replan tier (`mw-replan-amend-tier`): after a card's first failed / needs-clarification / lost run, a PM can publish one text-only successor card with `plan.action=amend` — same headers (except `parent_worker_run` bound to the failed run), same write face, acceptance command, coverage, dependencies and resources. `preview` freezes a machine amendment record (parent/new card sha256, failed run, coverage, immutable-section hash, failure count, reason) in `evidence/replan/<issue>.json`; `apply` re-checks it and dispatch admission recomputes the hashes, so no hand-written `scope-review.json` `replans[version]` or `cards[ref]` approval is needed. A second unsuccessful run in the same card family refuses with `escalation-required:` and points to `narrow`/`split`; normal resume and successful completion still follow the existing plan. See [task replanning](docs/task-replanning.md).
+
+- `mw decide run --stdin` and `decide draft` can now derive a dp-QG book when a PM request omits both `material` and `preparation`: the current independent Quality Gate Report supplies the criteria, `path@sha256` evidence paths and review status, while a bounded `window_text` carries the latest PM window output as a model-visible current fact only. An explicit envelope keeps the original path; `pass` eligibility, the current binding hash chain and the post-selection check are unchanged. No report means a zero-call refusal, never a review inferred from PM prose.
+
 - Added per-key change-set finalization (`change_set.py`): successful pi PM writes and existing worker `[WRITE_FILE]` trace events are saved as write events, then `done` writes `.agenticdoc/<key>/change-set.json` / `change-set.md` with deduplicated paths, sources, write times, closing sha256 and coverage. All of `.agenticdoc/` is excluded; no git, baseline, repository comparison or patch is involved. Codex-lite `done` now requires an explicit `## 修改面` write list in `achieved.md` and records a `change_set` pointer in `completion.json`. See the [Codex PM guide](docs/codex-pm.md).
 
 - Added `/mw ue-continue-develop-frame install` for dual projects. The installer stays within the Game `Plugins` directory and automatically checks the installed package. Failures include a log excerpt and the full log path.
@@ -208,6 +212,10 @@
 
 
 ### Fixed
+
+- Fixed the PM-free dp-QG derivation silently narrowing the review scope (mw-decide-qg-derived-scope): criterion rows of an independent Quality Gate Report without `path@sha256` were skipped, so a report mixing a hashed `PASS` row with a prose-only `FAIL` row derived a one-criterion review and could return `pass` over the reported failure. The derivation now takes the first report whose criterion rows are all evidenced; when none is, it refuses before any model call and names the report and each unevidenced row.
+
+- A prepared dp-QG envelope may now carry `window_text`, and a draft book may carry the same bounded current-window fact; neither is a machine review verdict.
 
 - dp-QG with zero declared findings and no current independent review binding is now refused before any model call instead of sending a one-option `fix` ballot. A prepared fix basis still keeps `fix` on the ballot when `pass` is independently bound or when findings exist. `ballot_notice` distinguishes an incomplete `model_context.review` (`qg-review-incomplete`) from a missing binding (`qg-independent-review-required`) and survives send-time refusals. Verified through `mw decide run --json` with a real hash-bound independent Quality Gate Report; binding checks and the `pass` post-selection check are unchanged.
 
