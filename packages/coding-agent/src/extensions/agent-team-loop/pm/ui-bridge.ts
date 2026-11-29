@@ -27,6 +27,8 @@ import {
 	type EnvelopeSection,
 	parseClaimsBlock,
 	readEnvelope,
+	readPathItem,
+	readPathsMissing,
 	seedItemsMissing,
 	typeExtrasMissing,
 } from "../shared/dispatch-card.ts";
@@ -83,6 +85,7 @@ import { PHASE_ORDER, phaseAuditWarnings } from "../shared/pm-state-guard.ts";
 import { type RunDetachedOptions, type RunDetachedResult, runDetachedMw } from "../shared/run-detached.ts";
 import { readRunProgress } from "../shared/run-progress.ts";
 import { readRunState } from "../shared/run-store.ts";
+import { resolveWorkspaceConfig } from "../shared/target-config.ts";
 import { readTaskHeaderScalar } from "../shared/task-frontmatter.ts";
 import type { WorkerEntry, WorkerStatus, WorkerStore } from "../shared/worker-store.ts";
 import {
@@ -2590,8 +2593,24 @@ export const DISPATCH_CARD_CODE = "dispatch-card";
  * unusable claims table. */
 export const DISPATCH_CLAIMS_CODE = "dispatch-claims";
 
-/** One of the two refusal codes {@link dispatchCardRefusal} renders. */
-export type DispatchCardRefusalCode = typeof DISPATCH_CARD_CODE | typeof DISPATCH_CLAIMS_CODE;
+/** Machine-readable refusal code for a read-only card that orders the worker to
+ * read a path the workspace does not have (mw-dispatch-card-read-paths). Its own
+ * code, not `dispatch-card`: the PM and `card_audit` tell an incomplete envelope
+ * apart from a card naming a missing read target. */
+export const DISPATCH_CARD_PATHS_CODE = "dispatch-card-paths";
+
+/** One of the refusal codes {@link dispatchCardRefusal} renders. */
+export type DispatchCardRefusalCode =
+	| typeof DISPATCH_CARD_CODE
+	| typeof DISPATCH_CLAIMS_CODE
+	| typeof DISPATCH_CARD_PATHS_CODE;
+
+/** Card types whose read targets are judged hard (D-002 of
+ * mw-dispatch-card-read-paths): `review` / `research` run without a shell and
+ * on a read budget, and the T-008 review burned its whole run on three wrong
+ * paths. They can search (`find` / `grep` / `ls`), so only what the card
+ * explicitly orders to read is judged; every other type gets the advisory. */
+export const READ_PATH_STRICT_TYPES: ReadonlySet<string> = new Set(["review", "research"]);
 
 /** Claims-gate mode (D-006 grey release): the calibrated default from
  * `shared/dispatch-card.ts`, upgraded to `enforce` by `MW_CLAIM_GATE`. */
@@ -3128,6 +3147,17 @@ export interface DispatchCardGate {
 	 * apart from "a claims block that produced zero claims" (must shout: the
 	 * worker will otherwise run with no verdict scope and no read budget). */
 	claimsDeclared: boolean;
+	/** Read targets the card orders that do not exist (`card-path:<section>:<path>`),
+	 * a neutral fact of the card: `undefined` when every ordered target resolves
+	 * (and for a card that orders nothing). The caller decides per the resolved
+	 * role — `readPathsRefusal` refuses a read-only role before any write, any
+	 * other role proceeds and the receipt names the same items. */
+	readPathGaps?: string[];
+	/** Human command that refreshes the frozen sha256 of this card when the
+	 * owning key's scope-review.json reviews it (mw-card-freeze-repair-chain).
+	 * `undefined` when the key has no review for this card; the read-path refusal
+	 * then keeps its original bytes. */
+	scopeReviewRefresh?: string;
 }
 
 const EMPTY_CARD_SECTIONS: CardSections = { context: "", requirements: "", deliverables: "", extras: [] };
@@ -3212,6 +3242,12 @@ export function readDispatchCard(input: {
 			claimsDeclared: claimBlock.present,
 		};
 	}
+	// mw-dispatch-card-read-paths: LAST, so every earlier refusal (envelope,
+	// extras, seed, claims) keeps its bytes and its code. The gaps are recorded as
+	// a fact of the card; whether they refuse is decided per the RESOLVED role
+	// (the card's `type:` can be overridden by the dispatch argument), in
+	// `readPathsRefusal`, next to the write-intent refusal of AC-005a.
+	const readPathGaps = readPathsMissing(text, readPathOptions(input)).map(readPathItem);
 	const sections: CardSections = {
 		// T-05/AC-003: carry the card's `type:` into the seed so the S2 checklist
 		// can be rendered (a `CardSections` built directly from card text has no
@@ -3235,6 +3271,79 @@ export function readDispatchCard(input: {
 		caps,
 		warnings,
 		claimsDeclared: claimBlock.present,
+		readPathGaps: readPathGaps.length > 0 ? readPathGaps : undefined,
+		scopeReviewRefresh: scopeReviewRefreshCommand(input, resolvedPath),
+	};
+}
+
+/** The read-target refusal for a judged card under the RESOLVED role `type`
+ * (mw-dispatch-card-read-paths). `review` / `research` refuse with
+ * `dispatch-card-paths` (READ_PATH_STRICT_TYPES); every other role proceeds
+ * (the receipt then carries `readPathsReceiptLine`). `undefined` when the card
+ * has no missing read target or the role is not refused. */
+/** The one repair command for an edited, frozen card (mw-card-freeze-repair-chain).
+ * Reads only the owning key's scope-review.json; a missing/unreadable file or a
+ * card that is not under tasks/ is not this refusal's business. */
+function scopeReviewRefreshCommand(
+	input: { ownerKey: string; agenticdocRoot: string; projectDir: string },
+	resolvedPath: string,
+): string | undefined {
+	try {
+		const keyDir = path.join(input.agenticdocRoot, input.ownerKey);
+		const ref = path.relative(keyDir, resolvedPath).split(path.sep).join("/");
+		if (!ref.startsWith("tasks/")) return undefined;
+		const review = JSON.parse(fs.readFileSync(path.join(keyDir, "scope-review.json"), "utf8")) as {
+			cards?: Record<string, unknown>;
+		};
+		if (!review.cards || !Object.hasOwn(review.cards, ref)) return undefined;
+		return `mw scope-review --project ${input.projectDir} --key ${input.ownerKey} --approve-card ${ref}`;
+	} catch {
+		return undefined;
+	}
+}
+
+export function readPathsRefusal(gate: DispatchCardGate, type: string): string | undefined {
+	const gaps = gate.ok ? (gate.readPathGaps ?? []) : [];
+	if (gaps.length === 0 || !READ_PATH_STRICT_TYPES.has(type)) return undefined;
+	return dispatchCardRefusal({ ...gate, ok: false, code: DISPATCH_CARD_PATHS_CODE, missing: gaps });
+}
+
+/** Directories a card's read targets resolve against: the control root, its
+ * `.agenticdoc/` and the owning key directory, then every workspace root the
+ * target configuration names (game / partition / parent / named roots) with the
+ * same three. The key directory is also a scan root of its own (`keyDir`): a
+ * bare name usually names one of the key's files, which the workspace scan
+ * never sees. An unusable target configuration leaves the control bases only:
+ * the dispatch path already refuses such a configuration on its own terms. */
+function readPathOptions(input: { ownerKey: string; agenticdocRoot: string; projectDir: string }): {
+	bases: string[];
+	scanRoots: string[];
+	keyDir: string;
+	ownerKey: string;
+} {
+	const bases = [input.projectDir, input.agenticdocRoot, path.join(input.agenticdocRoot, input.ownerKey)];
+	const roots = [input.projectDir];
+	try {
+		const config = resolveWorkspaceConfig(input.projectDir);
+		for (const root of [config.controlRoot, config.gameRoot, config.partitionRoot, config.parentRoot]) {
+			if (root === null) continue;
+			roots.push(root);
+			bases.push(root, path.join(root, ".agenticdoc"), path.join(root, ".agenticdoc", input.ownerKey));
+		}
+		for (const root of Object.values(config.roots ?? {})) {
+			if (typeof root === "string") {
+				roots.push(root);
+				bases.push(root);
+			}
+		}
+	} catch {
+		// An unusable target configuration is not this judgement's refusal.
+	}
+	return {
+		bases,
+		scanRoots: [...new Set(roots)],
+		keyDir: path.join(input.agenticdocRoot, input.ownerKey),
+		ownerKey: input.ownerKey,
 	};
 }
 
@@ -3243,6 +3352,17 @@ export function readDispatchCard(input: {
  * claims verdict (T-02/design §3.2) keeps the same structure under its own
  * code, `missing=[claim:C2:locator, claims:budget-sum:48>40]` as parsed. */
 export function dispatchCardRefusal(gate: DispatchCardGate): string {
+	if (gate.code === DISPATCH_CARD_PATHS_CODE) {
+		return (
+			`[${DISPATCH_CARD_PATHS_CODE}] dispatch refused: card '${gate.resolvedPath}' orders the worker to read paths that do not exist ` +
+			`(missing=[${gate.missing.join(", ")}]).\n` +
+			"Each item is card-path:<section>:<path>. A path resolves against the project root, .agenticdoc/, the key directory and the configured workspace roots (and their .agenticdoc/ and key directory); any other relative path also resolves when a scanned file's path ends with /<path>, a bare file name when a scanned file has that name (the workspace roots and the key directory are scanned).\n" +
+			"Fix the paths in the card at that path (or create the evidence it orders the worker to read), then re-dispatch; nothing was written." +
+			(gate.scopeReviewRefresh
+				? `\nThis key's scope-review.json freezes that card: after editing it, run \`${gate.scopeReviewRefresh}\` to refresh the frozen sha256, then re-dispatch.`
+				: "")
+		);
+	}
 	if (gate.code === DISPATCH_CLAIMS_CODE) {
 		return (
 			`[${DISPATCH_CLAIMS_CODE}] dispatch refused: card '${gate.resolvedPath}' declares a claims block that cannot be used ` +
@@ -3278,6 +3398,15 @@ export function claimsReceiptLine(gate: DispatchCardGate): string {
 	const warnings = gate.warnings.length > 0 ? gate.warnings.join(", ") : "none";
 	const count = gate.claims.length > 0 ? String(gate.claims.length) : "0(unparsed)";
 	return `\n[claims] ${claimGateMode()} claims=${count} ${caps} warnings=[${warnings}]`;
+}
+
+/** The advisory read-target receipt line (mw-dispatch-card-read-paths): appended
+ * ONLY when the card orders a missing read target and the resolved `type` is not
+ * refused for it, so every other receipt stays byte-identical. */
+export function readPathsReceiptLine(gate: DispatchCardGate, type: string): string {
+	const items = gate.ok ? (gate.readPathGaps ?? []) : [];
+	if (items.length === 0 || READ_PATH_STRICT_TYPES.has(type)) return "";
+	return `\n[read-paths] advisory: the card orders paths that do not exist warnings=[${items.join(", ")}]`;
 }
 
 /** Single write point for one dispatch's task.md (contract C4). Both dispatch
@@ -3596,11 +3725,20 @@ export function registerWorkerTools(
 				}
 			}
 
+			// mw-dispatch-card-read-paths: the same place as the write-intent refusal
+			// above — a read-only role ordered to read a path that does not exist
+			// cannot satisfy the card either. Judged on the RESOLVED role, before
+			// mkdir/task.md/queue, so the refusal has zero side effects.
+			const cardGate = typedCard ?? readDispatchCard(cardInput);
+			const readPathRefusal = readPathsRefusal(cardGate, typeField);
+			if (readPathRefusal !== undefined) {
+				return { content: [{ type: "text", text: readPathRefusal }], details: undefined };
+			}
+
 			// G-1 tool-layer envelope gate (T-02, design §4): the card must exist and
 			// carry the §1 envelope + §1.2 type extras BEFORE any task.md is written
 			// or a queue row lands. Placed after the earlier guards so their own
 			// refusals stay byte-identical; still decisively before mkdir/queue.
-			const cardGate = typedCard ?? readDispatchCard(cardInput);
 			if (!cardGate.ok) {
 				return { content: [{ type: "text", text: dispatchCardRefusal(cardGate) }], details: undefined };
 			}
@@ -3770,6 +3908,7 @@ export function registerWorkerTools(
 								modelPlan.triage,
 							) +
 							claimsReceiptLine(cardGate) +
+							readPathsReceiptLine(cardGate, typeField) +
 							(dp1Feedback === "" ? "" : `\n${dp1Feedback}`),
 					},
 				],
@@ -4250,6 +4389,13 @@ export function registerWorkerCommands(
 					return;
 				}
 			}
+			// mw-dispatch-card-read-paths: same judgement as the dispatch_worker tool.
+			const cardGate = typedCard ?? readDispatchCard(cardInput);
+			const readPathRefusal = readPathsRefusal(cardGate, typeField);
+			if (readPathRefusal !== undefined) {
+				ctx.ui.notify(readPathRefusal, "warning");
+				return;
+			}
 			// Docs gate, phase-tiered (mw-worker-visibility-gate): same tier rule as
 			// dispatch_worker — one phase read, reused by the frontmatter below.
 			const ownerPhase = dispatchPhase(agenticdocRoot, ownerKey);
@@ -4264,7 +4410,6 @@ export function registerWorkerCommands(
 			// G-1 tool-layer envelope gate (T-02): same decision function as the
 			// dispatch_worker tool — an incomplete/missing card refuses before
 			// mkdir/task.md/queue with zero side effects.
-			const cardGate = typedCard ?? readDispatchCard(cardInput);
 			if (!cardGate.ok) {
 				ctx.ui.notify(dispatchCardRefusal(cardGate), "warning");
 				return;
@@ -4383,6 +4528,7 @@ export function registerWorkerCommands(
 					modelPlan.triage,
 				) +
 					claimsReceiptLine(cardGate) +
+					readPathsReceiptLine(cardGate, typeField) +
 					(dp1Feedback === "" ? "" : `\n${dp1Feedback}`),
 				"info",
 			);

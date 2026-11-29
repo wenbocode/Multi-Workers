@@ -5,10 +5,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 from pathlib import Path
 
 import mw_common
+from pm_state import atomic_write
 
 REVIEW_FILE = "scope-review.json"
 KEY = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
@@ -104,7 +106,18 @@ class Scope:
         label = f"{group}/{name}" + (f" (sha256={value})" if value is not None else "")
         item = approved(item, label, self.anchors)
         if value is not None and item.get("sha256") != value:
-            raise ValueError(f"{label}: reviewed content changed")
+            action = ""
+            if group == "cards":
+                # mw-card-freeze-repair-chain: an edited card has one concrete
+                # repair step, not just a stale-hash diagnosis. The command only
+                # refreshes this card's sha256; the anchor and the approval stay.
+                project = self.key_dir.parent.parent
+                action = (
+                    f"; after re-checking the edited card against the same anchor run "
+                    f"`mw scope-review --project {project} --key {self.key_dir.name} "
+                    f"--approve-card {name}` (current sha256={value})"
+                )
+            raise ValueError(f"{label}: reviewed content changed{action}")
         return item
 
     def check_plan(self) -> None:
@@ -154,6 +167,62 @@ def plan_refusal(key_dir: Path) -> str | None:
     return None
 
 
+def refresh_card(key_dir: Path, ref: str) -> str:
+    """Record the current hash of an ALREADY APPROVED card (mw-card-freeze-repair-chain).
+
+    The review itself is never created or changed here: `approved()` must still
+    accept the existing item, and a stale goal/plan hash stops the whole write.
+    Only `cards[ref]["sha256"]` moves; every other field keeps its value.
+    Returns the human-readable old -> new hash line.
+    """
+    if not re.fullmatch(r"tasks/(?:[\w.-]+/)*[\w.-]+\.md", ref) or any(
+        part in {".", ".."} for part in ref.split("/")
+    ):
+        raise ValueError("scope review requires a task card under tasks/")
+    file = key_dir / REVIEW_FILE
+    if not file.is_file() or file.resolve() != file:
+        raise ValueError(f"{REVIEW_FILE}: no current scope review for this key")
+    lock = file.with_suffix(".lock")
+    try:
+        fd = mw_common.acquire_lock(lock, deadline_s=5, delete_on_close=os.name == "nt")
+    except RuntimeError as exc:
+        raise ValueError(f"{REVIEW_FILE}: card refresh is busy; retry after the current refresh") from exc
+    try:
+        return _refresh_card(key_dir, ref, file)
+    finally:
+        if fd is None:
+            mw_common.release_lock(lock)
+        else:
+            os.close(fd)
+
+
+def _refresh_card(key_dir: Path, ref: str, file: Path) -> str:
+    before = file.read_bytes()
+    scope = Scope(key_dir)  # goal/plan hashes are re-checked before any write
+    if scope.reviews is None:
+        raise ValueError(f"{REVIEW_FILE}: no current scope review for this key")
+    cards = scope.reviews.get("cards")
+    item = approved(
+        cards.get(ref) if isinstance(cards, dict) else None, f"cards/{ref}", scope.anchors
+    )
+    card = key_dir / ref
+    # Same fail-closed path rule as Scope.check_card(): never pin the hash of a
+    # symlink/redirect whose resolved path is not this card.
+    if card.resolve() != card:
+        raise ValueError(f"{ref}: card is unavailable or changed")
+    try:
+        exact = mw_common.sha256_eol_normalized(card)
+    except OSError as exc:
+        raise ValueError(f"{ref}: card is unavailable ({exc})") from exc
+    old = item.get("sha256")
+    if old == exact:
+        return f"{ref}: sha256 is already current ({exact})"
+    updated = {**scope.reviews, "cards": {**cards, ref: {**item, "sha256": exact}}}
+    raw = (json.dumps(updated, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    atomic_write(file, raw, expected=before)
+    return f"{ref}: sha256 {old} -> {exact}"
+
+
 if __name__ == "__main__":
     import sys
 
@@ -161,9 +230,12 @@ if __name__ == "__main__":
     parser.add_argument("project", type=Path)
     parser.add_argument("key")
     parser.add_argument("--advance", action="store_true", help="run the checked PLAN → TASKS transition")
+    parser.add_argument("--approve-card", metavar="REF",
+                        help="refresh the frozen sha256 of one approved tasks/<card>.md")
     args = parser.parse_args()
     if KEY.fullmatch(args.key) is None or args.key.endswith("."):
         parser.error("invalid key")
+    key_dir = args.project.resolve() / ".agenticdoc" / args.key
     if args.advance:
         from autopilot.advance import advance
 
@@ -171,5 +243,11 @@ if __name__ == "__main__":
         sys.stdout.write(out)
         sys.stderr.write(err)
         sys.exit(code)
-    if refusal := plan_refusal(args.project.resolve() / ".agenticdoc" / args.key):
+    if args.approve_card:
+        try:
+            print(refresh_card(key_dir, args.approve_card))
+            sys.exit(0)
+        except (OSError, ValueError) as exc:
+            parser.exit(1, f"scope-review: {exc}\n")
+    if refusal := plan_refusal(key_dir):
         parser.exit(1, refusal + "\n")

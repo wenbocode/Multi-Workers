@@ -15501,6 +15501,26 @@ def cmd_ue_continue_develop_frame_verify(args: argparse.Namespace) -> int:
     return _ue_frame_report(target, log_path, run_gate=True)
 
 
+def cmd_scope_review(args: argparse.Namespace) -> int:
+    """Refresh the frozen sha256 of ONE already-approved card (mw-card-freeze-repair-chain).
+
+    The human write face for `scope_review.refresh_card`: no approval is created,
+    the goal/plan hashes must still be current, and only one hash changes.
+    """
+    import scope_review
+
+    project = pathlib.Path(args.project).resolve()
+    try:
+        if scope_review.KEY.fullmatch(args.key) is None or args.key.endswith("."):
+            raise ValueError("invalid key for scope review")
+        key_dir = project / ".agenticdoc" / args.key
+        print(scope_review.refresh_card(key_dir, args.approve_card))
+    except (OSError, ValueError) as exc:
+        print(f"scope-review: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Multi-Workers service manager")
     sub = parser.add_subparsers(dest="subcommand", required=True)
@@ -16525,6 +16545,15 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     run_detached_p.add_argument("argv", nargs=argparse.REMAINDER, metavar="CMD",
                                 help="Command argv after '--' (stored verbatim, no shell)")
 
+    scope_review_p = sub.add_parser(
+        "scope-review",
+        help="Refresh the frozen sha256 of one already-approved task card (human write face)",
+    )
+    scope_review_p.add_argument("--project", default=".", help="Project directory (default: %(default)s)")
+    scope_review_p.add_argument("--key", required=True, help="AgenticTask key owning the card")
+    scope_review_p.add_argument("--approve-card", required=True, metavar="REF",
+                                help="Card reference under tasks/, e.g. tasks/T-005-independent-review.md")
+
     return parser.parse_args(argv)
 
 
@@ -16566,6 +16595,7 @@ if __name__ == "__main__":
         "ue-toolchain": cmd_toolchain,
         "worktree": cmd_worktree,
         "rag": cmd_rag,
+        "scope-review": cmd_scope_review,
         "run-detached": console_run.cmd_run_detached,
         "pm-state": pm_state.cmd_compact,
     }
