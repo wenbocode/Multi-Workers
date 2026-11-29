@@ -14625,8 +14625,39 @@ def _git_head_short(repo: pathlib.Path) -> str | None:
 
 def _claude_adapter_drift(project_dir: pathlib.Path, source: pathlib.Path) -> int:
     """Count of files that differ or are missing on either side between
-    <source>/claude/{commands,agents,skills,scripts} and <project>/.claude/
+    the rendered Claude adapter from <source> and <project>/.claude/
     (mirror of diff-installed.py's comparison; __pycache__/.pyc ignored)."""
+    installer = source / "install.py"
+    if installer.is_file():
+        try:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("_agentictask_install_drift", str(installer))
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                render_fn = getattr(mod, "render_claude_tree", None)
+                if callable(render_fn):
+                    expected: dict[str, bytes] = render_fn(source)
+                    actual: dict[str, pathlib.Path] = {}
+                    for sub in _CLAUDE_ADAPTER_DIRS:
+                        dst_root = project_dir / ".claude" / sub
+                        if not dst_root.is_dir():
+                            continue
+                        for p in dst_root.rglob("*"):
+                            if not p.is_file():
+                                continue
+                            rel = p.relative_to(dst_root)
+                            if "__pycache__" in rel.parts or p.suffix in (".pyc", ".pyo"):
+                                continue
+                            actual[f"{sub}/{rel.as_posix()}"] = p
+                    diff = len(expected.keys() - actual.keys()) + len(actual.keys() - expected.keys())
+                    for rel in expected.keys() & actual.keys():
+                        if actual[rel].read_bytes() != expected[rel]:
+                            diff += 1
+                    return diff
+        except Exception:
+            pass
+
     diff = 0
     for sub in _CLAUDE_ADAPTER_DIRS:
         src_root = source / "claude" / sub
@@ -14646,6 +14677,45 @@ def _claude_adapter_drift(project_dir: pathlib.Path, source: pathlib.Path) -> in
             s, d = src_root / rel, dst_root / rel
             if not s.is_file() or not d.is_file() or s.read_bytes() != d.read_bytes():
                 diff += 1
+    return diff
+
+
+def _skill_references_drift(project_dir: pathlib.Path, source: pathlib.Path) -> int:
+    """Count of files that differ or are missing between render_skill_references(<source>)
+    and <project>/.agents/skills/agentic-task/references/."""
+    installer = source / "install.py"
+    if not installer.is_file():
+        return 0
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("_agentictask_skill_refs_drift", str(installer))
+        if not spec or not spec.loader:
+            return 0
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        render_fn = getattr(mod, "render_skill_references", None)
+        if not callable(render_fn):
+            return 0
+        expected: dict[str, bytes] = render_fn(source)
+    except Exception:
+        return 0
+
+    skill_root = project_dir / ".agents" / "skills" / "agentic-task"
+    refs_root = skill_root / "references"
+    actual: dict[str, pathlib.Path] = {}
+    if refs_root.is_dir():
+        for p in refs_root.rglob("*"):
+            if not p.is_file():
+                continue
+            rel = p.relative_to(skill_root)
+            if "__pycache__" in rel.parts or p.suffix in (".pyc", ".pyo"):
+                continue
+            actual[rel.as_posix()] = p
+
+    diff = len(expected.keys() - actual.keys()) + len(actual.keys() - expected.keys())
+    for rel in expected.keys() & actual.keys():
+        if actual[rel].read_bytes() != expected[rel]:
+            diff += 1
     return diff
 
 
@@ -14840,13 +14910,21 @@ def _check_update_env(project_dir: pathlib.Path) -> dict:
             else:
                 add("skill-clone", "project", "ok", "与 origin 一致")
 
-        # A7 .claude adapters + A8 manifest — both against the resolved source
+        # A7 .claude adapters + skill references + A8 manifest — against the resolved source
         if source is None:
+            add("skill-references", "project", "skip", "无源可比")
             add("claude-adapters", "project", "warn",
                 "无法解析框架源（checkout 与 .tmp 均无 install.py）",
                 "python mw.py pull-agentictask")
             add("manifest", "project", "skip", "无源可比")
         else:
+            ref_drift = _skill_references_drift(project_dir, source)
+            if ref_drift:
+                add("skill-references", "project", "stale",
+                    f"skill references 与核心源差异 {ref_drift} 个文件",
+                    "框架重装（重新渲染 references/）", auto=True)
+            else:
+                add("skill-references", "project", "ok", "skill references 与核心源一致")
             drift = _claude_adapter_drift(project_dir, source)
             if drift:
                 add("claude-adapters", "project", "stale",
@@ -14929,11 +15007,18 @@ def _apply_update_env(project_dir: pathlib.Path, report: dict) -> tuple[list[str
     # S3: framework reinstall (skill clone / .claude adapters / manifest).
     # Source resolution happens HERE so a cache pulled in the previous step
     # is already visible; the live checkout (when present) still wins.
-    if any(stale(cid) for cid in ("skill-clone", "claude-adapters", "manifest")):
+    if any(stale(cid) for cid in ("skill-clone", "skill-references", "claude-adapters", "manifest")):
         source = _resolve_framework_source_readonly()
         if source is None:
             manual.append("框架重装跳过：无可用源 — 先 python mw.py pull-agentictask")
         else:
+            skill_clone = project_dir / ".agents" / "skills" / "agentic-task"
+            if stale("skill-clone") and (skill_clone / ".git").exists() and source.resolve() == skill_clone.resolve():
+                st = _git(["status", "--porcelain"], cwd=skill_clone)
+                if st.returncode == 0 and not st.stdout.strip():
+                    pr = _git(["pull", "--ff-only"], cwd=skill_clone)
+                    if pr.returncode == 0:
+                        applied.append("skill 克隆快进更新 (pull --ff-only)")
             ok, msg = _install_framework(project_dir, source=source)
             if ok:
                 applied.append(f"框架重装: {msg}")
@@ -14993,7 +15078,12 @@ def cmd_update_env(args: argparse.Namespace) -> int:
     project_dir = pathlib.Path(args.project).resolve()
 
     if args.fetch:
-        for repo in (_TMP_AGENTICTASK, project_dir / ".agents" / "skills" / "agentic-task"):
+        seen_repos: set[pathlib.Path] = set()
+        for repo in (_TMP_AGENTICTASK, _checkout_framework_dir(), project_dir / ".agents" / "skills" / "agentic-task"):
+            resolved = repo.resolve()
+            if resolved in seen_repos:
+                continue
+            seen_repos.add(resolved)
             if (repo / ".git").exists():
                 r = _git(["fetch", "origin"], cwd=repo)
                 state = "ok" if r.returncode == 0 else (r.stderr or r.stdout).strip()[:120]

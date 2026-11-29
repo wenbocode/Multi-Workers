@@ -869,7 +869,7 @@ describe("agentic-scripts", () => {
 		fs.rmSync(root, { recursive: true, force: true });
 
 		const root2 = mkdtemp();
-		const cloneScripts = path.join(root2, ".agents", "skills", "agentic-task", "claude", "scripts");
+		const cloneScripts = path.join(root2, ".agents", "skills", "agentic-task", "scripts");
 		fs.mkdirSync(cloneScripts, { recursive: true });
 		fs.writeFileSync(path.join(cloneScripts, "advance_phase.py"), "# stub\n", "utf8");
 		expect(agenticScriptsDir(root2)).toBe(cloneScripts);

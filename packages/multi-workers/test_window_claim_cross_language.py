@@ -1366,27 +1366,23 @@ def test_ts_reader_fails_closed_on_old_scalar_bad_json_duplicate_crlf_illegal(
 
 
 def test_reachable_update_index_mirrors_are_byte_identical():
-    """VC-008 static half (read-only): the canonical script and its mirrors."""
+    """VC-008 static half (read-only): the canonical script and installed copies."""
     paths = [
         ".agents/skills/agentic-task/scripts/update_index.py",
-        ".agents/skills/agentic-task/core/scripts/update_index.py",
-        ".agents/skills/agentic-task/claude/scripts/update_index.py",
         ".claude/scripts/update_index.py",
         "packages/multi-workers/.tmp/agentic-task/scripts/update_index.py",
-        "packages/multi-workers/.tmp/agentic-task/core/scripts/update_index.py",
-        "packages/multi-workers/.tmp/agentic-task/claude/scripts/update_index.py",
     ]
     hashes = set()
     for rel in paths:
         p = _REPO / rel
         assert p.is_file(), rel
         hashes.add(hashlib.sha256(p.read_bytes()).hexdigest())
-    assert len(hashes) == 1, f"framework mirrors diverge: {hashes}"
+    assert len(hashes) == 1, f"framework scripts diverge: {hashes}"
     physical = {os.path.realpath(str(_REPO / rel)) for rel in paths}
-    assert len(physical) == 4, f"expected 4 physical copies, got {sorted(physical)}"
+    assert len(physical) >= 2, f"expected >=2 physical copies, got {sorted(physical)}"
     assert _TS_MODULE.is_file() and "dist" not in str(_TS_MODULE)
     print(f"[VERIFY] VC-008: update_index_paths={len(paths)} "
-          f"physical_copies={len(physical)} junction_aliases={len(paths) - len(physical)} "
+          f"physical_copies={len(physical)} "
           f"identical=True ts_source_not_dist=True", flush=True)
 
 

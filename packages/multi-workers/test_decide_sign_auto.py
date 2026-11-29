@@ -296,22 +296,20 @@ def test_disable_lets_the_done_gate_pass(tmp_path: pathlib.Path) -> None:
 
 
 def test_advance_phase_mirrors_are_byte_identical() -> None:
-    """`scripts/` is canonical and `core|claude/scripts/` are its byte mirrors.
-
-    The `signoff=disable` exemption has to land in the canonical copy, otherwise
-    `install.py`'s sync (scripts -> mirrors) would silently drop it; this test
-    locks the invariant for that edit.
+    """Under SSOT, `scripts/advance_phase.py` is canonical and `.claude/scripts/advance_phase.py`
+    is installed from it (legacy `core|claude/scripts/` mirrors inside the repo are checked only if present).
     """
-    copies = [
-        REPO_ROOT / ".agents" / "skills" / "agentic-task" / rel
-        for rel in (
-            "scripts/advance_phase.py",
-            "core/scripts/advance_phase.py",
-            "claude/scripts/advance_phase.py",
-        )
-    ]
-    if not all(copy.is_file() for copy in copies):
+    canonical = REPO_ROOT / ".agents" / "skills" / "agentic-task" / "scripts" / "advance_phase.py"
+    if not canonical.is_file():
         pytest.skip("AgenticTask framework clone not present under .agents/skills")
+    copies = [canonical]
+    for candidate in (
+        REPO_ROOT / ".claude" / "scripts" / "advance_phase.py",
+        REPO_ROOT / ".agents" / "skills" / "agentic-task" / "core" / "scripts" / "advance_phase.py",
+        REPO_ROOT / ".agents" / "skills" / "agentic-task" / "claude" / "scripts" / "advance_phase.py",
+    ):
+        if candidate.is_file():
+            copies.append(candidate)
     first = copies[0].read_bytes()
     for copy in copies[1:]:
         assert copy.read_bytes() == first, f"{copy} drifted from the canonical scripts/ copy"

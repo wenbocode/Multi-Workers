@@ -512,21 +512,13 @@ def _sha(p):
 def test_script_mirrors_hash_parity():
     update_paths = [
         ".agents/skills/agentic-task/scripts/update_index.py",
-        ".agents/skills/agentic-task/core/scripts/update_index.py",
-        ".agents/skills/agentic-task/claude/scripts/update_index.py",
         ".claude/scripts/update_index.py",
         "packages/multi-workers/.tmp/agentic-task/scripts/update_index.py",
-        "packages/multi-workers/.tmp/agentic-task/core/scripts/update_index.py",
-        "packages/multi-workers/.tmp/agentic-task/claude/scripts/update_index.py",
     ]
     test_paths = [
         ".agents/skills/agentic-task/scripts/test_update_index.py",
-        ".agents/skills/agentic-task/core/scripts/test_update_index.py",
-        ".agents/skills/agentic-task/claude/scripts/test_update_index.py",
         ".claude/scripts/test_update_index.py",
         "packages/multi-workers/.tmp/agentic-task/scripts/test_update_index.py",
-        "packages/multi-workers/.tmp/agentic-task/core/scripts/test_update_index.py",
-        "packages/multi-workers/.tmp/agentic-task/claude/scripts/test_update_index.py",
     ]
     for label, paths in (("update_index.py", update_paths),
                          ("test_update_index.py", test_paths)):
@@ -534,7 +526,7 @@ def test_script_mirrors_hash_parity():
             assert (_REPO / p).is_file(), p
         hashes = {_sha(_REPO / p) for p in paths}
         assert len(hashes) == 1, (label, hashes)
-    print("[VERIFY] VC-008: entrances_aligned=true mirrors=7+7", flush=True)
+    print("[VERIFY] VC-008: entrances_aligned=true ssot=3+3", flush=True)
 
 
 # ---------------------------------------------------------------------------

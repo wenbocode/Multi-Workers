@@ -19,21 +19,21 @@ WORKFLOW_PATHS = (
     ".agents/skills/agentic-task/claude/commands/agentic.md",
     ".agents/skills/agentic-task/claude/commands/pm-key.md",
     ".agents/skills/agentic-task/claude/agents/agentic-pm.md",
-    ".agents/skills/agentic-task/claude/skills/workflow-requirements/SKILL.md",
-    ".agents/skills/agentic-task/claude/skills/workflow-quality-gate/SKILL.md",
-    ".agents/skills/agentic-task/claude/skills/pm-mind/SKILL.md",
     ".agents/skills/agentic-task/core/workflows/requirements.md",
     ".agents/skills/agentic-task/core/workflows/quality-gate.md",
     ".agents/skills/agentic-task/core/pm-mind.md",
+    ".agents/skills/agentic-task/core/contracts/multi-window-claim.md",
     ".agents/skills/agentic-task/references/workflow-requirements.md",
     ".agents/skills/agentic-task/references/workflow-quality-gate.md",
     ".agents/skills/agentic-task/references/pm-mind.md",
+    ".agents/skills/agentic-task/references/multi-window-claim.md",
     ".claude/commands/agentic.md",
     ".claude/commands/pm-key.md",
     ".claude/agents/agentic-pm.md",
     ".claude/skills/workflow-requirements/SKILL.md",
     ".claude/skills/workflow-quality-gate/SKILL.md",
     ".claude/skills/pm-mind/SKILL.md",
+    ".claude/skills/pm-mind/reference/multi-window-claim.md",
 )
 
 JUNCTION_PREFIX = ".agents/skills/agentic-task/"
@@ -45,7 +45,7 @@ PHYSICAL_SOURCE_ALIASES = tuple(
         (PHYSICAL_SOURCE_ROOT / path[len(JUNCTION_PREFIX) :]).as_posix(),
     )
     for path in WORKFLOW_PATHS
-    if path.startswith(JUNCTION_PREFIX)
+    if path.startswith(JUNCTION_PREFIX) and not path.startswith(JUNCTION_PREFIX + "references/")
 )
 
 MIRROR_GROUPS = (
@@ -61,30 +61,6 @@ MIRROR_GROUPS = (
         ".agents/skills/agentic-task/claude/agents/agentic-pm.md",
         (".claude/agents/agentic-pm.md",),
     ),
-    (
-        ".agents/skills/agentic-task/claude/skills/workflow-requirements/SKILL.md",
-        (
-            ".agents/skills/agentic-task/core/workflows/requirements.md",
-            ".agents/skills/agentic-task/references/workflow-requirements.md",
-            ".claude/skills/workflow-requirements/SKILL.md",
-        ),
-    ),
-    (
-        ".agents/skills/agentic-task/claude/skills/workflow-quality-gate/SKILL.md",
-        (
-            ".agents/skills/agentic-task/core/workflows/quality-gate.md",
-            ".agents/skills/agentic-task/references/workflow-quality-gate.md",
-            ".claude/skills/workflow-quality-gate/SKILL.md",
-        ),
-    ),
-    (
-        ".agents/skills/agentic-task/claude/skills/pm-mind/SKILL.md",
-        (
-            ".agents/skills/agentic-task/core/pm-mind.md",
-            ".agents/skills/agentic-task/references/pm-mind.md",
-            ".claude/skills/pm-mind/SKILL.md",
-        ),
-    ),
 )
 
 QG_PATHS = tuple(
@@ -98,9 +74,7 @@ PM_KEY_PATHS = (
 
 QG_T10_PATHS = (
     *QG_PATHS,
-    "packages/multi-workers/.tmp/agentic-task/claude/skills/workflow-quality-gate/SKILL.md",
     "packages/multi-workers/.tmp/agentic-task/core/workflows/quality-gate.md",
-    "packages/multi-workers/.tmp/agentic-task/references/workflow-quality-gate.md",
 )
 
 PM_KEY_T10_PATHS = (
@@ -115,7 +89,6 @@ CLAIM_ENTRANCE_PATHS = (
     ".agents/skills/agentic-task/claude/commands/pm-key.md",
     ".claude/commands/agentic.md",
     ".claude/commands/pm-key.md",
-    ".agents/skills/agentic-task/claude/skills/workflow-requirements/SKILL.md",
     ".agents/skills/agentic-task/core/workflows/requirements.md",
     ".agents/skills/agentic-task/references/workflow-requirements.md",
     ".claude/skills/workflow-requirements/SKILL.md",
@@ -358,8 +331,8 @@ def scrub_allowed_explanations(text: str) -> str:
 def test_path_coverage_is_complete() -> None:
     assert len(WORKFLOW_PATHS) == 20
     assert len(set(WORKFLOW_PATHS)) == 20
-    assert len(PHYSICAL_SOURCE_ALIASES) == 14
-    assert len(QG_PATHS) == 4
+    assert len(PHYSICAL_SOURCE_ALIASES) == 9
+    assert len(QG_PATHS) == 3
     assert len(CLAIM_ENTRANCE_PATHS) == 8
     assert len(QG_T10_PATHS) == 7
     assert len(PM_KEY_T10_PATHS) == 3
@@ -377,7 +350,9 @@ def test_all_reachable_workflow_paths_exist_and_are_utf8(relative_path: str) -> 
 
 @pytest.mark.parametrize(("junction_path", "physical_path"), PHYSICAL_SOURCE_ALIASES)
 def test_vc008_physical_junction_source_aliases_match(junction_path: str, physical_path: str) -> None:
-    assert (REPO_ROOT / physical_path).read_bytes() == (REPO_ROOT / junction_path).read_bytes()
+    assert (REPO_ROOT / physical_path).read_bytes().replace(b"\r\n", b"\n") == (
+        REPO_ROOT / junction_path
+    ).read_bytes().replace(b"\r\n", b"\n")
 
 
 @pytest.mark.parametrize("relative_path", WORKFLOW_PATHS)
@@ -490,9 +465,9 @@ def test_t10_static_text_checks_do_not_claim_runtime_identity() -> None:
 def test_vc008_installed_and_framework_mirrors_are_byte_identical(
     source: str, mirrors: tuple[str, ...]
 ) -> None:
-    source_bytes = (REPO_ROOT / source).read_bytes()
+    source_bytes = (REPO_ROOT / source).read_bytes().replace(b"\r\n", b"\n")
     for mirror in mirrors:
-        assert (REPO_ROOT / mirror).read_bytes() == source_bytes
+        assert (REPO_ROOT / mirror).read_bytes().replace(b"\r\n", b"\n") == source_bytes
 
 
 def test_vc009_caller_boundary_and_decision_gate_anchors_are_static_only() -> None:

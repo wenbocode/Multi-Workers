@@ -639,14 +639,10 @@ def test_f09_final_cas_mtime_change_refuses_authority_replace(ui, tmp_path, monk
 def test_t08_reachable_script_mirrors_are_byte_identical():
     paths = [
         ".agents/skills/agentic-task/scripts/update_index.py",
-        ".agents/skills/agentic-task/core/scripts/update_index.py",
-        ".agents/skills/agentic-task/claude/scripts/update_index.py",
         ".claude/scripts/update_index.py",
         "packages/multi-workers/.tmp/agentic-task/scripts/update_index.py",
-        "packages/multi-workers/.tmp/agentic-task/core/scripts/update_index.py",
-        "packages/multi-workers/.tmp/agentic-task/claude/scripts/update_index.py",
     ]
     hashes = {(_REPO / p): _sha(_REPO / p) for p in paths}
     assert all((_REPO / p).is_file() for p in paths)
     assert len(set(hashes.values())) == 1, hashes
-    assert len(hashes) == 7
+    assert len(hashes) == 3

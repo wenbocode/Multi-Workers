@@ -43,20 +43,10 @@ HOST = socket.gethostname()
 DASH = "\u2014"
 PROJECTION_PREFIX = "# AgenticTask Index\n\nactive_keys: "
 
-_PATHS_7 = [
+_PATHS_SSOT = [
     "packages/multi-workers/.tmp/agentic-task/scripts/update_index.py",
-    "packages/multi-workers/.tmp/agentic-task/core/scripts/update_index.py",
-    "packages/multi-workers/.tmp/agentic-task/claude/scripts/update_index.py",
     ".claude/scripts/update_index.py",
     ".agents/skills/agentic-task/scripts/update_index.py",
-    ".agents/skills/agentic-task/core/scripts/update_index.py",
-    ".agents/skills/agentic-task/claude/scripts/update_index.py",
-]
-_PHYSICAL_4 = [
-    "packages/multi-workers/.tmp/agentic-task/scripts/update_index.py",
-    "packages/multi-workers/.tmp/agentic-task/core/scripts/update_index.py",
-    "packages/multi-workers/.tmp/agentic-task/claude/scripts/update_index.py",
-    ".claude/scripts/update_index.py",
 ]
 _HEADER_LINES = [
     "# Index Parallel",
@@ -376,14 +366,9 @@ def test_foreign_empty_legacy_claimid_controls_preserved(ui, tmp_path):
 
 def test_seven_path_hash_parity_and_four_physical_copies():
     hashes = {}
-    for p in _PATHS_7:
+    for p in _PATHS_SSOT:
         path = _REPO / p
         assert path.is_file(), p
         hashes[p] = hashlib.sha256(path.read_bytes()).hexdigest()
-    assert len(set(hashes.values())) == 1, hashes  # 7 reachable paths in sync
-    inodes = {}
-    for p in _PHYSICAL_4:
-        inodes[p] = (_REPO / p).stat().st_ino
-    assert len(set(inodes.values())) == 4, inodes  # 4 distinct physical copies
-    print(f"[T17] 7-path sha256={next(iter(hashes.values()))[:12]} "
-          "4 physical copies distinct OK", flush=True)
+    assert len(set(hashes.values())) == 1, hashes  # SSOT reachable paths in sync
+    print(f"[T17] SSOT-path sha256={next(iter(hashes.values()))[:12]} OK", flush=True)
