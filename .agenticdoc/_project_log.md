@@ -56,6 +56,190 @@
 | 2026-10-22 20:18 | 54f194d69 | claim-driven-review | claims 契约/预算/结算/度量四层交付并端到端 exit=0（5/5 closed，13 次放行取数）；实测目标达成：review 工具调用中位 52→16（-69%）、上下文峰值 253k→41k（-84%）、断言卡 run 上模型降级 0；AC-004/005(a)/006 与 B4（tokens_per_closed_claim 恒 n/a，launcher end 不写 claims）移交 claim-driven-review-orchestration | — |
 | 2026-10-22 20:47 | 54f194d69 | mw-signoff-decide-only | 收尾签收改为"决策模型参与才成立"：门禁 decision_signoff 无条件执行且无 kind=decide 行时跳过（删除 sign-final.md 的两条无条件旧规则），CLI 删 auto-llm/cli/tui 三张脸与 --conclusion/--human-confirmed，--dry-run 零调用返回 verdicts，窗口不弹框不问人（preview --dry-run --json、写面 sign --key k --json）；影响门禁/CLI/窗口/文档四个面，Python 176 + TS 34 + 框架 28 测试全绿。 | — |
 | 2026-10-22 21:24 | 54f194d69 | claim-driven-review-orchestration | 散文 review 拆分被证伪（E1 全部单元 manual-only、E2 判定层机检 0/39）；交付三档开关 MW_REVIEW_SPLIT(默认 off) + claim-extract/claim-pack/split-manifest/review-split-plan/review-split-gate 五个纯模块 + Python 解析下沉，off 路径逐字节不变 | — |
+| 2026-11-06 16:40 | 5e2b67884 | mw-codex-local-relay | Added optional local Codex CLI relay for PM and pi workers with tools, cancellation and verified source integration | — |
+| 2026-11-06 17:19 | 5e2b67884 | mw-codex-proxy-management | Implemented proxy lifecycle, PM/worker local routing, monitor and request watchdogs; 44 targeted tests pass. Source only; existing repository check blockers documented. | — |
+| 2026-11-06 19:56 | 5e2b67884 | mw-model-concurrency | Added machine-wide provider/model concurrency commands and queued request limits for pi PM/workers; 30 targeted tests pass; existing root Biome blocker documented. Source only. | — |
+| 2026-11-06 20:17 | 5e2b67884 | mw-concurrency-monitor-codex-models | 并发 monitor 和 PM list_tasks 显示模型限额及 worker 排队归属，本地 Codex 从缓存补齐模型并支持刷新；61 项定向测试通过 | — |
+| 2026-11-08 14:19 | 5e2b67884 | mw-deepseek-provider | 配置 DeepSeek 官方 provider 和项目模型目录，PM/worker 共用原生调用与凭证回退；Python 159、TS 13 定向测试通过，待用户 key 实测 | — |
+| 2026-11-08 14:46 | 5e2b67884 | mw-deepseek-global-config | DeepSeek 支持用户全局配置和项目完整覆盖，已创建无密钥全局文件；15 项定向测试通过 | — |
+| 2026-11-08 15:12 | 5e2b67884 | mw-deepseek-serve-start | 修复官方 DeepSeek key 误启旧代理导致 serve 崩溃，保留显式代理入口；113 项回归通过，实际服务已恢复 healthy | — |
 | 2026-11-08 15:21 | 5e2b67884 | mw-codex-pm-workflow | Codex PM dispatches AgenticTask coding cards through MW, reconnects by key and records independent acceptance results. | — |
-| 2026-11-22T16:59:21.248826+00:00 | 8f73e160d | mw-dp-material-pipeline | DP 材料链路与本地预算验收通过，QG 39 项、v0.5 36 项及正式签收已核对 | — |
+| 2026-11-09 11:07 | f9b92fc6a | mw-toa-provider | Add direct TokenLink toa/hy4 and toa/hy3 dispatch and session affinity to the MW extension | — |
+| 2026-11-09 11:16 | f9b92fc6a | mw-init-agents-guide | mw init installs a reusable project collaboration guide and appends it once to an existing AGENTS.md | — |
+| 2026-11-09 12:15 | f9b92fc6a | mw-zhient-provider | 全局接入 Zhient，7 个模型真实推理通过，两种协议均验证工具回传。 | — |
+| 2026-11-09 12:30 | f9b92fc6a | mw-pm-template-rollout | Install reviewed PM templates and verify same-key Codex to MW worker handoff | — |
+| 2026-11-09 15:53 | f9b92fc6a | mw-context-limit | 新增MW全局项目类型上下文预算和同任务自动压缩，接通worker终态与摘要用量；功能独立验收通过，全仓根检查保留既有告警。 | — |
+| 2026-11-10 11:09 | f9b92fc6a | mw-dual-write-face-fix | Fix dual/partition write-face root identity, control artifacts and declared scope; install and verify fresh UEPerformanceFlow runtime | — |
+| 2026-11-10 17:30 | f9b92fc6a | mw-worker-thinking | 新增项目级pi Worker thinking默认/角色策略与launcher参数接线，当前项目high且模型不变；离线验证与独立审查完成，未重启部署，全仓既有失败如实留证。 | — |
+| 2026-11-10 18:01 | f9b92fc6a | mw-context-summary-diagnostics | 摘要失败新增安全分类与请求关联，区分截断和取消，真实会话及worker持久化独立验收通过 | — |
+| 2026-11-10 19:41 | f9b92fc6a | mw-native-compaction | MW自动压缩完整复用pi原生compact，PM与worker在安全边界续行并等待子任务终态，离线生产链验证不重放工具；源码交付未构建安装 | — |
+| 2026-11-10 21:19 | 588c9bee5 | mw-summary-truncation-recovery | MW native summaries now use independent generation budgets and bounded recovery before persistence, preserving worker continuity and safe diagnostics | — |
+| 2026-11-10 21:31 | 6476784cb | mw-worker-thinking-command | 新增终端mw thinking及窗口/mw thinking的show/set/clear配置入口，Python严格原子保留式写入与TS argv封装，补回归/文档；独立Python476与TS63通过，保护副本全仓check通过，窗口源码未部署。 | — |
+| 2026-11-11 10:41 | c08f02bfd | mw-context-retry-history | 修复失败重试历史误判抑制native压缩；31回归及完整check通过，构建安装与新CLI加载核验通过，无自动提交 | — |
+| 2026-11-11 20:15 | 482006f5b | mw-dp-w-type-fallback | PM selects dispatch type after dp-w-type service failure with explicit provenance and existing hard gates | — |
+| 2026-11-13 00:19 | 482006f5b | mw-workspace-config-gate | Require explicit workspace mode before PM/conductor dispatch; dual and partition missing-config/async-change regressions independently verified | — |
+| 2026-11-13 01:06 | 482006f5b | mw-window-claim-isolation | 修正多窗口认领仅降级自身其他active key，统一TS/Python/init/conductor与工作流的权威身份校验及完整active_keys投影；源码交付已通过QG并签收，运行部署另行执行。 | — |
+| 2026-11-13 11:36 | 482006f5b | mw-material-refs-diagnostics | Clarify material_refs field paths and scaffold hints, preserve validation and return actionable local diagnostics with regressions | — |
+| 2026-11-14 02:49 | 482006f5b | mw-window-compact-model | Add window-only compact model routing and safe HTTP 400 categories; 91 targeted tests and npm run check pass, source delivery only | — |
+| 2026-11-15 22:51 | 482006f5b | mw-qg-material-diagnostics | Correct local DP material refusals to distinguish missing input from invalid values and expose exact byte limits; QG 530-byte incident reproduced and covered by regression | — |
+| 2026-11-15T15:46:40.470720+00:00 | 482006f5b | mw-codex-pm-lite | Codex lightweight PM lifecycle and trusted dispatch adapter with preserved MW workflow | — |
+| 2026-11-15T16:39:41.680050+00:00 | 482006f5b | mw-five-key-candidate | 已安装基线仅合入七文件，隔离 continuity 构建候选包并通过定向源码及编译回归；未安装未提交，保留基线静态检查限制 | — |
+| 2026-11-15T16:46:49.604534+00:00 | 482006f5b | mw-five-key-install | 已核对并备份原安装，直接部署封存候选ZIP，离线smoke通过；源码/配置/continuity不变，未重构建未提交 | — |
+| 2026-11-16T12:10:15.769059+00:00 | 482006f5b | mw-dp-file-materials | Unified eight prepared DPs with legal paired choices, readable bounded file evidence and source freshness; 1158 Python and 231 TS tests passed; global check blocked by existing nested Biome configs. | — |
+| 2026-11-16T13:51:52.556084+00:00 | 482006f5b | mw-dp-qg-deploy-replay | Built/installed MW; original UE PM issued one legal fixA QG; delivered complete captured context/options/raw response and six-page replay; 16 checks passed; HTTP request-prefix capture limitation explicit. | — |
+| 2026-11-16T15:58:09.382522+00:00 | 482006f5b | mw-codex-pm-channel | 当前 Codex 桌面聊天已分别向 Gaze 和 continuity 原 PM 投递并取得关联处理回执，三个验收项通过。 | — |
+| 2026-11-16T16:02:57.878465+00:00 | 482006f5b | mw-codex-pm-stop-watch | 双 PM 同时接入，本机仅报告停点及连接异常，去重与实窗自验通过 | — |
+| 2026-11-16T16:19:11.952458+00:00 | 482006f5b | mw-codex-pm-orphan-watch | 队列残留 running 时识别并单次报告已退出的本机 worker | — |
+| 2026-11-16T18:41:38.138908+00:00 | 482006f5b | mw-codex-pm-event-wake | 三窗口真实停点分别唤醒同一空闲桌面聊天，逐窗去重介入并核对原 PM 恢复工作 | — |
+| 2026-11-17T06:50:37.922413+00:00 | 482006f5b | mw-codex-local-port-recovery | Restored the Multi-Workers relay on port 7012 and verified gpt-6.1-sol | — |
+| 2026-11-17T06:57:34.227555+00:00 | 482006f5b | mw-codex-proxy-auto-port | Allocate project-local relay ports at bind time and recover saved-port collisions | — |
+| 2026-11-17T07:13:21.399982+00:00 | b3110a091 | mw-pm-card-timeout | MW PM plans independently verifiable deliverables and both dispatch paths preserve explicit task card timeouts | — |
+| 2026-11-17T07:38:56.460708+00:00 | b3110a091 | mw-pm-card-timeout-local | 本机 MW 部署完成，新 PM 和两条 worker 派发路径已在隔离项目实测通过。 | — |
+| 2026-11-17T08:14:31.636961+00:00 | b3110a091 | mw-window-duty-pm | MW window duty PM implemented and verified offline: 2/7 supervisor wakes, 3/3 recovered stops | — |
+| 2026-11-17T08:58:58.725958+00:00 | b3110a091 | mw-duty-project-key | 普通 pi 支持按项目和 key 观察或接授权班次，离线回放及双窗口验收通过。 | — |
+| 2026-11-17T09:25:38.493871+00:00 | b3110a091 | mw-duty-auto-setup | 值守命令支持首次项目配置与原 PM 重载后自动接班，离线验收通过 | — |
+| 2026-11-17T09:32:47.879033+00:00 | b3110a091 | mw-codex-proxy-cli-discovery | Resolve the bundled Windows CLI and restore the UEPerformanceFlow relay | — |
+| 2026-11-17T09:46:44.117029+00:00 | b3110a091 | mw-codex-relay-json-escape | 本机 Codex 工具参数单次 JSON 编码修复并已加载 | — |
+| 2026-11-17T10:13:00.622462+00:00 | b3110a091 | mw-replan-inspect | 超时复盘、规划和预览通过隔离回归 | — |
+| 2026-11-17T10:13:11.041787+00:00 | b3110a091 | mw-replan-apply | 裁决绑定、可恢复发布及两路派发门禁通过隔离回归 | — |
+| 2026-11-17T11:34:15.579991+00:00 | 868776548 | mw-replan-review | 独立复核修复并通过提交快照完整检查，已提交868776548 | — |
+| 2026-11-17T11:52:57.473554+00:00 | 868776548 | mw-runtime-scan-pruning | 运行时代码扫描在进入 .tmp 等排除目录前剪枝，保留身份语义；55 项回归通过，身份采集约 0.32 秒，仓库检查保留既有 Biome 配置阻断 | — |
+| 2026-11-17T14:00:53.789130+00:00 | 868776548 | mw-openai-model-prefix | OpenAI model prefix fixed; installed only the verified 20-byte delta into the existing global extension | — |
+| 2026-11-17T15:46:50.782486+00:00 | 868776548 | mw-dp-material-audit | Audited all eight DP model contracts and Bearing work-memory: 25/30 captured requests single-option; traced pairing regression and material noise; delivered eight-page report and continuity conflict matrix; no implementation changes or model calls. | — |
+| 2026-11-17T16:30:46.134489+00:00 | 868776548 | mw-dp-material-design | 交付八DP材料属性与生产管线独立设计、来源绑定样例和8页图表版；仅设计待评审，未实施或调用模型 | — |
+| 2026-11-17T16:58:14.096812+00:00 | 868776548 | mw-dp-runtime-reference | 交付八DP完整运行参考、同源理想/实际对照规范、当前窗口执行说明及设计反证；离线检查通过，未执行当前窗口或调用模型 | — |
+| 2026-11-17T17:21:57.782956+00:00 | 868776548 | mw-gaze-pm-oom | Fixed unbounded TUI redraw buffering under stdout backpressure; paired memory replay and 72 tests passed, repository check blocked by existing nested Biome configs | — |
+| 2026-11-17T17:26:08.225198+00:00 | 868776548 | mw-gaze-pm-oom-install | Built TUI backpressure fix into the linked local pi installation; verified compiled runtime and isolated CLI smoke; no commit or service restart | — |
+| 2026-11-17T17:34:33.858703+00:00 | 868776548 | mw-dp-reference-meaning | 修订全部8DP三部分规范和逐字段发送规则；8次真实timi/jev HTTP200，完整请求响应/反解已回放，无业务动作 | — |
+| 2026-11-18T03:39:30.295261+00:00 | 868776548 | mw-runtime-tool-isolation | Fix runtime UTC date contract, selection binding cleanup and read-only tool isolation; 16 regressions pass with existing failures isolated | — |
+| 2026-11-18T07:05:38.248935+00:00 | 868776548 | mw-dp-prepare-workflow | 交付全部DP desc、QG AC/VC与sign目标偏差/QG规范及可指定模型的prepare Worker工作流/吸收接口设计；未部署或新增API调用 | — |
+| 2026-11-18T07:48:49.301973+00:00 | 868776548 | mw-dp-terms-jev | 全部8DP入模引用正文和术语解释；最终8份真实jev HTTP200/完整回放，28反例通过，旧证据保留且无业务动作 | — |
+| 2026-11-18T08:28:08.951749+00:00 | 868776548 | mw-dp-auto-discrimination | dp-auto规范和prepare可区分性合同更新；一次真实jev请求及完整回放已验证，生产接入与全仓扫描故障单列 | — |
+| 2026-11-18T08:40:52.539813+00:00 | 868776548 | mw-dp-design-validation-integrated | v05整合为八DP完整设计验证文档，最新API原始返回首屏可见，13页34页签及原件一致性验证通过 | — |
+| 2026-11-18T09:42:40.544920+00:00 | 868776548 | mw-dp-detailed-design | 完成八DP详细设计及字段/完整真实请求返回附录，17节14条实施验收，464字段与原件一致性验证通过 | — |
+| 2026-11-18T12:34:31.018687+00:00 | 868776548 | mw-replan-context-budget | Bound replan inventory output and scope PM replanning prompts; targeted regression, lint and types passed; existing root-check blockers documented | — |
+| 2026-11-18T12:45:44.216237+00:00 | 868776548 | mw-replan-precise-build | Built isolated replan candidate from fixed commit plus repair-only overlays; source manifest, loader and Python syntax verified; not installed | — |
+| 2026-11-18T12:50:13.326591+00:00 | 868776548 | mw-gaze-pm-oom-r2 | 修复 PowerShell 多 here-string 扫描回退导致的堆耗尽；两次历史原命令复现验证，已构建并更新本机安装，未提交 | — |
+| 2026-11-18T16:15:51.612898+00:00 | 868776548 | mw-replan-precise-deploy | Installed replan-only edits on current installed pi runtime; preserved other deployed bytes and verified both extension routes | — |
+| 2026-11-19T02:43:58.451563+00:00 | 868776548 | mw-replan-task-inspect-refs | Single-task inspect returns evidence references with equal full snapshots; real offline replay reduced visible output bytes by 94.3 percent | — |
+| 2026-11-19T02:49:37.163770+00:00 | 868776548 | mw-replan-inspect-refs-deploy | Installed only the new task inspect description; both installed pi tool paths returned 974 bytes on real T07 R6 evidence | — |
+| 2026-11-19T03:36:10.853205+00:00 | 868776548 | mw-pm-state-compaction | PM handoff rules and reversible compaction verified against Gaze preview | — |
+| 2026-11-19T03:36:17.407088+00:00 | 868776548 | mw-plan-closure-gate | MW PM runs minimal verification before acting and gates task creation on reviewed plan coverage | — |
+| 2026-11-19T03:56:16.191809+00:00 | 868776548 | mw-pm-evidence-before-advice | Convert actionable MW PM advice into immediate minimal verification and follow-through | — |
+| 2026-11-19T04:02:49.109221+00:00 | 868776548 | mw-pm-state-slash | Installed only verified pi PM state slash command changes | — |
+| 2026-11-19T04:04:43.917991+00:00 | 868776548 | mw-native-plan-closure | Move PLAN to TASKS closure validation into native AgenticTask advancement | — |
+| 2026-11-19T04:16:25.856405+00:00 | 868776548 | mw-pm-state-bare | Installed bare pi compaction with verified active ownership and recovery | — |
+| 2026-11-19T04:25:41.180155+00:00 | 48b189e6b | mw-pm-state-runtime-link | Installed and verified independent PM state runtime for Bearing pi | — |
+| 2026-11-19T07:01:23.512119+00:00 | 48b189e6b | mw-runtime-trim | MW manual trim and replan AC/FLOW/VC coverage implemented and verified | — |
+| 2026-11-19T07:19:21.620707+00:00 | 4a8fc9ef4 | mw-runtime-trim-release | Commit 4a8fc9ef4 installed and MW serve restarted; both runtime trim routes passed | — |
+| 2026-11-19T07:46:25.021918+00:00 | 4a8fc9ef4 | mw-gaze-decision-cli-alignment | Gaze production file_evidence validation passed; Bearing original PM acknowledged four receipt recovery steps | — |
+| 2026-11-19T07:50:13.583651+00:00 | 4a8fc9ef4 | mw-replan-live-budget | Bound installed replan output and reduce trim context overhead | — |
+| 2026-11-19T08:17:07.138166+00:00 | 66d3a1d11 | mw-replan-budget-release | Commit 66d3a1d11 clean-built and installation verified with bounded replan inventory | — |
+| 2026-11-19T08:41:40.623315+00:00 | 9c2e6b18d | mw-integrate-pm-workflows | 六项 MW 改动按顺序集成且干净构建通过；Issue 反馈原生结项待验收 | — |
+| 2026-11-19T11:09:23.377056+00:00 | 9c2e6b18d | mw-dp-blocked-audit | 记录可追溯的 DP 阻塞原因和回执 ID | — |
+| 2026-11-19T11:14:02.549066+00:00 | 9c2e6b18d | mw-openai-prefix-restore | 恢复并验证全局 MW 扩展的 openai 模型前缀 | — |
+| 2026-11-19T11:21:51.842991+00:00 | e61268571 | mw-selective-dp-openai-commit | OpenAI 前缀与 DP 阻塞回执已独立提交至 dev/AgentTeam | — |
+| 2026-11-20T02:46:31.709830+00:00 | e61268571 | mw-replan-dependency-resolution | Verified replan dependency propagation for evidence-only PM takeovers | — |
+| 2026-11-20T04:05:35.687498+00:00 | 05ff423f1 | mw-dp-continuity-integration-lint | 两处卡外 lint 修复，完整隔离 npm run check 通过，集成测试 30 项前后结果一致 | — |
+| 2026-11-20 12:27 | 05ff423f1 | mw-dual-build-artifacts | Dual源码只读下贯通三类UBT产物窄路径权限、TS/Python派发及PM/Worker守卫，保留角色和任务交集；离线验收与签收通过，授权同步本地门禁，未部署或真实UE构建。 | — |
+| 2026-11-20T04:32:40.805302+00:00 | 05ff423f1 | mw-stats-all-history | Added all-history MW stats and cumulative key and project groups | — |
+| 2026-11-20T09:31:11.185956+00:00 | 3f89625d2 | mw-bearer-prose-false-positive | Fix Bearing Bearer prose credential false positive with offline dp-pm-steer regression | — |
+| 2026-11-20T09:50:36.890014+00:00 | 3f89625d2 | mw-bearer-patch-release | Publish frozen Bearer Python patch and switch verified global sidecar | — |
+| 2026-11-20T12:47:34.067926+00:00 | 3f89625d2 | module-agent-template-install | MW 内置可进化模块模板和安装指令，真实独立安装、查询及包检查通过 | — |
+| 2026-11-20T12:56:14.559220+00:00 | 3f89625d2 | module-agent-current-project-install | 当前项目一条命令安装；single、dual、partition 和插件目标真实部署通过 | — |
+| 2026-11-20T13:24:45.648271+00:00 | 3f89625d2 | module-agent-mw-shell-command | 已实际注册 Windows mw 命令并通过裸命令安装验收 | — |
+| 2026-11-20T15:17:46.022116+00:00 | 3f89625d2 | mw-gate-route-release | Installed combined PM gate-routing and Dual UBT release, verified in a new Pi process | — |
+| 2026-11-20T16:14:36.545085+00:00 | 3f89625d2 | mw-dp-input-diagnostics | Installed DP evidence diagnostics and explicit references with verified runtime identity | — |
+| 2026-11-20T17:42:38.886442+00:00 | fe874b820 | mw-dp-evidence-field-hints | Installed actionable DP evidence field hints with RenderPerformance regression | — |
+| 2026-11-20T17:44:26.600165+00:00 | fe874b820 | ue-continue-develop-frame-name | 统一 UE 持续开发框架命令与模板名称，实际安装验证通过 | — |
+| 2026-11-20T17:51:30.508279+00:00 | fe874b820 | ue-frame-pi-install | Pi 原生 UE 持续开发框架安装通过；dual Plugins 限制、完整包检查和失败日志已实测 | — |
+| 2026-11-20T17:59:11.080711+00:00 | 94183b11f | ue-frame-global-release | 更新当前全局 Pi，默认新进程真实双工作区安装及完整包检查通过，提交 6db7f202e | — |
+| 2026-11-20T18:07:15.358892+00:00 | eaefe72d9 | mw-dp-source-integration | 四笔前置和独立 DP 源码修复已合入 dev/AgentTeam，RenderPerformance 原请求离线回归通过 | — |
+| 2026-11-21T04:33:05.225940+00:00 | 18d478fa4 | mw-completed-key-source-integration | 十二个已结案源码 key 按依赖独立提交至 dev/AgentTeam，保全主工作树其他窗口改动 | — |
+| 2026-11-21T05:55:02.903819+00:00 | e1737950e | mw-verified-source-integration | Integrated decision window controls as e1737950e after 88 targeted tests and npm run check | — |
+| 2026-11-21T06:04:28.899433+00:00 | 68e52f89a | mw-verify-six-source-integration | Integrated and verified six source commits through 68e52f89a | — |
+| 2026-11-21T06:18:15.532858+00:00 | 68e52f89a | mw-verified-seven-global-release | Published exact 68e52f89a source and verified global pi/MW launchers and extension | — |
+| 2026-11-21T14:42:28.601903+00:00 | 68e52f89a | mw-project-plan-gate-install-repair | Restored and verified the native PLAN gate in Gaze and Bearing installations | — |
+| 2026-11-22 13:59 | 07353fb1b | mw-pm-dp-continuity | 原工作区独审与冻结 r3 证据通过正式持久签收，17 项验收通过 | — |
+| 2026-11-21T19:08:09.203175+00:00 | 32622b3a9 | mw-window-gate-probe | 32622b3a9 verifies the effective PM scripts at startup and tests native gate rejection for Gaze, RenderPerformance, Bearing and UEPerformanceFlow. | — |
+| 2026-11-21T19:08:31.225271+00:00 | 32622b3a9 | mw-dp-contract-preflight | Verified 8 decision points and both original window requests | — |
+| 2026-11-21T19:14:31.852143+00:00 | 32622b3a9 | mw-dp-contract-global-release | Current working tree deployed and verified through global installation | — |
+| 2026-11-22T02:50:58.301302+00:00 | 32622b3a9 | mw-model-strict | Add project-level strict worker model priority | — |
+| 2026-11-22T03:04:31.246299+00:00 | 07353fb1b | mw-model-strict-local-release | Commit and install local strict worker model release | — |
+| 2026-11-22T03:07:06.184326+00:00 | 07353fb1b | mw-dual-ue-runtime-outputs | Dual UE generated output policy and RenderPerformance preflight verified from source | — |
+| 2026-11-22T03:14:49.137010+00:00 | 07353fb1b | mw-renderperformance-ue-runtime-deploy | RenderPerformance MW only switched to isolated UE write-face release and verified | — |
+| 2026-11-22T03:34:12.146293+00:00 | 07353fb1b | mw-ue-write-face-global-install | Built and installed global MW UE write-face release, verified old pi loader reload | — |
+| 2026-11-22T03:36:38.395120+00:00 | 07353fb1b | mw-model-strict-user-global-install | Install standalone Windows user-global pi and MW commands | — |
+| 2026-11-22T06:00:38.635271+00:00 | 07353fb1b | mw-portable-acceptance | 持久验收证据签收上线到源码并通过原工作区正式 Done | — |
+| 2026-11-22T06:11:03.205393+00:00 | f809b5ef7 | mw-pm-default-evidence-signoff | MW PM 默认持久证据签收已验证、全局安装并提交 f809b5ef7 | — |
+| 2026-11-22T06:15:12.785987+00:00 | 76a300ee3 | mw-autopilot-evidence-signoff | 原生 L3 持久签收已复验、全局部署并提交 76a300ee3 | — |
+| 2026-11-22T06:31:58.979794+00:00 | 76a300ee3 | mw-worker-progress-timeout-recovery | Worker progress and evidence-backed timeout successor dispatch verified | — |
+| 2026-11-22T07:00:35.223544+00:00 | 76a300ee3 | mw-worker-live-deadline-extension | Verified bounded PM approvals, unified worker deadline and cancellation and budget stops | — |
 | 2026-11-22T08:25:25.987435+00:00 | 5216ae701 | mw-dp-call-policy | 常规路由直接判断，明确卡类型和独审签收采用本地证据 | — |
+| 2026-11-22T16:21:33.088769+00:00 | 5216ae701 | mw-replan-chain-recovery | Verify timeout recovery across formal replan lineage | — |
+| 2026-11-22T16:59:21.248826+00:00 | 8f73e160d | mw-dp-material-pipeline | DP 材料链路与本地预算验收通过，QG 39 项、v0.5 36 项及正式签收已核对 | — |
+| 2026-11-23T03:59:24.339615+00:00 | ef8ddb7f7 | mw-dp-prepare-input-diagnostics | Prepare 合并候选和术语诊断，Bearing 与 Gaze 的 PM 原始回放和全局安装复验通过 | — |
+| 2026-11-23T06:31:58.335039+00:00 | ef8ddb7f7 | mw-scoped-qg-flow-anchor | 正式冻结可补齐阶段流程锚点，Bearing 原合同和缺独审负例均通过，已全局安装 | — |
+| 2026-11-23T06:37:34.208631+00:00 | ef8ddb7f7 | mw-timi-pair-schema-compat | 候选对等价 schema 已全局安装，完整 21 个 PM 工具真实 Timi 探针通过 | — |
+| 2026-11-23T09:25:18.852235+00:00 | 323ebc49a | mw-replan-historical-recovery | Authorize historical deadline recovery and verify global installation | — |
+| 2026-11-23T09:53:48.665903+00:00 | 323ebc49a | mw-runtime-version | Expose MW runtime versions and default workspace launchers to the global installation | — |
+| 2026-11-23T10:02:07.162505+00:00 | 323ebc49a | mw-pi-version | Show global and registered window versions in pi | — |
+| 2026-11-23T13:37:29.471633+00:00 | 323ebc49a | mw-dp-prepared-preview | 窗口预览与正式提交共用材料准备，草稿按字段修正并复用裁决。 | — |
+| 2026-11-23T14:01:40.420471+00:00 | 323ebc49a | mw-dp-material-semantics | 明确 QG finding 与现行判据用途，支持历史出处和多层 VC，并验证材料修正后的单次发送。 | — |
+| 2026-11-23T15:41:16.349119+00:00 | 323ebc49a | mw-dp-repair-loop | 正常裁决沿用现有执行链，恢复动作按事项持久化并验证修正、暂停及对账。 | — |
+| 2026-11-23T16:12:13.521799+00:00 | 323ebc49a | mw-key-spec-goal | MW PM 与 Worker 在 system prompt 中使用当前 key 的已确认目标，验证 replan 与同 key 请求前缀稳定。 | — |
+| 2026-11-23T17:04:28.044148+00:00 | 323ebc49a | mw-dp-candidate-diagnostics | 统一候选覆盖诊断字段与缺失选项，两份原始 SceneProfiler 及混合证据错误回放通过。 | — |
+| 2026-11-23T17:10:55.845312+00:00 | 323ebc49a | mw-dp-qg-pass-preflight | 共享准备先核验 QG pass 的独审资格，保留合法 fix/reopen 和回包后新鲜度检查。 | — |
+| 2026-11-23T17:14:36.288033+00:00 | 323ebc49a | mw-vc-layout-parsing | Gaze 单行和 Render 多行 VC 共用判据身份，格式缺口可定位，三个修复隔离复验通过。 | — |
+| 2026-11-23T17:48:55.657303+00:00 | 8985cc384 | mw-spec-goal-command | Added interactive spec_goal drafting and confirmation for the current pi PM key | — |
+| 2026-11-24T00:59:58.016752+00:00 | 1e66830ed | mw-taskless-receipt-schema | Keep taskless decision receipts optional and allow null as no observation | — |
+| 2026-11-24T02:22:59.416726+00:00 | c5715e44c | mw-dp-receipt-repair-feedback | Return one actionable next step for a refused decision receipt | — |
+| 2026-11-24T02:47:38.133982+00:00 | c5715e44c | mw-dp-receipt-continuation | Completed PM receipt input feedback, ledger recovery, and bounded repair | — |
+| 2026-11-24T02:52:17.395485+00:00 | 364ac47d3 | mw-zai-glm54 | zai-coding-cn/zai 目录接入 glm-5.4（1M 上下文、131K 输出、text+image、reasoning，effort 仅映射 low/high/max），生成器改为共享 reasoning-effort 表；pi 流式实跑（thinking + 工具调用）与 MW zai/glm-5.4 解析均验证通过；运行时生效需一次构建/安装 | — |
+| 2026-11-24 11:11 | fb3e92913 | ue-frame-install-generate | UE frame install now requires an existing dual plugin (--module, *.uplugin), reports draft+exit 3 until terms/testcase/gates/DESIGN are generated for that plugin, adds verify, and hands generation to the PM; templates/tests/README updated. | — |
+| 2026-11-24T03:17:36.188888+00:00 | fb3e92913 | mw-zai-glm54-release | 本地发布 mw-zai-glm54-20261124：接入 glm-5.4 + 修复 opencode-go 未注册 api 模型的构建阻塞；全量构建后生成独立快照并切换用户级 pi/mw 入口与全局扩展，serve 以新快照运行；6 条 AC 全部实跑通过 | — |
+| 2026-11-24T03:52:42.255189+00:00 | fb3e92913 | mw-spec-goal-scope | 统一 spec_goal 指引并阻断计划、派发和 replan 的范围扩张，T43 正反回归通过 | — |
+| 2026-11-24T07:03:52.382928+00:00 | 6d64e62b3 | mw-spec-goal-show | 新增只读 spec_goal show 并通过定向回归 | — |
+| 2026-11-24T08:20:28.721436+00:00 | cb7c50e06 | mw-signoff-freeze-metadata | Sync required sign-off metadata through the official freeze CLI and validate RenderPerformance evidence in isolation | — |
+| 2026-11-24T08:20:56.243851+00:00 | cb7c50e06 | mw-replan-deadline-budget-preflight | Reject deadline recovery cards missing the fixed child budget declaration before publication | — |
+| 2026-11-24T08:35:04.348920+00:00 | cb7c50e06 | mw-pm-continuation-unblock | Reuse independent closure evidence and let approved ordinary deadline successors dispatch normally | — |
+| 2026-11-24T08:54:47.494563+00:00 | 90ace0f6f | mw-pm-continuation-release | Installed MW globally and matched the frozen release to the approved source commit | — |
+| 2026-11-24T10:01:43.354836+00:00 | 90ace0f6f | mw-repo-check-baseline | Restored root npm run check to exit 0: excluded archived nested Biome roots, pinned AI model data to tracked HEAD snapshot, added restore script; evidence .agenticdoc/mw-repo-check-baseline/evidence/codex-pm/self/1795514180408809400-97b20ksq/command.log | — |
+| 2026-11-24T10:15:14.966555+00:00 | 90ace0f6f | mw-lean-execution | 完成 MW 精简批 0/1 源码验收与派发配置复验，发布待确认 | — |
+| 2026-11-24 18:54 | 90ace0f6f | mw-dual-additional-write-roots | Added configurable dual-mode additional writable roots to TS/Python workspace config, host dispatch and Worker write-face, with path/junction guardrails, CLI promotion/migration, docs and regression tests; impact surface: target config, dispatch profiles, write roots, target/partition CLI, docs and CHANGELOG. | — |
+| 2026-11-24T11:20:27.785142+00:00 | 606ee4014 | mw-lean-global-release | MW 精简版已全局安装并核验，Multi-Workers 与 AgenticTask 的本地提交已完成 | — |
+| 2026-11-24T11:47:23.453347+00:00 | 606ee4014 | agentictask-df8ecf6-rollout | 八项目安装 AgenticTask df8ecf6 并核对 skill 与 Claude 版本，开发修改完整保留 | — |
+| 2026-11-24T12:49:37.870863+00:00 | 61e40b198 | mw-remaining-closeout | Committed and installed remaining MW integrations; verified 1513 regressions and eight AgenticTask adapters while preserving development clone | — |
+| 2026-11-24T13:06:12.497411+00:00 | 18a2f5b9c | mw-plan-gate-capability-fix | Fixed PLAN to TASKS capability detection; verified 40 regressions and installed hotfix passing all eight project probes | — |
+| 2026-11-24T14:13:19.543965+00:00 | c6bf2e4ef | mw-lean-followup | Fixed Windows short/long path rejection in deliverable-evidence, removed stale research gate hint in ui-bridge, preserved status labels for missing worker_run_id in usage stats, synced AGENTS.md scale rules to template, and aligned AgenticTask workflow/pm-mind docs with advisory research gates. | — |
+| 2026-11-24T15:59:42.289807+00:00 | a06b380a7 | mw-anti-ornament-guardrails | Curb intermediate evidence ornament, shift negative invariants and diff review ahead of live capture, and add coding worker guardrails | — |
+| 2026-11-25 01:30 | fdc74d386 | mw-duty-watch-key | 新增单窗口 /duty-on <key> 只读值守观察与文件优先 worker-lost 判定；影响 packages/multi-workers 值守扩展、观察状态判定、文档与相关测试，班次/跟进授权边界不变 | — |
+| 2026-11-25T03:08:40.836705+00:00 | 95bdcd94e | mw-duty-watch-global-release | 已全局安装值守冻结版并核对 MW 和 pi 的实际运行路径 | — |
+| 2026-11-25T03:28:33.671756+00:00 | 95bdcd94e | dual-ue-editor-ui-skill | 通用 UE Editor UI 技能与 dual 项目级部署通过验证 | — |
+| 2026-11-25T03:30:15.934483+00:00 | 95bdcd94e | agentictask-flow-rollout-20261125 | 发布 AgenticTask 1828e98 并验收八个项目的 Codex 和 Claude 安装 | — |
+| 2026-11-25T03:39:50.541322+00:00 | 22e293536 | mw-key-write-journal | Per-key write-event change sets at both done paths; all of .agenticdoc excluded | — |
+| 2026-11-25T03:44:12.514950+00:00 | e322b5475 | dual-ue-editor-ui-global-release | UE Editor 技能已安装到本机全局 MW，已有 dual 同步和新 pi 会话通过验证 | — |
+| 2026-11-25T04:00:15.556876+00:00 | e322b5475 | mw-journal-coverage-claim-fix | 修复结案覆盖误报和 PM 写日志认领归属，定向回归和全量检查通过 | — |
+| 2026-11-25T04:09:47.776355+00:00 | a903f6636 | mw-write-journal-global-release | a903f6636 已提交并安装为用户级 mw 和 pi 默认版本，构建、回归与结案实跑通过。 | — |
+| 2026-11-25T04:13:04.274942+00:00 | a903f6636 | dual-ue-editor-ui-scope | 全局发布控制根技能选项，仅 AssetsGate 启用，DarkGame 清理及重复同步已验证 | — |
+| 2026-11-25T06:28:50.446921+00:00 | 4c1165a04 | ue-frame-design-refresh | 交付 UE 模块设计刷新接口、改前基线校验和更新后的安装设计记录 | — |
+| 2026-11-25T06:33:54.641628+00:00 | 4c1165a04 | mw-agents-guide-rollout | 修复 AGENTS.md 协作段的模板传播：mw init 与 serve 启动原地刷新未改动的已发布段、保留项目改动，并以 mw build --install 完成全局安装；5 条 AC 全部通过 | — |
+| 2026-11-25T17:58:33.857275+00:00 | 718ce1f11 | mw-decide-receipt-capture-display | 修复 decision_receipt 的 check_only 字面量被拒、wire 捕获读取切点落在多字节字符时整段落成 latin-1、决策面板把 latin-1 字节视图显示成乱码三处缺陷；改动 11 个文件（回执入口、wire 捕获存储、面板显示、TS 参数类型、测试、CHANGELOG），未提交未发布 | — |
+| 2026-11-25T18:50:51.273831+00:00 | 893d7d200 | mw-decide-qg-ballot-semantics | dp-QG 票面改由 prepared basis 与独立评审绑定决定并补 ballot_notice 诊断 | — |
+| 2026-11-26T03:34:22.454778+00:00 | 893d7d200 | mw-decide-two-key-review | 完成两个决策 key 的跨 key 二级评审与 PM 逐条复核：key 1 代码可发布、key 2 提交前需裁决 D4，合并树上验收命令全部通过 | — |
+| 2026-11-26T07:33:54.242054+00:00 | 893d7d200 | mw-decide-qg-ballot-core | D4 收窄为零 findings 无绑定时发送前拒绝，核心功能由真实独立评审绑定给出 pass+fix 双结论，并补齐两类诊断通知与发送时失败透传 | — |
+| 2026-11-26T15:00:42.632507+00:00 | a109f9cc3 | mw-decide-qg-minimal-trigger | dp-QG 在 PM 零字段时由独立评审工件派生决策本，窗口输出仅作有界模型事实；来源边界经独立评审修复并复核 approve | — |
+| 2026-11-26T17:48:30.329520+00:00 | a109f9cc3 | mw-decide-qg-derived-scope | dp-QG 零字段派生只在独立报告每行都带 path@sha256 时取用，任一行缺证据即点名行零调用拒绝，不再静默缩小评审范围放过 FAIL 项 | — |
+| 2026-11-27T10:22:36.819752+00:00 | a109f9cc3 | mw-replan-amend-tier | Add L1 amend / L2 escalation to replan: one text-only successor after a first failed run with machine amendment evidence, second failure escalates to narrow/split | — |
+| 2026-11-27T13:20:48.708484+00:00 | 1ca78b920 | mw-dispatch-card-read-paths | dispatch_worker 在派发前校验 review/research 卡点名的读取路径（读动词+冒号锚定的清单），解析不到则零副作用拒绝并逐项点名 dispatch-card-paths；其它角色只告警。改动面：shared/dispatch-card.ts、pm/ui-bridge.ts、测试、CHANGELOG。repo-only，未提交。 | — |
+| 2026-11-27T17:44:31.413656+00:00 | 1ca78b920 | mw-dispatch-read-list-coverage | 修复读取清单判断在大工作区扫描封顶时整体失效（锚定路径按基准 stat、缩写路径仅在索引完整时可证伪、keyDir 独立扫描），补行尾冒号块列表与精度规则；影响面为 dispatch_worker / /worker 派发前的 review/research 门禁，repo-only 未发布。 | — |
+| 2026-11-28T07:26:30.731245+00:00 | 1ca78b920 | mw-decide-qg-minimal-rollback | 回退并删除未提交的零字段 dp-QG 派生：两个未跟踪模块删除、四个文件还原到 HEAD、两个 CHANGELOG 去掉四条描述；只影响 dp-QG 请求路径，票面绑定、回执修复、replan 分层与读路径门禁保留 | — |
+| 2026-11-28T10:08:10.553914+00:00 | 1ca78b920 | mw-card-freeze-repair-chain | 冻结卡编辑后的修复链：拒绝给出 mw scope-review --approve-card 动作，一条命令只刷新该卡 sha256，读路径拒绝仅在冻结时追加提示；15 例 python + 63 例 vitest + npm run check 通过，独立评审 approve。 | — |
+| 2026-11-28T11:10:00.829745+00:00 | 1ca78b920 | mw-dp-auto-redesign | dp-auto 最小入口：PM 只写问题/三背景/2–5 候选，注册窗口派生窗口观察并适配既有 prepared 协议，一次判定返回固定三字段；不可用或三轮修复上限一次 decide-locally；check_only 词形归一、F-01 投影修复；10 例 python + 12 例 vitest + 186 例核心套件 + npm run check 通过，两轮独立评审后 approve。 | — |
+| 2026-11-28T16:33:17.312954+00:00 | 1ca78b920 | mw-dp-auto-runtime-repair | 修复 dp-auto 超时对账、关闭缓存和草稿续填，并复核相关提交 | — |
+| 2026-11-28T16:45:30.688729+00:00 | 1ca78b920 | mw-replan-amend-provenance | 修复 L1 amend 原前置依赖和父卡派发哈希校验 | — |
+| 2026-11-28T16:49:37.104079+00:00 | 1ca78b920 | mw-dp-qg-failure-notice | dp-QG 失败结果和重放透传经验证的票面通知 | — |
+| 2026-11-28T16:54:47.593806+00:00 | 1ca78b920 | mw-decision-dashboard-utf8 | 仪表盘采用标准 UTF-8 展示解码并验证原样复制 | — |
+| 2026-11-28T17:05:08.238380+00:00 | 1ca78b920 | mw-dp-auto-repair-limits | dp-auto 草稿按总轮数封顶，非法 check_only 纳入回执重试，定向测试和独立复核通过 | — |
+| 2026-11-28T17:29:50.014309+00:00 | 1ca78b920 | mw-dispatch-review-recovery | 派卡检查读取现状，范围复核并发刷新和 replan 原裁决恢复通过验收 | — |
+| 2026-11-28T17:30:19.748449+00:00 | 1ca78b920 | mw-dp-matter-continuity | dp-auto 原请求取消对账和独立修复轮数、失败票面和启用配置通过验收 | — |

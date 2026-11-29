@@ -550,3 +550,15 @@ worker 改第二个文件被 `write-scope` 拦，任务降级为 partial（W2 pa
 规避：**claim 驱动只适用于"断言可机检"的评审**（有 `cmd:`/`grep:`/`shape:` 判据）。
 遇到"逐条人判"的审计卡，不要为了凑数把 manual 包装成 `grep:`（结算期被 `tautology`/`judgement` 判掉），
 直接判"不适用"。派生反证条件同理：机器类可派生具体反证，人判类必须上游提供，缺就计数。
+
+## 2026-11-22 mw-pm-dp-continuity 单 key Reflect
+
+> 复盘时间：2026-11-22 14:17（北京时间）。历史发生时间在各行注明，非本次新故障。单 key 追加，不自动标高危或升级硬规则。完整分析及证据见 `_refine-reports/key-reflect-mw-pm-dp-continuity-20261122.md`。
+
+| 坑点 | 踩坑 key (分钟级时间) | 根因 | 如何规避 | 标记 |
+|---|---|---|---|---|
+| P-050 局部测试绿但真实来源到最终消费者未接通（P-005/P-023 复现） | mw-pm-dp-continuity（2026-11-20 20:21，北京时间，H2 终态吸收） | 构造的 fixture 绕开原生 producer、launcher 认证与 sign 入口；普通 run/report 哈希被误作可信来源 | 先贯穿真实 producer→认证→consumer→writer 的最小正控及篡改负例，再铺异常矩阵；独审与业务 QG 分层记录。证据：该 key `evidence/acceptance/S5/M3H2-pm-terminal-20261120/assessment.md` | |
+| P-051 未读 blocked_event 就把本地材料错误升级成服务问题 | mw-pm-dp-continuity（2026-11-20 20:52，错误阻塞判断；2026-11-21 00:04，北京时间，勘误） | 漏查原事件中的 no request sent；key 相对引用被按项目根解析失败，且 :1 只读标题 | 沿原事件分清预校验、材料解析、发送和业务授权；正确项目相对根及实质行范围先做离线同输入对照。材料修复不等于裁决，不要求用户修不存在的服务问题。证据：该 key `evidence/acceptance/S5/M3J-evidence-audit-20261120/assessment.md` | |
+| P-052 心跳与纯逻辑绿掩盖真实 native 首验卡死 | mw-pm-dp-continuity（2026-11-20 19:17，G 90 分钟超时；20:14，北京时间，PM 有界诊断） | 总墙钟预算没有替代首个可观察生产结果；纯测试、进程存活与主链可达混同 | 首跑受进程树硬超时保护的 native 正反例；节点未达即冻结首失败与栈，不续旧预算或重复同质审查。25 秒诊断只证明当次 cleanup hang，不倒推无栈的旧失败同根因。证据：同 key H2 assessment 和 pm-state 的 G 终态记录 | |
+| P-053 隔离 Done 与原 key 正式签收混同，恢复后没有合法收口来源 | mw-pm-dp-continuity（2026-11-21 23:11，北京时间，独审及阶段回执吸收） | 完成证据耦合当前 live proof；VERIFY/换 claim 无合法初始化路径，安装镜像与 canonical 门禁不一致 | 分离持久完成证据与临时执行权限；验证原 key 的 VERIFY 恢复结案；推进后立即 audit，缺签收不接受工具成功，不能自造 gate/proof。证据：该 key `evidence/handoff/20261121-mw-return/closure-review-and-refusal.md`；最终 portable 回执另证已合法结案 | |
+| P-054 旧标准合并映射被误读为全部原语义均通过 | mw-pm-dp-continuity（2026-11-21 20:41，北京时间，r3 合同冻结） | 将机制与组合排列堆进单 key；把表格缩减与语义范围变更混同 | 明确新合同与移出项，保留旧编号映射；固定划拨不退款不等于逐调用结算与精确退款。当前通过仅指冻结 4 AC/4 FLOW/9 VC，不倒写旧 64 项全绿。证据：该 key `plan.md`、`evidence/replan-r3/mapping.md` 和 `evidence/contract-freeze.json` | |

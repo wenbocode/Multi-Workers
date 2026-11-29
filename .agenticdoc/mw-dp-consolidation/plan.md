@@ -82,3 +82,69 @@ T32 PM串行保护副本中完整npm run check，版本/源码/config/scripts/�
 固定八名dp-w-type/dp-pm-steer/dp-w-check-task/dp-QG/dp-gate-approve/dp-sign-key/dp-auto/dp-route；25旧编号拒绝、原历史只读。模型理由为同次选择PM预备依据，失败reason/概率/note不冒充理由。保留原角色/claim/O_CREAT|O_EXCL锁/凭证/硬预算/进程隔离；route不授权，选择/请求/动作/结算/完成分开。禁止pi核心、冻结config/活policy/gate/brake/ledger/权限/预算/签收/goal/spec/其他key/四旧case、依赖lock/dist/mirror/install/服务重启/commit/push。不删human ask/legacy显示/dead helper；未列面具体报告后另批。只在隔离fixture走生产writer，不真实provider。编码前完整读取本卡文件到实际EOF、保存bytes/SHA256/EOL/既有diff并确认单writer；只做获批差异，先红测再绿测。修改TS使用erasable语法/顶层imports、不滥用any，读node_modules类型。不得手改Phase或原worker run/output。超原预算实际检查点收口，不重置watchdog/私设timeout/grant。
 
 原计划已通过advance_phase进入EXECUTE，T01/T02终态已吸收/ack；此次隔离覆盖setup/新卡检查后仅派T03，其他stage仍真实语义出口/原DAG，不以acked跳依赖，不改Phase。PM仍常驻，原RQ15/16退出状态不改、不结案其他key，不写活autopilot stage/roadmap。
+
+
+## 10. 当前执行计划：六交付组（2026-11-09 用户确认）
+
+本节取代前文中的旧物理路径/“仅派T03”等当时状态描述；原36任务ID、53AC/VC和原DAG仍保留。当前源为 `.tmp/dpc/implementation-worktree` 注册Git worktree，旧 `implementation-worktree` archive只读。权威协调文件 `delivery-plan.json`，当前36任务状态 `delivery-status.json`；本节不产生业务权限或新的决策账本。
+
+目标：完整迁移八入口，贯通PM/Worker、H01–H13、CLI/观察/窗口，保持真实授权/预算/claim/锁/历史及决策—执行—结算—完成的区分。指标：8活动入口、25旧ID拒绝、6职责迁移/19退出/2新增、13场景、53AC/VC、完整根check和3个独立终审；无权执行/重复审批动作/伪造完成/历史回填/秘密和DOM注入等违规为0。不能用worker done或测试数量换算完成度。
+
+| 组 | 交付 | 原任务映射 | 出口 |
+|---|---|---|---|
+| A | 核心语义收口 | T19–T26；T01–T04/T06–T18既有基线保留 | 先吸收最新T22，冻结源码完成S4统一复核；实证阻断集中清零 |
+| B | 八入口完整使用链 | T05、T27–T30 | 历史→观察API/八表单→窗口完整贯通，T05失败闭合，观察零生产效果 |
+| C | 53AC集成验收 | T31 | 逐条正向/边界/异常证据与实际链定位充分 |
+| D | 完整根检查 | T32 | PM保护副本完整npm run check通过、生成锁和源码无漂移 |
+| E | 三个独立审查 | T33–T35 | 同一版本协议/效果授权恢复/TS UI独立结论吸收，阻断集中修复 |
+| F | 质量结论与交付准备 | T36 | 合法QG/签收分别成立，补丁/清单/回移重叠预检可审核 |
+
+Codex担任PM：目标与指标、批次/依赖/写面、真实派发、证据复核、缺陷归并、阶段出口和状态；MW执行产品实现、定向验证、集中修复及独立审查。Codex运行PM独立验收工具，T32仍按原pm-direct卡调度保护检查，产品修复交MW，不自行接管业务代码。
+
+当前只推进A。先对已交付源码做一轮统一验收，收齐实证缺陷后按AC/影响/写面集中派MW修复，不再每发现一个疑点就追加碎片卡。阻断须有具体AC/硬门、真实复现、实际影响、最小修复面及结束判据；优化/泛化单列，不减免AC。每attempt独立证据，不覆盖原失败，不把重放冒充初次红测。A出口成立才推进B；B内保留T27→T28/T29接口协作→T30，并在原T05下闭合工作台测试。T05未验证部分不改成passed，不以其UI整体验收债否认已实证可用的八case/协议产物。
+
+本次用户指令解除上一轮暂停，允许按此协作计划继续已授权隔离实施和验证。96路径范围不扩；原DAG/已派卡/原run/output不改，执行尝试引用原Task ID。主目录5个并行输入差异需交付前核对，实际回移/提交/部署仍另行授权。
+
+### 10.1 2026-11-10 执行方式接续
+
+用户更新的Codex PM协作约定及decisiondisabled继续推进指令下，MW窗口单元188工具/零代码写入因摘要预算失败归档ack。Codex接续原T30窗口测试与已证console投影缺口（原批准console.ts+projection测试两面），不改原ID/53AC/依赖或预算；MW继续T29-usage-chain（仅history测试），两writer互不重叠。随后由独立执行者复核，原三独立终审不免除。decisiondisabled不再是授权内开发验证的等待条件。详见tasks/T30-codex-continuation.md和codex_doc.md。
+
+
+### 10.2 T29授权内Codex接续
+MW Pro有界POST卡亦SUMMARY_INVALID/204tools/0writes，已保存ack。按最新CodexPM约定由Codex仅接续原history测试面，方法与验收见tasks/T29-codex-continuation.md；MW独立复核，完整B/C冻结后继续。既有96面/36ID/53AC/目标/业务权限/预算不变，不等待decisionenable或额外runtime提案。
+
+
+### 10.3 八入口观察同请求依据共因修复
+真实DOM/HTTP整轮8failed215passed，所有wrongbasis被错误成功接收；decide_for仅业务问题，未校验同请求依据。以原T30派MW仅原decision_points.py及materials测试fixture两已批面合批修复；history由Codex维护80实际正反对照，只读交MW。卡tasks/T30-observe-basis.md，证据B-same-call-basis-batch.json；不等decisionenable、不改runtime许可、不降53AC。
+
+### 10.4 Codex 接续共用依据修复
+
+2026-11-09T19:08:05.910262+00:00：T30-observe-basis 真实终态 needs-clarification/SUMMARY_INVALID，134工具、0源码写，已保存及ack。PM按既有 codex 模式直执同一T30的两已批准文件 decision_points.py、test_dp_consolidation_materials.py；预像均完整EOF读取、hash不变。沿用原36任务/53AC/96文件授权，不重派同卡或等待额外runtime/decision启用。修复后整文件及80真实HTTP对照，交MW只读独立复核；其余B/C/D/E/F仍待正式收口。
+
+### 10.5 B 旧观察测试契约集中迁移
+
+2026-11-09T19:17:18.669532+00:00：原B冻结命令发现T05旧dp3/state本地负例及T28业务单问/平面state断言过时；不弱化原断言，MW在已批准两个测试面集中迁移到活动schema3及同次依据请求。源码/96写面/36ID/53AC不变；整两个文件及原B命令复验后才收B。
+
+### 10.6 预览、实际发送及摘要统一收口
+
+2026-11-09T19:23:51.265479+00:00：PM验收发现validate.request_preview与已修复真实same-call请求不一致。待当前MW两测试writer终态吸收后，Codex内置直执同T30在原已批准五面提炼共用请求构造器，统一完整准备材料/问题/摘要及原直接受影响测试，补八入口preview==实际HTTPbody对照，再统一B/C/D；不改原36/53或额外runtime配置。
+
+2026-11-09T19:35:33.368826+00:00 §10.6同一收口补入原已批准 decision_dashboard.js：严格原T05负例51P1F复现活动auto本地候选检查缺失，保留原拒绝断言并补六非cN正对照；修复同页动态问题派生/上下文标签，不动退役历史或53AC。完整源码EOF/预像见preview-ui-scope-disposition。
+
+2026-11-09T19:51:05.664201+00:00 六组进展：B-stage-handoff.json给当前152输入冻结核对、八观察入口与八原生正向分支证据；进入C原T31的一次完整53合同证据审计，tasks/T31-contract-evidence-audit.md只写两份报告、不改产品或原ID/53AC。rootcheck当前绿仍需在任何新代码后失效重验；E三终审/F未提前通过。decision disabled不阻拦原授权开发，未知证据按实际问题集中收口。
+
+2026-11-09T19:58:48.792864+00:00 C/T31审计后执行一次集中运行记录批次：原八Python文件保持不改，PM被动记录断言现场/生产调用返回及调用者，区分真实入口与测试直写fixtures；先核现有证据再决定有限测试补充，不把未部署或未读等同产品缺陷。全部53ID保留，审计五批遗漏另列PM处置。四主树重叠及95面可审补丁只做预览，无回移/提交；后续实际集成必需重新冻结验证。
+
+2026-11-09T20:27:22.472378+00:00 C/T31证据工具独立验收集中修复：原worker97tools/done/3产物及命令0保留，PM在私有副本复现三类损坏仍通过及sufficient/必需证明未完成矛盾。T31-machine-evidence-r2仅原3evidence面修SHA/真实case状态/ref前缀/诚实状态，按既有coding配置继续，无新产品返修/授权/原ID变更；原始preimages与反例machine-r2-input留存。
+
+2026-11-09T20:42:01.164313+00:00 C/T31同三evidence面由CodexPM内置收口：R2原三反例已拒绝，但新增字段关联独立反例仍证实契约Output可改、sourcepathset可替换、跨case return可嫁接和充分状态可注入，生产调用被误标fixture。见machine-pm-closure-preimages与任务卡；只修证据工具，不开R3产品返修，不改原36/53或已派历史。
+
+- C originalT31 finite TS evidence batch T31-ts-branch-evidence-review: all5originalTSsuite+harness EOF,13 frozen clauses; only one existingT31/** reportface. Test evidence review, not finalT35/productaudit; no new task/AC/config/permission. Candidateindex integrityclosed independently; do not blindly retry failed broadreview.
+
+- C originalT31 single integrated Python proof batch: five bounded EOF partitions covering all8originalsuites, with13clauseTS review completing53coverage. Cards/input index C-python-proof-batch/batch.json. SameT31/** evidence-only surfaces, review512k/maxactive1 unchanged, no logicaltask/AC/permission added. Read2actualrawcases per partition; consolidate scoped gaps across all partitions before productrepair, not one microrepair per review finding. FinalE productaudit remains separate.
+
+- C originalT31 provider failure continuation: DeepSeek402 insufficientbalance ended final3Pythonproofpartitions; originalattempts/automaticretries preserved and PMsavedacked, no PMretries/newprovider/config. Codex PM continues samekey authorized read-only source/evidence qualification; C-pm-conductor-read.json tracksactualEOF coverage. Useful prior3reports retained with explicit PM limits; literalcountername absence rejected as a gap. Need true53clause reconciliation/finalE, not blind retry or new microrepair.
+
+2026-11-09T21:39:08.038905+00:00：原T26普通goal tick真实双向缺陷在两已批面集中修复；MW402终态/保存ack后Codex按codex PM内置流程执行，未启用decision。当前168整文件/原T31 879Python+111TS/B七命令/完整根check通过；879case/152SHA证据新版本保留旧870原始证据。原36ID/53AC/设计/DAG/96写面不变，独立E与语义53验收、QG及主目录交付仍未完成。详见 evidence/worktree-20261108/goal-tick-closure-current.json。
+
+2026-11-10T02:20:42.302769+00:00：用户逐文件批准 test_autopilot_conductor.py 最小迁移，新增 conductor-test-scope-addendum.json，原96面+该1面=97。原36ID/53AC/设计/DAG不改；原T26/T31执行卡及before证据已保存。三个源码的本机Codex只读复核已获准，其他模型只准备具体方案；review隔离字段已批准，按原提案在实际终审入口就绪时使用。

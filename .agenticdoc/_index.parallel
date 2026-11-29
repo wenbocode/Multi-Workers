@@ -1,4 +1,7 @@
 # Index Parallel
+
+| Key | Status | Phase | ClaimId | Deps | Desc | Updated |
+|-----|--------|-------|---------|------|------|---------|
 | agent-team-loop | idle | EXECUTE | 20260808-174558-3176 | — | Agent Team Loop: multi-CLI worker orchestration (pi/codex/claude) via AgenticTask PM + timi-proxy routing | 2026-09-07T12:05:36.859Z |
 | timi-gpt-pi-routing | idle | DONE | 20260814-151438-9272 | agent-team-loop | Fix Pi Timi GPT Responses routing and Multi-Workers launcher integration | 2026-09-07T12:05:36.859Z |
 | mw-dispatch-reliability | idle | EXECUTE | 20260828-160111-8496 | — | Fix multi-worker dispatch availability (per-task credential failure isolation, stale entry cleanup) and build debug/test system (mw doctor, L0/L1/L2 tests) | 2026-09-07T12:05:36.859Z |
@@ -71,8 +74,213 @@
 | mw-signoff-decide-only | idle | DONE | WENBOZHOU-PC4:82604 |  |  | 2026-10-22 20:47 |
 | mw-decision-context | idle | EXECUTE | WENBOZHOU-PC4:15444 |  |  | 2026-10-24T14:46:14.718Z |
 | mw-monitor-auto-restart | idle | EXECUTE | WENBOZHOU-PC4:15444 |  |  | 2026-10-24T01:32:53.133Z |
-| mw-dp-consolidation | active | EXECUTE | WENBOZHOU-PC4:15444 | mw-decision-context | Eight-DP-consolidation-and-joint-gate-redesign | 2026-10-28T07:05:02.240Z |
+| mw-dp-consolidation | idle | VERIFY | — | mw-decision-context | Eight-DP-consolidation-and-joint-gate-redesign | 2026-11-11 00:54 |
 | t22-redactor-fix | idle | SPEC | WENBOZHOU-PC4:55580 |  |  | 2026-10-25T07:30:43.579Z |
+| mw-local-install-20261106 | idle | SPEC | — | mw-dp-consolidation | Diagnose ordinary PowerShell visibility of globally installed pi | 2026-11-06 14:40 |
+| mw-provider-recovery-20261106 | idle | SPEC | — | — | — | 2026-11-06 14:54 |
+| mw-codex-local-relay | idle | DONE | — | — | Local Codex CLI relay for PM and workers | 2026-11-06 16:40 |
+| mw-codex-proxy-management | idle | DONE | — | mw-codex-local-relay | Manage local Codex proxy and monitor PM worker requests | 2026-11-06 17:19 |
+| mw-model-concurrency | idle | DONE | — | mw-codex-proxy-management | Shared provider/model concurrency limits for PM and pi workers | 2026-11-06 19:56 |
+| mw-concurrency-monitor-codex-models | idle | DONE | — | mw-model-concurrency | Concurrency monitor and local Codex catalog refresh | 2026-11-06 20:17 |
+| mw-deepseek-provider | idle | DONE | — | — | DeepSeek project provider configuration for PM and workers | 2026-11-08 14:19 |
+| mw-deepseek-global-config | idle | DONE | — | mw-deepseek-provider | Global DeepSeek defaults with project override | 2026-11-08 14:46 |
 | mw-codex-pm-workflow | idle | DONE | — | — | Codex PM dispatch, recover and verify MW task cards | 2026-11-08 15:21 |
+| mw-deepseek-serve-start | idle | DONE | — | mw-deepseek-global-config | Fix native DeepSeek credentials triggering optional legacy proxy crash | 2026-11-08 15:12 |
+| mw-toa-provider | idle | DONE | — |  | TokenLink HY provider for MW pi windows and workers | 2026-11-09 11:07 |
+| mw-init-agents-guide | idle | DONE | — | — | Install project agent collaboration guide during mw init | 2026-11-09 11:16 |
+| mw-zhient-provider | idle | DONE | — |  | Zhient direct models for pi and MW workers | 2026-11-09 12:15 |
+| mw-pm-template-rollout | idle | DONE | — | mw-init-agents-guide | Ship reviewed PM templates and verify same-key handoff | 2026-11-09 12:30 |
+| mw-context-limit | idle | DONE | — | mw-dp-consolidation | Global/project/type context caps with coding/research/review defaults and worker auto-compaction | 2026-11-09 15:54 |
+| codex-desktop-hang-monitor | idle | VERIFY | WENBOZHOU-PC5:54904 | — | Capture Codex desktop hang resource evidence and hourly review | 2026-11-10 10:54 |
+| mw-dual-write-face-fix | idle | DONE | — | mw-write-face-guard,mw-partition-parent-extended | Fix dual and partition write-face identity and runtime roots | 2026-11-10 11:09 |
+| mw-worker-thinking | idle | DONE | — |  |  | 2026-11-10 17:30 |
+| mw-context-summary-diagnostics | idle | DONE | — |  |  | 2026-11-10 18:01 |
+| mw-native-compaction | idle | DONE | — | mw-context-summary-diagnostics,mw-context-limit | Reuse native pi compaction with MW budget triggers and safe PM/worker continuation | 2026-11-10 19:41 |
+| mw-worker-thinking-command | idle | DONE | — |  |  | 2026-11-11 00:25 |
+| mw-summary-truncation-recovery | idle | DONE | — | mw-native-compaction | Bounded native summary truncation recovery without worker replay | 2026-11-10 21:20 |
+| mw-context-retry-history | idle | DONE | — | mw-native-compaction,mw-summary-truncation-recovery | Fix failed retry tool calls suppressing native compaction | 2026-11-11 10:41 |
+| mw-workflow-token-efficiency | idle | VERIFY | WENBOZHOU-PC5:71052 | mw-dp-consolidation | Clarify workflow artifact costs, Codex sidecar value and DP substitution with token estimates | 2026-11-11T11:55:04.506Z |
+| mw-dp-artifact-substitution | idle | SPEC | WENBOZHOU-PC5:71052 | mw-workflow-token-efficiency | Follow-up only: existing DP substitution for redundant artifacts and judgment costs | 2026-11-11T06:22:42.275Z |
+| mw-pm-dp-continuity | idle | DONE | — |  |  | 2026-11-22 13:59 |
+| mw-decide-window-controls | active | EXECUTE | WENBOZHOU-PC5:78212 | mw-workflow-token-efficiency | Human window controls for decision transport, probe and per-point authority | 2026-11-19T11:36:46.407Z |
+| mw-dp-w-type-fallback | idle | DONE | — | mw-pm-dp-continuity | PM type selection when dp-w-type is unavailable | 2026-11-11 20:15 |
+| mw-decision-claim-diagnostics | idle | VERIFY | WENBOZHOU-PC5:49128 |  |  | 2026-11-13T14:33:16.234Z |
+| mw-window-claim-isolation | idle | DONE | — |  |  | 2026-11-13 01:09 |
+| mw-issue-feedback | idle | EXECUTE | — |  |  | 2026-11-16 17:34 |
+| mw-workspace-config-gate | idle | DONE | — | mw-dual-write-face-fix | Require explicit workspace mode before dispatch; dual/partition missing-config regressions | 2026-11-13 00:19 |
+| mw-material-refs-diagnostics | idle | DONE | — | — | Clarify material_refs and preserve validation with actionable diagnostics | 2026-11-13 11:36 |
+| mw-window-compact-model | idle | DONE | — | — | Window-only compact model override and safe HTTP 400 classification | 2026-11-14 02:50 |
+| mw-qg-material-diagnostics | idle | DONE | — | mw-dp-consolidation | Accurate local DP material validation diagnostics | 2026-11-15 22:52 |
+| mw-codex-pm-lite | idle | DONE | — | — | Codex lightweight PM lifecycle and dispatch adapter | 2026-11-15T15:46:40.409169+00:00 |
+| mw-five-key-candidate | idle | DONE | — | — | Codex lightweight task | 2026-11-15T16:39:41.593482+00:00 |
+| mw-five-key-install | idle | DONE | — | — | Codex lightweight task | 2026-11-15T16:46:49.530026+00:00 |
+| mw-dp-file-materials | idle | DONE | — | — | Codex lightweight task | 2026-11-16T12:10:15.705805+00:00 |
+| mw-dp-qg-deploy-replay | idle | DONE | — | — | Codex lightweight task | 2026-11-16T13:51:52.495434+00:00 |
+| mw-toa-hy4-flash | idle | VERIFY | — | — | Codex lightweight task | 2026-11-16T13:40:50.760930+00:00 |
+| mw-codex-pm-channel | idle | DONE | — | — | Codex lightweight task | 2026-11-16T15:58:09.321369+00:00 |
+| mw-codex-pm-stop-watch | idle | DONE | — | — | Codex lightweight task | 2026-11-16T16:02:57.813585+00:00 |
+| mw-codex-pm-orphan-watch | idle | DONE | — | — | Codex lightweight task | 2026-11-16T16:19:11.890383+00:00 |
+| mw-codex-pm-event-wake | idle | DONE | — | — | Codex lightweight task | 2026-11-16T18:41:38.075425+00:00 |
+| mw-codex-pm-overnight | idle | VERIFY | codex | — | Codex lightweight task | 2026-11-19T06:49:41.758Z |
+| mw-pm-gate-applicability | idle | VERIFY | codex | — | Codex lightweight task | 2026-11-19T06:49:41.758Z |
+| mw-codex-local-port-recovery | idle | DONE | — | — | Codex lightweight task | 2026-11-17T06:50:37.841779+00:00 |
+| mw-codex-proxy-auto-port | idle | DONE | — | — | Codex lightweight task | 2026-11-17T06:57:34.133485+00:00 |
+| mw-pm-card-timeout | idle | DONE | — | — | Codex lightweight task | 2026-11-17T07:13:21.319324+00:00 |
+| mw-pm-card-timeout-local | idle | DONE | — | — | Codex lightweight task | 2026-11-17T07:38:56.396305+00:00 |
+| mw-window-duty-pm | idle | DONE | — | — | Codex lightweight task | 2026-11-17T08:14:31.551371+00:00 |
+| mw-duty-project-key | idle | DONE | — | — | Codex lightweight task | 2026-11-17T08:58:58.665058+00:00 |
+| mw-duty-auto-setup | idle | DONE | — | — | Codex lightweight task | 2026-11-17T09:25:38.390849+00:00 |
+| mw-codex-proxy-cli-discovery | idle | DONE | — | — | Codex lightweight task | 2026-11-17T09:32:47.736662+00:00 |
+| mw-codex-relay-json-escape | idle | DONE | — | — | Codex lightweight task | 2026-11-17T09:46:43.923854+00:00 |
+| mw-replan-inspect | idle | DONE | — | — | Codex lightweight task | 2026-11-17T10:13:00.545084+00:00 |
+| mw-replan-apply | idle | DONE | — | — | Codex lightweight task | 2026-11-17T10:13:10.957409+00:00 |
+| mw-replan-review | idle | DONE | — | — | Codex lightweight task | 2026-11-17T11:34:15.473911+00:00 |
+| mw-runtime-scan-pruning | idle | DONE | — | — | Codex lightweight task | 2026-11-17T11:52:57.328468+00:00 |
+| t15-c-offline-public-entry | idle | SPEC | WENBOZHOU-PC5:55292 |  |  | 2026-11-17T11:47:44.397Z |
+| mw-dual-engine-policy | idle | VERIFY | codex | — | Codex lightweight task | 2026-11-19T06:49:41.758Z |
+| mw-compact-current-budget | idle | VERIFY | — | — | Codex lightweight task | 2026-11-17T13:44:39.386255+00:00 |
+| mw-openai-model-prefix | idle | DONE | — | — | Codex lightweight task | 2026-11-17T14:00:53.725956+00:00 |
+| mw-compact-model-idle-fix | idle | VERIFY | — | — | Codex lightweight task | 2026-11-17T14:13:20.132436+00:00 |
+| mw-dp-material-audit | idle | DONE | — | — | Codex lightweight task | 2026-11-17T15:46:50.714689+00:00 |
+| mw-dp-material-design | idle | DONE | — | — | Codex lightweight task | 2026-11-17T16:30:46.073701+00:00 |
+| mw-dp-runtime-reference | idle | DONE | — | — | Codex lightweight task | 2026-11-17T16:58:14.029011+00:00 |
+| mw-gaze-pm-oom | idle | DONE | — | — | Codex lightweight task | 2026-11-17T17:21:57.714722+00:00 |
+| mw-dp-reference-meaning | idle | DONE | — | — | Codex lightweight task | 2026-11-17T17:34:33.785225+00:00 |
+| mw-gaze-pm-oom-install | idle | DONE | — | — | Codex lightweight task | 2026-11-17T17:26:08.150637+00:00 |
+| mw-runtime-tool-isolation | idle | DONE | — | — | Codex lightweight task | 2026-11-18T03:39:30.067628+00:00 |
+| mw-runtime-tool-deploy | idle | SPEC | — | — | Codex lightweight task | 2026-11-18T06:11:29.685975+00:00 |
+| mw-dp-prepare-workflow | idle | DONE | — | — | Codex lightweight task | 2026-11-18T07:05:38.169104+00:00 |
+| mw-dp-terms-jev | idle | DONE | — | — | Codex lightweight task | 2026-11-18T07:48:49.192826+00:00 |
+| mw-dp-auto-discrimination | idle | DONE | — | — | Codex lightweight task | 2026-11-18T08:28:08.883112+00:00 |
+| mw-dp-design-validation-integrated | idle | DONE | — | — | Codex lightweight task | 2026-11-18T08:40:52.471016+00:00 |
+| mw-duty-followup | idle | EXECUTE | WENBOZHOU-PC5:84896 |  |  | 2026-11-19T06:49:41.758Z |
+| mw-dp-detailed-design | idle | DONE | — | — | Codex lightweight task | 2026-11-18T09:42:40.479060+00:00 |
+| timi-context-limits | idle | VERIFY | codex | — | Codex lightweight task | 2026-11-19T06:49:41.758Z |
+| mw-replan-context-budget | idle | DONE | — | — | Codex lightweight task | 2026-11-18T12:34:30.954606+00:00 |
+| mw-gaze-pm-oom-r2 | idle | DONE | — | — | Codex lightweight task | 2026-11-18T12:50:13.259193+00:00 |
+| mw-replan-precise-build | idle | DONE | — | — | Codex lightweight task | 2026-11-18T12:45:44.146298+00:00 |
+| mw-replan-precise-deploy | idle | DONE | — | — | Codex lightweight task | 2026-11-18T16:15:51.548981+00:00 |
+| mw-replan-task-inspect-refs | idle | DONE | — | — | Codex lightweight task | 2026-11-19T02:43:58.385782+00:00 |
+| mw-replan-inspect-refs-deploy | idle | DONE | — | — | Codex lightweight task | 2026-11-19T02:49:37.004828+00:00 |
+| mw-decision-evidence-file-allowlist | idle | VERIFY | codex | — | Codex lightweight task | 2026-11-19T09:31:37.499Z |
+| mw-plan-closure-gate | idle | DONE | — | — | Codex lightweight task | 2026-11-19T03:36:17.340444+00:00 |
+| mw-pm-state-compaction | idle | DONE | — | — | Codex lightweight task | 2026-11-19T03:36:10.755742+00:00 |
+| mw-pm-state-cli | idle | VERIFY | codex | — | Codex lightweight task | 2026-11-19T06:49:41.758Z |
+| mw-pm-evidence-before-advice | idle | DONE | — | — | Codex lightweight task | 2026-11-19T03:56:16.124978+00:00 |
+| mw-native-plan-closure | idle | DONE | — | — | Codex lightweight task | 2026-11-19T04:04:43.769756+00:00 |
+| mw-pm-state-slash | idle | DONE | — | — | Codex lightweight task | 2026-11-19T04:02:49.041336+00:00 |
+| mw-pm-state-bare | idle | DONE | — | — | Codex lightweight task | 2026-11-19T04:16:25.789230+00:00 |
+| mw-pm-state-runtime-link | idle | DONE | — | — | Codex lightweight task | 2026-11-19T04:25:41.116182+00:00 |
+| mw-runtime-trim | idle | DONE | — | — | Codex lightweight task | 2026-11-19T07:01:23.445551+00:00 |
+| mw-runtime-trim-release | idle | DONE | — | — | Codex lightweight task | 2026-11-19T07:19:21.542791+00:00 |
 | mw-dp-material-pipeline | idle | DONE | — | — | Codex lightweight task | 2026-11-22T16:59:21.192552+00:00 |
+| mw-gaze-decision-cli-alignment | idle | DONE | — | — | Codex lightweight task | 2026-11-19T07:46:24.880263+00:00 |
+| mw-replan-live-budget | idle | DONE | — | — | Codex lightweight task | 2026-11-19T07:50:13.458773+00:00 |
+| mw-replan-budget-release | idle | DONE | — | — | Codex lightweight task | 2026-11-19T08:17:07.068393+00:00 |
+| mw-integrate-pm-workflows | idle | DONE | — | — | Codex lightweight task | 2026-11-19T08:41:40.560536+00:00 |
+| mw-dp-blocked-audit | idle | DONE | — | — | Codex lightweight task | 2026-11-19T11:09:23.306923+00:00 |
+| mw-openai-prefix-restore | idle | DONE | — | — | Codex lightweight task | 2026-11-19T11:14:02.489969+00:00 |
+| mw-selective-dp-openai-commit | idle | DONE | — | — | Codex lightweight task | 2026-11-19T11:21:51.777584+00:00 |
+| mw-dual-build-artifacts | idle | DONE | — |  |  | 2026-11-20 16:16 |
+| mw-replan-dependency-resolution | idle | DONE | — | — | Codex lightweight task | 2026-11-20T02:46:31.530114+00:00 |
+| mw-dp-continuity-integration-lint | idle | DONE | — | — | Codex lightweight task | 2026-11-20T04:05:35.567380+00:00 |
+| mw-stats-all-history | idle | DONE | — | — | Codex lightweight task | 2026-11-20T04:32:40.710744+00:00 |
+| mw-bearer-prose-false-positive | idle | DONE | — | — | Codex lightweight task | 2026-11-20T09:31:11.097974+00:00 |
+| mw-bearer-patch-release | idle | DONE | — | — | Codex lightweight task | 2026-11-20T09:50:36.808257+00:00 |
+| module-agent-template-install | idle | DONE | — | — | Codex lightweight task | 2026-11-20T12:47:33.997532+00:00 |
+| module-agent-current-project-install | idle | DONE | — | — | Codex lightweight task | 2026-11-20T12:56:14.504159+00:00 |
+| module-agent-mw-shell-command | idle | DONE | — | — | Codex lightweight task | 2026-11-20T13:24:45.595930+00:00 |
+| mw-gate-route-release | idle | DONE | — | — | Codex lightweight task | 2026-11-20T15:17:45.957035+00:00 |
+| mw-dp-input-diagnostics | idle | DONE | — | — | Codex lightweight task | 2026-11-20T16:14:36.478859+00:00 |
+| mw-dp-evidence-field-hints | idle | DONE | — | — | Codex lightweight task | 2026-11-20T17:42:38.818678+00:00 |
+| ue-continue-develop-frame-name | idle | DONE | — | — | Codex lightweight task | 2026-11-20T17:44:26.546662+00:00 |
+| ue-frame-pi-install | idle | DONE | — | — | Codex lightweight task | 2026-11-20T17:51:30.460950+00:00 |
+| mw-dp-source-integration | idle | DONE | — | — | Codex lightweight task | 2026-11-20T18:07:15.292079+00:00 |
+| ue-frame-global-release | idle | DONE | — | — | Codex lightweight task | 2026-11-20T17:59:11.011343+00:00 |
+| mw-completed-key-source-integration | idle | DONE | — | — | Codex lightweight task | 2026-11-21T04:33:05.102122+00:00 |
+| mw-verified-source-integration | idle | DONE | — | — | Codex lightweight task | 2026-11-21T05:55:02.829060+00:00 |
+| mw-verify-six-source-integration | idle | DONE | — | — | Codex lightweight task | 2026-11-21T06:04:28.831271+00:00 |
+| mw-verified-seven-global-release | idle | DONE | — | — | Codex lightweight task | 2026-11-21T06:18:15.468879+00:00 |
+| mw-project-plan-gate-install-repair | idle | DONE | — | — | Codex lightweight task | 2026-11-21T14:42:28.547905+00:00 |
+| mw-dp-contract-preflight | idle | DONE | — | — | Codex lightweight task | 2026-11-21T19:08:31.031371+00:00 |
+| mw-window-gate-probe | idle | DONE | — | — | Codex lightweight task | 2026-11-21T19:08:09.132104+00:00 |
+| mw-dp-contract-global-release | idle | DONE | — | — | Codex lightweight task | 2026-11-21T19:14:31.779665+00:00 |
+| mw-model-strict | idle | DONE | — | — | Codex lightweight task | 2026-11-22T02:50:58.234043+00:00 |
+| mw-model-strict-local-release | idle | DONE | — | — | Codex lightweight task | 2026-11-22T03:04:31.038027+00:00 |
+| mw-dual-ue-runtime-outputs | idle | DONE | — | — | Codex lightweight task | 2026-11-22T03:07:06.101601+00:00 |
+| mw-renderperformance-ue-runtime-deploy | idle | DONE | — | — | Codex lightweight task | 2026-11-22T03:14:49.064969+00:00 |
+| mw-ue-write-face-global-install | idle | DONE | — | — | Codex lightweight task | 2026-11-22T03:34:12.077915+00:00 |
+| mw-model-strict-user-global-install | idle | DONE | — | — | Codex lightweight task | 2026-11-22T03:36:38.324670+00:00 |
+| mw-portable-acceptance | idle | DONE | — | — | Codex lightweight task | 2026-11-22T06:00:38.579910+00:00 |
+| mw-pm-default-evidence-signoff | idle | DONE | — | — | Codex lightweight task | 2026-11-22T06:11:03.148352+00:00 |
+| mw-worker-progress-timeout-recovery | idle | DONE | — | — | Codex lightweight task | 2026-11-22T06:31:58.908443+00:00 |
+| mw-autopilot-evidence-signoff | idle | DONE | — | — | Codex lightweight task | 2026-11-22T06:15:12.731431+00:00 |
+| mw-worker-live-deadline-extension | idle | DONE | — | — | Codex lightweight task | 2026-11-22T07:00:35.122241+00:00 |
 | mw-dp-call-policy | idle | DONE | — | — | Codex lightweight task | 2026-11-22T08:25:25.919125+00:00 |
+| mw-replan-chain-recovery | idle | DONE | — | — | Codex lightweight task | 2026-11-22T16:21:33.013049+00:00 |
+| mw-dp-prepare-input-diagnostics | idle | DONE | — | — | Codex lightweight task | 2026-11-23T03:59:24.268219+00:00 |
+| mw-scoped-qg-flow-anchor | idle | DONE | — | — | Codex lightweight task | 2026-11-23T06:31:58.210832+00:00 |
+| mw-timi-pair-schema-compat | idle | DONE | — | — | Codex lightweight task | 2026-11-23T06:37:34.156813+00:00 |
+| mw-replan-historical-recovery | idle | DONE | — | — | Codex lightweight task | 2026-11-23T09:25:18.601316+00:00 |
+| mw-runtime-version | idle | DONE | — | — | Codex lightweight task | 2026-11-23T09:53:48.586867+00:00 |
+| mw-pi-version | idle | DONE | — | — | Codex lightweight task | 2026-11-23T10:02:07.084511+00:00 |
+| mw-dp-prepared-preview | idle | DONE | — | — | Codex lightweight task | 2026-11-23T13:37:29.400659+00:00 |
+| mw-dp-material-semantics | idle | DONE | — | — | Codex lightweight task | 2026-11-23T14:01:40.339789+00:00 |
+| mw-dp-repair-loop | idle | DONE | — | — | Codex lightweight task | 2026-11-23T15:41:16.120105+00:00 |
+| mw-key-spec-goal | idle | DONE | — | — | Codex lightweight task | 2026-11-23T16:12:13.449622+00:00 |
+| mw-dp-window-acceptance | active | VERIFY | codex | — | Codex lightweight task | 2026-11-23T16:47:29.923373+00:00 |
+| mw-dp-candidate-diagnostics | idle | DONE | — | — | Codex lightweight task | 2026-11-23T17:04:27.978144+00:00 |
+| mw-dp-qg-pass-preflight | idle | DONE | — | — | Codex lightweight task | 2026-11-23T17:10:55.775809+00:00 |
+| mw-vc-layout-parsing | idle | DONE | — | — | Codex lightweight task | 2026-11-23T17:14:36.222176+00:00 |
+| mw-spec-goal-command | idle | DONE | — | — | Codex lightweight task | 2026-11-23T17:48:55.590041+00:00 |
+| mw-taskless-receipt-schema | idle | DONE | — | — | Codex lightweight task | 2026-11-24T00:59:57.950003+00:00 |
+| mw-dp-receipt-repair-feedback | idle | DONE | — | — | Codex lightweight task | 2026-11-24T02:22:59.334376+00:00 |
+| mw-dp-receipt-continuation | idle | DONE | — | — | Codex lightweight task | 2026-11-24T02:47:38.073025+00:00 |
+| mw-zai-glm54 | idle | DONE | — | — | Codex lightweight task | 2026-11-24T02:52:17.229495+00:00 |
+| ue-frame-install-generate | active | DONE | WENBOZHOU-PC5:51332 |  |  | 2026-11-24T03:50:55.655Z |
+| mw-zai-glm54-release | idle | DONE | — | — | Codex lightweight task | 2026-11-24T03:17:36.088948+00:00 |
+| mw-spec-goal-scope | idle | DONE | — | — | Codex lightweight task | 2026-11-24T03:52:42.013173+00:00 |
+| mw-spec-goal-show | idle | DONE | — | — | Codex lightweight task | 2026-11-24T07:03:52.293020+00:00 |
+| mw-signoff-freeze-metadata | idle | DONE | — | — | Codex lightweight task | 2026-11-24T08:20:28.633176+00:00 |
+| mw-replan-deadline-budget-preflight | idle | DONE | — | — | Codex lightweight task | 2026-11-24T08:20:56.144621+00:00 |
+| mw-pm-continuation-unblock | idle | DONE | — | — | Codex lightweight task | 2026-11-24T08:35:04.265793+00:00 |
+| mw-pm-continuation-release | idle | DONE | — | — | Codex lightweight task | 2026-11-24T08:54:47.391033+00:00 |
+| mw-lean-execution | idle | DONE | — | — | Codex lightweight task | 2026-11-24T10:15:14.873232+00:00 |
+| mw-repo-check-baseline | idle | DONE | — | — | Codex lightweight task | 2026-11-24T10:01:43.278181+00:00 |
+| mw-dual-additional-write-roots | active | DONE | WENBOZHOU-PC5:45776 | mw-dual-workspace,mw-dual-engine-policy | Dual workspace configurable additional writable roots outside Game/Engine | 2026-11-24T13:51:48.660Z |
+| mw-lean-global-release | idle | DONE | — | — | Codex lightweight task | 2026-11-24T11:20:27.332864+00:00 |
+| agentictask-df8ecf6-rollout | idle | DONE | — | — | Codex lightweight task | 2026-11-24T11:47:23.375240+00:00 |
+| mw-remaining-closeout | idle | DONE | — | — | Codex lightweight task | 2026-11-24T12:49:37.811908+00:00 |
+| mw-plan-gate-capability-fix | idle | DONE | — | — | Codex lightweight task | 2026-11-24T13:06:12.435151+00:00 |
+| mw-lean-followup | idle | DONE | — | — | Codex lightweight task | 2026-11-24T14:13:19.452437+00:00 |
+| mw-anti-ornament-guardrails | idle | DONE | — | — | Codex lightweight task | 2026-11-24T15:59:42.192577+00:00 |
+| mw-duty-watch-key | active | DONE | WENBOZHOU-PC5:93160 |  |  | 2026-11-25 01:30 |
+| mw-duty-watch-global-release | idle | DONE | — | — | Codex lightweight task | 2026-11-25T03:08:40.597880+00:00 |
+| mw-key-write-journal | idle | DONE | — | — | Codex lightweight task | 2026-11-25T03:39:50.464834+00:00 |
+| dual-ue-editor-ui-skill | idle | DONE | — | — | Codex lightweight task | 2026-11-25T03:28:33.595837+00:00 |
+| agentictask-flow-rollout-20261125 | idle | DONE | — | — | Codex lightweight task | 2026-11-25T03:30:15.863848+00:00 |
+| dual-ue-editor-ui-global-release | idle | DONE | — | — | Codex lightweight task | 2026-11-25T03:44:12.314136+00:00 |
+| mw-journal-coverage-claim-fix | idle | DONE | — | — | Codex lightweight task | 2026-11-25T04:00:15.490379+00:00 |
+| mw-write-journal-global-release | idle | DONE | — | — | Codex lightweight task | 2026-11-25T04:09:47.701537+00:00 |
+| dual-ue-editor-ui-scope | idle | DONE | — | — | Codex lightweight task | 2026-11-25T04:13:04.203944+00:00 |
+| mw-agents-guide-rollout | idle | DONE | — | — | Codex lightweight task | 2026-11-25T06:33:54.554599+00:00 |
+| ue-frame-design-refresh | idle | DONE | — | — | Codex lightweight task | 2026-11-25T06:28:50.175768+00:00 |
+| mw-decide-receipt-capture-display | idle | DONE | — | — | Codex lightweight task | 2026-11-25T17:58:33.789641+00:00 |
+| mw-decide-qg-ballot-semantics | idle | DONE | — | — | Codex lightweight task | 2026-11-25T18:50:51.203607+00:00 |
+| mw-decide-two-key-review | idle | DONE | — | — | Codex lightweight task | 2026-11-26T03:34:22.121933+00:00 |
+| mw-decide-qg-ballot-core | idle | DONE | — | — | Codex lightweight task | 2026-11-26T07:33:54.171617+00:00 |
+| mw-decide-qg-minimal-trigger | idle | DONE | — | — | Codex lightweight task | 2026-11-26T15:00:42.533861+00:00 |
+| mw-decide-qg-derived-scope | idle | DONE | — | — | Codex lightweight task | 2026-11-26T17:48:30.264015+00:00 |
+| mw-replan-amend-tier | idle | DONE | — | — | Codex lightweight task | 2026-11-27T10:22:36.752693+00:00 |
+| mw-dispatch-card-read-paths | idle | DONE | — | — | Codex lightweight task | 2026-11-27T13:20:48.638138+00:00 |
+| mw-dispatch-read-list-coverage | idle | DONE | — | — | Codex lightweight task | 2026-11-27T17:44:31.136605+00:00 |
+| mw-decide-qg-minimal-rollback | idle | DONE | — | — | Codex lightweight task | 2026-11-28T07:26:30.455549+00:00 |
+| mw-card-freeze-repair-chain | idle | DONE | — | — | Codex lightweight task | 2026-11-28T10:08:10.488194+00:00 |
+| mw-dp-auto-redesign | idle | DONE | — | — | Codex lightweight task | 2026-11-28T11:10:00.750657+00:00 |
+| mw-dp-auto-runtime-repair | idle | DONE | — | — | Codex lightweight task | 2026-11-28T16:33:17.235151+00:00 |
+| mw-replan-amend-provenance | idle | DONE | — | — | Codex lightweight task | 2026-11-28T16:45:30.607422+00:00 |
+| mw-dp-qg-failure-notice | idle | DONE | — | — | Codex lightweight task | 2026-11-28T16:49:37.034193+00:00 |
+| mw-decision-dashboard-utf8 | idle | DONE | — | — | Codex lightweight task | 2026-11-28T16:54:47.517339+00:00 |
+| mw-dp-auto-repair-limits | idle | DONE | — | — | Codex lightweight task | 2026-11-28T17:05:07.734227+00:00 |
+| mw-dp-matter-continuity | idle | DONE | — | — | Codex lightweight task | 2026-11-28T17:30:19.678214+00:00 |
+| mw-dispatch-review-recovery | idle | DONE | — | — | Codex lightweight task | 2026-11-28T17:29:49.941206+00:00 |
