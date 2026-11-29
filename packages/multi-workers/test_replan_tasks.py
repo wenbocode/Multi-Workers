@@ -538,7 +538,16 @@ def test_interrupted_publish_is_inadmissible_and_resumable(fixture):
         tool(project, "apply", **args, version=prepared["version"], decision_id=ref)
     assert (key / "tasks/one.md").is_file()
     assert rp.admission(project, "demo", "manual-one", "tasks/one.md") == "replan-plan-not-published"
-    assert tool(project, "apply", **args, version=prepared["version"], decision_id=ref)["state"] == "applied"
+    with pytest.raises(ValueError, match="decision_id differs from the publishing plan"):
+        tool(project, "apply", **args, version=prepared["version"], decision_id="dp-pm-steer:other")
+    resumed = tool(project, "apply", **args, version=prepared["version"])
+    assert resumed["state"] == "applied"
+    assert resumed["decision_id"] == ref and resumed["source"] == "dp-pm-steer"
+    assert tool(project, "apply", **args, version=prepared["version"])["decision_id"] == ref
+    events = decision_wire.read_events(decision_wire.production_lifecycle_sink(project)).events
+    assert [e["lifecycle"] for e in events if e.get("decision_id") == ref and e.get("kind") == "lifecycle"] == [
+        "executed", "settled",
+    ]
 
 
 @pytest.mark.parametrize(("status", "line", "expected"), [
@@ -971,18 +980,20 @@ def amend_fixture(tmp_path):
     put(key / "tasks/base.md", base)
     put(key / "spec.md", "## §0 Goal Alignment\n### spec_goal\n" + AMEND_GOAL
         + "\n\n## AC\n| AC-001 | 合同 |\n| AC-002 | 证据 |\n")
-    put(key / "plan.md", "## 保留任务\n| 任务 | 产出 |\n| --- | --- |\n| T-fix | 复核 |\n"
-        "## 闭环覆盖\n| AC-001 | T-fix | VC-001 |\n| AC-002 | T-fix | VC-002 |\n")
+    put(key / "plan.md", "## 保留任务\n| 任务 | 产出 |\n| --- | --- |\n| T-base | 复核 |\n"
+        "## 闭环覆盖\n| AC-001 | T-base | VC-001 |\n| AC-002 | T-base | VC-002 |\n")
     put(key / "design.md", "### 必要功能路径\n| FLOW-001 | 只读入口 | 报告 | VC-001 |\n")
     verdict = {"verdict": "approve", "anchor": "AC-001", "entry": "read",
                "failure": "无报告", "minimum": "写报告"}
+    pin = dispatch.card_digest(key / "tasks/base.md")
     ledger = {"goal_sha256": scope_review.sha(AMEND_GOAL),
               "plan_sha256": scope_review.sha(scope_review.read(key / "plan.md")),
-              "plan": {"T-fix": verdict},
-              "cards": {"tasks/base.md": {**verdict, "sha256": dispatch.card_digest(key / "tasks/base.md")}}}
+              "plan": {"T-base": verdict},
+              "cards": {"tasks/base.md": {**verdict, "sha256": pin}}}
     put(key / scope_review.REVIEW_FILE, json.dumps(ledger, ensure_ascii=False))
     folder = key / "workers" / "old"
-    put(folder / "task.md", "type: coding\ncard_path: tasks/base.md\ntimeout: 1\n\n## 要求\nold\n")
+    put(folder / "task.md",
+        f"type: coding\ncard_path: tasks/base.md\ncard_sha256: {pin}\ntimeout: 1\n\n## 要求\nold\n")
     run = {"run_id": "old@2026-11-17T00:00:00Z", "task_key": "old", "owner_key": "demo",
            "status": "failed", "started_at": "2026-11-17T00:00:00Z", "ended_at": "2026-11-17T00:01:00Z"}
     put(folder / "run.json", json.dumps(run))
@@ -1042,6 +1053,7 @@ def test_amend_publishes_via_cli_without_scope_approval(tmp_path):
     assert evidence["source_run"] == "old@2026-11-17T00:00:00Z"
     assert evidence["parent_card"] == "tasks/base.md"
     assert evidence["parent_card_sha256"] == mw_common.sha256_eol_normalized(key / "tasks/base.md")
+    assert evidence["parent_scope_review_required"] is True
     assert evidence["card_sha256"] == mw_common.sha256_eol_normalized(published)
     assert evidence["coverage"] == sorted(unit_value["covers"])
     assert evidence["failures"] == 1
@@ -1050,6 +1062,126 @@ def test_amend_publishes_via_cli_without_scope_approval(tmp_path):
     assert prepared["version"] not in ledger.get("replans", {})
     assert "tasks/fixed.md" not in ledger.get("cards", {})
     assert cli(project, "admission", task="fixed", card="tasks/fixed.md") == {"ok": True, "reason": None}
+
+
+def test_amend_preserves_predecessor_and_rechecks_completion(fixture):
+    project, key, _, _ = fixture
+    args, split = prepare(project)
+    tool(project, "apply", **args, version=split["version"])
+
+    def send(stem):
+        return dispatch.dispatch(project, "demo", stem, "phase-writer", "check", loop="execute", attempt=1)
+
+    predecessor = send("one")
+    assert predecessor.ok
+    mw_common.update_status(project, predecessor.task_key, "done")
+    predecessor_run = predecessor.task_md.with_name("run.json")
+    put(predecessor_run, json.dumps({"status": "done"}))
+    failed = send("two")
+    assert failed.ok
+    mw_common.update_status(project, failed.task_key, "failed")
+    started = "2026-11-17T00:05:00Z"
+    put(failed.task_md.with_name("run.json"), json.dumps({
+        "status": "failed", "run_id": f"{failed.task_key}@{started}", "task_key": failed.task_key,
+        "owner_key": "demo", "started_at": started,
+    }))
+
+    inspected = cli(project, "inspect", task=failed.task_key)
+    args = {name: inspected[name] for name in ("issue", "snapshot")}
+    amend = amend_unit(inspected, rp.body(key / "tasks/two.md"), requirement="AC-002 corrected path",
+                       depends_on=["one"])
+    for invalid in ([], ["one", "unrelated"]):
+        refused = cli(project, "preview", **args, plan=amend_plan({**amend, "depends_on": invalid}))
+        assert not refused["ok"] and "dependencies must match" in refused["reason"]
+    prepared = cli(project, "preview", **args, plan=amend_plan(amend))
+    assert prepared["ok"] and prepared["initial_batch"] == ["fixed"] and prepared["waiting"] == {"fixed": []}
+
+    put(predecessor_run, json.dumps({"status": "running"}))
+    applied = cli(project, "apply", **args, version=prepared["version"])
+    assert applied["ok"] and applied["initial_batch"] == [] and applied["waiting"] == {"fixed": ["one"]}
+    record = next(record for record in rp.records(key) if record["id"] == inspected["issue"])
+    assert record["plan"]["units"][0]["depends_on"] == ["one"]
+    blocked = send("fixed")
+    assert not blocked.ok and blocked.reason == "replan-dependency-pending:one"
+    assert not (key / "workers" / dispatch.task_key_for("demo", "fixed")).exists()
+    put(predecessor_run, json.dumps({"status": "done"}))
+    sent = send("fixed")
+    assert sent.ok and sent.row_verified, sent.reason
+
+
+@pytest.mark.parametrize(("mismatch", "reason"), [
+    ("edited-card", "does not match the failed run's card_sha256"),
+    ("scope-review", "reviewed content changed"),
+    ("missing-pin", "failed run's card_sha256 is missing or invalid"),
+])
+def test_amend_refuses_unbound_parent_at_preview(tmp_path, mismatch, reason):
+    project, key, folder, _, base = amend_fixture(tmp_path)
+    review = key / scope_review.REVIEW_FILE
+    ledger = json.loads(rp.body(review))
+    if mismatch == "edited-card":
+        base += "\nReview note changed after dispatch.\n"
+        put(key / "tasks/base.md", base)
+        ledger["cards"]["tasks/base.md"]["sha256"] = dispatch.card_digest(key / "tasks/base.md")
+    elif mismatch == "scope-review":
+        ledger["cards"]["tasks/base.md"]["sha256"] = "0" * 64
+    else:
+        envelope = folder / "task.md"
+        put(envelope, re.sub(r"(?m)^card_sha256:.*\n", "", rp.body(envelope)))
+    put(review, json.dumps(ledger, ensure_ascii=False))
+    inspected = cli(project, "inspect", task="old")
+    refused = cli(project, "preview", issue=inspected["issue"], snapshot=inspected["snapshot"],
+                  plan=amend_plan(amend_unit(inspected, base)))
+    assert not refused["ok"] and reason in refused["reason"]
+    assert rp.records(key)[0]["state"] == "open"
+    assert not (key / "tasks/fixed.md").exists()
+
+
+def test_amend_rechecks_parent_scope_review_on_apply(tmp_path):
+    project, key, _, _, base = amend_fixture(tmp_path)
+    inspected = cli(project, "inspect", task="old")
+    args = {name: inspected[name] for name in ("issue", "snapshot")}
+    prepared = cli(project, "preview", **args, plan=amend_plan(amend_unit(inspected, base)))
+    assert prepared["ok"]
+    path = key / scope_review.REVIEW_FILE
+    ledger = json.loads(rp.body(path))
+    ledger["cards"]["tasks/base.md"]["sha256"] = "0" * 64
+    put(path, json.dumps(ledger, ensure_ascii=False))
+    refused = cli(project, "apply", **args, version=prepared["version"])
+    assert not refused["ok"] and "reviewed content changed" in refused["reason"]
+    assert not (key / "tasks/fixed.md").exists()
+
+
+@pytest.mark.parametrize(("scoped", "mismatch", "reason"), [
+    (False, "pin", "does not match the failed run's card_sha256"),
+    (True, "pin", "does not match the failed run's card_sha256"),
+    (True, "approval removed", "original parent scope approval is missing"),
+    (False, "run done", "failed parent run now reports done"),
+])
+def test_amend_rechecks_parent_on_dispatch(tmp_path, scoped, mismatch, reason):
+    project, key, folder, _, base = amend_fixture(tmp_path)
+    if not scoped:
+        (key / scope_review.REVIEW_FILE).unlink()
+        (key / "spec.md").unlink()
+    inspected = cli(project, "inspect", task="old")
+    args = {name: inspected[name] for name in ("issue", "snapshot")}
+    prepared = cli(project, "preview", **args, plan=amend_plan(amend_unit(inspected, base)))
+    assert prepared["ok"]
+    assert cli(project, "apply", **args, version=prepared["version"])["ok"]
+    assert cli(project, "admission", task="fixed", card="tasks/fixed.md")["ok"]
+    if mismatch == "pin":
+        envelope = folder / "task.md"
+        put(envelope, re.sub(r"(?m)^card_sha256:.*$", "card_sha256: " + "0" * 64, rp.body(envelope)))
+    elif mismatch == "approval removed":
+        (key / scope_review.REVIEW_FILE).unlink()
+        (key / "spec.md").unlink()
+    else:
+        run_file = folder / "run.json"
+        put(run_file, json.dumps({**json.loads(rp.body(run_file)), "status": "done"}))
+    before = mw_common.workers_path(project).read_bytes()
+    refused = dispatch.dispatch(project, "demo", "fixed", "phase-writer", "check", loop="execute", attempt=1)
+    assert not refused.ok and reason in refused.reason
+    assert mw_common.workers_path(project).read_bytes() == before
+    assert not (key / "workers" / dispatch.task_key_for("demo", "fixed")).exists()
 
 
 def test_amend_rejects_scope_header_and_face_changes(tmp_path):

@@ -20,7 +20,9 @@
 | L1 | 同一张卡第一次 `failed` / `needs-clarification` / `lost`，且缺陷只在卡文本（工件路径笔误、交付格式漏写 `report.md`、上下文表述） | `preview` 用 `action=amend`，`apply` 后按原派发入口发后继卡 |
 | L2 | 同一卡家族累计两次不达预期，或需要改 AC/范围/依赖/资源/写面、拆卡、上抛 | `narrow` / `split`；`escalate` 仍需匹配的 `dp-pm-steer` 裁决 |
 
-`amend` 只发布一张后继卡，逐项约束：`parent_worker_run` 必须等于失败运行的 `run_id`；除该表头项外，卡的其余表头、`写入允许面`、`写入禁止面`、`验收命令` 与原卡逐字相同；`covers` 等于原覆盖、`retained` 为空、依赖与 `resources` 等于父卡；`reason` 写明具体缺陷。满足这些条件时，`preview` 把机器修订记录（父卡/新卡 sha256、父 run、coverage、不可变章节 sha256、失败次数、理由）冻结进 `evidence/replan/<issue>.json` 的 `amendment` 块，`apply` 复核同一份记录；派发准入按该记录重算哈希，因此 L1 不要求在 `scope-review.json` 里预写 `replans[version]` 或 `cards[ref]` 审批。计划级 `scope-review.json` 的 `plan` 复核仍然有效。
+`amend` 只发布一张后继卡。`parent_worker_run` 必须等于失败运行的 `run_id`。其余表头、`写入允许面`、`写入禁止面` 与 `验收命令` 必须与父卡逐字相同。`covers` 等于原覆盖，`retained` 为空，依赖与 `resources` 沿用父卡。`reason` 写明具体缺陷。前置依赖仍引用原计划中的卡片。预览、应用和派发都按当前证据检查前置项，前置项未满足时后继卡等待。
+
+父卡的规范化 SHA-256 必须匹配失败运行派发时记录的 `card_sha256`，受范围审批约束的 key 还须匹配父卡的现有审批。`preview` 将父卡、新卡、失败运行和覆盖绑定写入 `evidence/replan/<issue>.json` 的 `amendment` 块。`apply` 和派发准入重新核对绑定。后继卡沿用机器修订记录作为审批，父卡和计划原有的审批仍须有效。
 
 失败次数按「原卡 + 由 `amend` 发布的后继卡」这一卡家族累计，换 `task_key` 不重置。累计达到 2 时 `preview(action=amend)` 返回 `escalation-required:`，点名 `narrow`/`split`；同一张修订卡的重派仍被 `replan-required` 拒绝。机器修订记录被改动或卡被改字时，派发准入返回 `scope-review` 拒绝，不会静默放行。
 
