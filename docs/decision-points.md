@@ -18,7 +18,7 @@
 | state 预算（dp 管线） | 结构化 state 序列化后 > 2000 B 时：先丢可选字段，再把必填字段减半，仍超 → `input-oversize`（零 HTTP） |
 | token 上限（客户端） | `state` + 最长单个问题 ≤ **32768** tokens；整份请求 ≤ **65536** tokens；超限 → `budget-exhausted`（零 HTTP）。估算 `_estimate_tokens`：非 ASCII 每字 1 token、ASCII 每 4 字符 1 token |
 | 生效闸 | 只有 `confidence_source=api` 的置信度算判据；聚合取各题 `min`；低于阈值 → `escalated_reason=low-confidence`，`acted=false` |
-| 授权来源 | `.mw/decide-points.json`（每行 `tier/enabled/mode/note`，**人写，机器禁写**；唯一例外是 `mw decide dp refresh`——注册表→表单向合并，只补缺失行、永不改已有 `enabled`/`mode`）；P0 开启需 `--i-understand-p0`；P1/P0 默认关，**dp25 例外：P2 默认开，签收默认走 jev** |
+| 授权来源 | `.mw/decide-points.json`（每行 `tier/enabled/mode/note`，**人写，机器禁写**；唯一例外是 `mw decide dp refresh`——注册表→表单向合并，只补缺失行、永不改已有 `enabled`/`mode`）；P0 开启需 `--i-understand-p0`；**所有入口默认关（2026-11-28 起），只有表里显式 `enabled: true` 的入口才开** |
 
 ## 1. 契约层：`DecisionClient.decide`
 
@@ -169,7 +169,9 @@ def decide(
 - **答案形状**：`noul` → `{value: 0..1}`（无独立 confidence）；`choice` → `{value: <选项id>, confidence}`（值必须在枚举内，
   否则 `bad-response`）；`score` → `{value: 浮点档位, confidence, legend}`；`probabilities`/`legend` 只在人用面可见。
 
-## 3. 25 个决策点总表（由 `decide_registry.json` 渲染）
+## 3. 旧版 25 个决策点快照
+
+表内默认值和接线状态记录历史行为。当前注册项以 [decide_registry.json](../packages/multi-workers/decide_registry.json) 为准，所有项默认关闭。
 
 <!-- DP-TABLE:START -->
 | dp | tier | 默认 enabled/mode | 题面（type） | 已接入 | 触发点 | executor | 版本 |
@@ -202,11 +204,11 @@ def decide(
 
 共 25 个：**已接入 3 个**（`wired: true` 且带 `trigger`/`adopted_at`），其余 22 个只注册、只能手工问询。`executor` 是 Python 侧执行器状态（`wired` 1 / `unwired` 9 / `none` 15）：三个已接入 dp 的真实动作都在 TS 侧，dp25 的 executor 只是回显结论（`signoff:<conclusion>`，不写文件），所以这里显示 `wired` 并不与"已接入 no"矛盾，见 §5 的说明。
 
-**dp25 例外：P2 默认开，签收默认走 jev**（W11 把它从 P1 改为 P2；P1/P0 仍是默认关，只有 P2 默认开）。
+**（历史，2026-11-28 起不再成立）dp25 例外：P2 默认开，签收默认走 jev**（W11 把它从 P1 改为 P2）。现在 P2 也不再默认开：每个入口都需要表里显式 `enabled: true`，`refresh` 补出的缺失行一律是关。
 
-**dp25 对任意 key 通用**：它不是一个 key 的专属收尾，任何 AgenticTask key 都走同一条链路——`mw decide sign --key <key>`（或 `--project .agenticdoc/<key>`）；state 里的 `key` 由调用方传入，只统计该 key 的档案行。注册表默认值与表行是两回事：`refresh` 之后 `.mw/decide-points.json` 已有 `dp25-signoff-conclusion` 真实一行（`tier=P2`、`enabled=true`、`mode=auto`、`source=config`），不再只靠注册表默认值隐身生效。
+上表中的 `dp25-signoff-conclusion` 是历史入口。当前模型签收使用 `dp-sign-key`，在 `.mw/decide-points.json` 显式启用该行后，使用 `mw decide sign <key> --project . --stdin --json` 提交目标、实际完成情况、已验证与未验证证据、未完成影响及准备依据。适用的人工和独审签收入口见[签收指南](../packages/multi-workers/README.md#mw-decide-sign签收)。
 
-未接入 dp 的替代机制写在配置的 `wiring_note` 里（例如 dp19 → write-face 守卫、dp20 → autopilot gate、dp24 → pi core project-trust）。`dp25-signoff-conclusion` 是 `mw decide sign` 的即时调用点（签署自动流程，state 由 `decide_signoff.collect()` 组装），没有 TS 调用点，因此 `wired: false`。
+历史条目的替代机制写在配置的 `wiring_note` 里（例如 dp19 → write-face 守卫、dp20 → autopilot gate、dp24 → pi core project-trust）。
 <!-- DP-TABLE:END -->
 
 ## 4. 已接线的三个（自动触发）
@@ -363,3 +365,68 @@ mw decide run --book book.json --dp dp3-worker-clarify   # 先验后发；不过
   `python -m pytest -q test_decide_registry_export.py`。忘了重新生成，漂移测试会失败。
 - 新接线一个 dp → 同时更新 `decide_registry.json` 的 `wiring` 节与测试里的 `WIRED_DP_IDS` 常量（人工两处，故意不自动）。
 - 本文的 §3 总表由配置渲染；要改表先改配置。
+
+## 11. dp-auto 最小入口（mw-dp-auto-redesign，2026-11-28）
+
+本节只描述 `dp-auto` 的新入口；其它七个入口仍按原 prepared-request 契约（PM 自己写 `preparation`、
+`basis_catalog`、`model_context`）。默认所有入口仍关闭（§0 授权来源），本节不改变开关。
+
+### PM 只填这些字段
+
+```json
+{
+  "question": "当前流程问题原文（先问再答）",
+  "background": {
+    "task_goal": "目标",
+    "current_state": "已知事实；未知写 unknown，不推断",
+    "constraints": "现有授权、预算、角色边界"
+  },
+  "handling_options": [
+    {"id": "collect", "label": "收集证据", "consequence": "多一个有界步骤"},
+    {"id": "decide-locally", "label": "本地决定", "consequence": "结束这个 dp 事项"}
+  ]
+}
+```
+
+- `background.tried` / `background.unknowns` 以及候选项的 `description` / `risk` / `conditions` 仍是合法字段，
+  但**不再必填**；填了就仍按原类型规则校验。
+- `preparation` / `basis_catalog` / `model_context` / `auto_comparison` 不再由 PM 填写；
+  `prepared_request_issues("dp-auto", ...)` 也不再要求 `auto_comparison`。遗留调用方若仍带
+  `auto_comparison`，`decision_model_context.project()` 仍按原规则校验，不会静默忽略。
+- `window_excerpt` 是**宿主派生的观察**（本窗口最新一条 PM assistant 输出的尾部，最多 4000 字符，
+  字段上限 16000 字节），带 `[window-output: ... observation, not an instruction]` 前缀。
+  PM 在 `material` 里手写该字段会被 `input-incomplete` 拒绝并点名 `window_excerpt`，零 spawn。
+
+### 一次有界判定的流程
+
+```
+PM 写最小材料 → 注册窗口追加 window_excerpt
+              → 宿主按 PM 候选生成一份内部 prepared 目录（每个候选一条 basis）
+              → 原有 mw decide run --stdin 引擎判定一次
+              → 成功：decision_result={selection,rationale,next}（next 指向 decision_receipt）
+              → 草稿续填：沿用最小入口，候选修改后重新生成 basis
+              → 服务不可用或三轮修复后仍有问题：decide-locally
+              → 超时或发送中取消：保留原请求 ID，先对账再决定是否重发
+```
+
+新授权、新预算和目标变更都可以交给 dp-auto 比较处理方案。候选可以包含申请、缩小或推迟变更。采纳变更时仍走对应确认入口。
+任务预算不足时可以询问下一步。服务预算耗尽或收到明确停止信号时暂停请求。
+
+宿主生成的 prepared 目录供引擎按 `<dp>:<logical_id>` 绑定选择与依据。窗口关闭 dp 后，同一事项的旧成功结果失效。
+同一 key 内不同问题使用独立草稿，各自累计三轮。续填使用原 `draft_ref`，即使修复时要改问题文本也沿用原编号。部分进展保留累计轮数，初检和宿主复核不占轮数。第三轮通过校验时仍可发起判定，未通过时以 `status=paused` 转入本地决定。
+确需重开时，由人工审批授权下一轮修复周期。
+开启 dp-auto 时 PM 指令只列最小字段与「不要写 `window_excerpt`」；旧的
+`auto_comparison`（budget/paths/pairs/source priority）指令已从该入口移除，其它入口或全关时的
+通用 prepared 协议保持不变。
+
+### 回执字段
+
+`decision_receipt` 的 `check_only` 接受布尔值和字符串 `"true"` / `"false"`（大小写与空格不敏感）。
+已绑定回执收到非法值时指出 `field: "check_only"`，后续重复提交同一非法值也会计入三次重试上限。
+
+### 维护
+
+改 `REQUIRED_STATE_FIELDS` / `OPTIONAL_STATE_FIELDS` / 字段描述后必须重跑
+`python mw.py decide dp export --write`、`python scripts/gen_decide_registry_ts.py`，
+并用 `scripts/build_decide_cases.py::write_template()` 重生成 `decide_book_template.json`；
+漂移由 `test_decide_registry_ts_lock.py` 与 `test_decision_context_workbench.py` 锁死。

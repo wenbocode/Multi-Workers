@@ -138,9 +138,7 @@ export function resolveDecidePolicy(dpId: string, projectDir: string): ResolvedD
 	const pointsPath = path.join(projectDir, ".mw", "decide-points.json");
 	const decidePath = path.join(projectDir, ".mw", "decide.json");
 	const points = readJsonRecord(pointsPath);
-	const rawPoints = points?.points;
-	const rawRow =
-		!decisionIdRefusal(dpId) && isRecord(rawPoints) && Object.hasOwn(rawPoints, dpId) ? rawPoints[dpId] : undefined;
+	const rawRow = !decisionIdRefusal(dpId) ? normalizedPointRows(points?.points)?.get(dpId) : undefined;
 	const row = isRecord(rawRow) ? rawRow : undefined;
 	const globals = readJsonRecord(decidePath);
 
@@ -208,10 +206,15 @@ export const DECIDE_CONFIG_REFS = {
 /** Real per-dp row validity from the SAME points row reader. Mirrors Python
  *  `_parse_row` force_off (`decision_points.py`): an illegally declared
  *  enabled (non-bool), mode (not auto|suggest) or note/tier (non-string)
- *  closes the row. Policy numbers are deliberately NOT here: an illegal
- *  value only falls back through `resolveDecidePolicy` and never closes the
- *  dp. A missing table / non-object row is owned by the caller's reader-error
- *  contract, never turned into a trusted auto or a known off fact here. */
+ *  closes the row. Policy numbers fall back through `resolveDecidePolicy`
+ *  without closing the decision point. */
+function normalizedPointRows(points: unknown): Map<string, unknown> | undefined {
+	if (!isRecord(points)) return undefined;
+	// Python str.strip includes Unicode White_Space and the four ASCII information separators.
+	const whitespace = /^[\p{White_Space}\u001c-\u001f]+|[\p{White_Space}\u001c-\u001f]+$/gu;
+	return new Map(Object.entries(points).map(([id, row]) => [id.replace(whitespace, ""), row]));
+}
+
 function rowForcesOff(row: Record<string, unknown>): boolean {
 	if (Object.hasOwn(row, "enabled") && typeof row.enabled !== "boolean") return true;
 	if (Object.hasOwn(row, "mode") && row.mode !== "auto" && row.mode !== "suggest") return true;
@@ -231,7 +234,7 @@ export function gateApprovalRow(projectDir: string): "on" | "off" | "unreadable"
 		return (err as NodeJS.ErrnoException).code === "ENOENT" ? "off" : "unreadable";
 	}
 	if (!isRecord(config) || !isRecord(config.points)) return "unreadable";
-	const row = config.points["dp-gate-approve"];
+	const row = normalizedPointRows(config.points)?.get("dp-gate-approve");
 	if (row === undefined) return "off";
 	if (!isRecord(row) || rowForcesOff(row)) return "unreadable";
 	return row.enabled === true ? "on" : "off";
@@ -241,18 +244,18 @@ export function readDecideConfigFacts(dpId: string, projectDir: string): DecideC
 	const pointsPath = path.join(projectDir, DECIDE_CONFIG_REFS.points);
 	const decidePath = path.join(projectDir, DECIDE_CONFIG_REFS.decide);
 	const points = readJsonRecord(pointsPath);
-	const rawPoints = points?.points;
-	const row =
-		!decisionIdRefusal(dpId) && isRecord(rawPoints) && Object.hasOwn(rawPoints, dpId) ? rawPoints[dpId] : undefined;
-	// A non-object row is NOT a known off fact here: Python's layered row
-	// validation owns it, so the child keeps its say. The effective off fact
-	// also covers the SAME row's force_off declarations (illegal enabled/mode/
-	// note/tier), so a non-bool enabled invalidates the matter cache and closes
-	// the dp instead of replaying a cached success.
-	const dpDisabled = isRecord(row) && (row.enabled === false || rowForcesOff(row));
+	const rows = normalizedPointRows(points?.points);
+	const row = !decisionIdRefusal(dpId) ? rows?.get(dpId) : undefined;
+	const pointsAbsent = points === undefined && !fs.existsSync(pointsPath);
+	// Missing rows and omitted enable flags are both off in the registry.
+	// Leave malformed tables and non-object rows to Python's diagnostics.
+	const dpDisabled =
+		pointsAbsent ||
+		(rows !== undefined && row === undefined) ||
+		(isRecord(row) && (row.enabled !== true || rowForcesOff(row)));
 	let mode: DecideModeFact = "auto";
-	if (points === undefined && fs.existsSync(pointsPath)) mode = "unknown";
-	else if (isRecord(rawPoints) && Object.hasOwn(rawPoints, dpId) && !isRecord(row)) mode = "unknown";
+	if (!pointsAbsent && rows === undefined) mode = "unknown";
+	else if (row !== undefined && !isRecord(row)) mode = "unknown";
 	else if (isRecord(row) && Object.hasOwn(row, "mode")) {
 		const declared = row.mode;
 		mode = declared === "auto" || declared === "suggest" ? declared : "invalid";
@@ -269,6 +272,20 @@ export function readDecideConfigFacts(dpId: string, projectDir: string): DecideC
 		mode,
 		configRefs: [DECIDE_CONFIG_REFS.points, DECIDE_CONFIG_REFS.decide],
 	};
+}
+
+/** Registered entries whose `.mw/decide-points.json` row is an explicit valid
+ *  `enabled: true`. Mirrors Python's registry default (every entry is off) and
+ *  `_parse_row`: only a boolean true enables, and an illegal row closes the dp.
+ *  The transport switch is not consulted here. Read-only. */
+export function enabledPointRows(projectDir: string): ReadonlySet<string> {
+	const enabled = new Set<string>();
+	const rows = normalizedPointRows(readJsonRecord(path.join(projectDir, DECIDE_CONFIG_REFS.points))?.points);
+	if (!rows) return enabled;
+	for (const [dp, row] of rows)
+		if (Object.hasOwn(DECIDE_REGISTRY, dp) && isRecord(row) && !rowForcesOff(row) && row.enabled === true)
+			enabled.add(dp);
+	return enabled;
 }
 
 export interface PreparedBasis {
@@ -431,7 +448,11 @@ export function validateDecisionMaterial(dp: string, material: unknown): Materia
 		const candidates = material.handling_options;
 		if (candidates.length < 2)
 			issues.push({ field: "handling_options", rule: "at least two distinguishable candidates" });
+		// mw-dp-auto-redesign: mirrors decision_points.CANDIDATE_REQUIRED_KEYS.
+		// description/risk/conditions stay legal and are checked when present, but
+		// the three fields the decision actually needs are the required ones.
 		const keys = ["id", "label", "description", "consequence", "risk", "conditions"];
+		const requiredKeys = ["id", "label", "consequence"];
 		const ids = new Set<string>();
 		const labels = new Set<string>();
 		const paths = new Map<string, number>();
@@ -446,11 +467,15 @@ export function validateDecisionMaterial(dp: string, material: unknown): Materia
 					issues.push({ field, code: "unknown-field", rule: "contains an unknown candidate field" });
 			}
 			for (const key of keys)
-				if (!nonblank(item[key])) issues.push({ field: `${field}.${key}`, rule: "must be nonblank" });
-			const content = keys.slice(2).map((key) => item[key]);
-			if (content.every(nonblank)) {
+				if ((requiredKeys.includes(key) || Object.hasOwn(item, key)) && !nonblank(item[key]))
+					issues.push({ field: `${field}.${key}`, rule: "must be nonblank" });
+			const present = keys
+				.slice(2)
+				.map((key) => item[key])
+				.filter(nonblank);
+			if (present.length) {
 				const path = JSON.stringify(
-					content.map((value) =>
+					present.map((value) =>
 						value
 							.trim()
 							.replace(/[ \t\r\n]+/g, " ")

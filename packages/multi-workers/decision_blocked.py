@@ -33,7 +33,9 @@ def recall_prepared_block(project: pathlib.Path, logical_id: str, dp: str,
         and event.get("source") == "mw-decide-run" and event.get("stage") == "request"
     ):
         return None
-    if event.get("reason") == decision.REASON_TRANSPORT_UNKNOWN:
+    if event.get("reason") == decision.REASON_TRANSPORT_UNKNOWN or (
+        dp == "dp-QG" and isinstance(event.get("ballot_notice"), dict)
+    ):
         return event
     if (
         event.get("reason") in ("input-incomplete", "budget-exhausted")
@@ -96,6 +98,18 @@ def record(
         }
         if isinstance(result.get("input_diagnostics"), Mapping):
             event["input_diagnostics"] = result["input_diagnostics"]
+        notice = result.get("ballot_notice")
+        if (event["dp"] == "dp-QG" and isinstance(notice, Mapping)
+                and notice.get("code") in ("qg-review-incomplete", "qg-independent-review-required")
+                and isinstance(notice.get("reason"), str)
+                and all(isinstance(notice.get(field), list)
+                        and all(isinstance(choice, str) for choice in notice[field])
+                        for field in ("withheld", "eligible"))):
+            event["ballot_notice"] = {
+                "code": notice["code"], "reason": clean(notice["reason"], 400) or "",
+                **{field: [clean(choice, 120) or "" for choice in notice[field]]
+                   for field in ("withheld", "eligible")},
+            }
         directory.mkdir(parents=True, exist_ok=True)
         with temporary.open("x", encoding="utf-8", newline="\n") as stream:
             json.dump(event, stream, ensure_ascii=True)
@@ -112,7 +126,8 @@ def record(
         return None
     logical_id = event["logical_id"]
     if (source == "mw-decide-run" and stage == "request"
-            and ("input_diagnostics" in event or event["reason"] == decision.REASON_TRANSPORT_UNKNOWN)
+            and ("input_diagnostics" in event or "ballot_notice" in event
+                 or event["reason"] == decision.REASON_TRANSPORT_UNKNOWN)
             and isinstance(logical_id, str) and re.fullmatch(r"[0-9a-f-]{36}", logical_id)):
         index = directory / "by-logical-id"
         try:

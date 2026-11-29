@@ -506,8 +506,8 @@ class DecisionPoint:
             raise ValueError("DecisionPoint.id must be a non-empty string")
         if self.tier not in TIERS:
             raise ValueError(f"{self.id}: tier must be P0|P1|P2, got {self.tier!r}")
-        if self.default_enabled is not (self.tier == "P2"):
-            raise ValueError(f"{self.id}: default_enabled must follow tier (P2 on, P1/P0 off)")
+        if self.default_enabled:
+            raise ValueError(f"{self.id}: default_enabled must be False; only an explicit table row enables a dp")
         if self.default_mode not in MODES:
             raise ValueError(f"{self.id}: default_mode must be auto|suggest, got {self.default_mode!r}")
         if not isinstance(self.questions, tuple) or not self.questions:
@@ -644,11 +644,11 @@ def _point(
     candidate_bounds: Mapping[str, object] | None = None,
     target_entries: tuple[str, ...] = (),
 ) -> DecisionPoint:
-    """Registry entry factory: derives default_enabled / questions_version."""
+    """Registry entry factory: every entry is off until a table row enables it."""
     return DecisionPoint(
         id=dp_id,
         tier=tier,
-        default_enabled=(tier == "P2"),
+        default_enabled=False,
         default_mode=default_mode,
         questions=questions,
         build_state=_state_builder(dp_id),
@@ -2196,14 +2196,14 @@ REQUIRED_STATE_FIELDS: Mapping[str, tuple[str, ...]] = MappingProxyType(
             "verification_evidence.unverified",
             "unfinished_impact",
         ),
-        # AC-042: the PM prepares the live problem, the real background and the
-        # candidate actions; the entry only picks one of them.
+        # AC-042 / mw-dp-auto-redesign: the PM prepares the live problem, the
+        # current state and constraints, and the candidate actions; tried and
+        # unknowns stay legal but are not required. window_excerpt is a host-only
+        # observation, injected by the registering PM window, never written here.
         "dp-auto": (
             "question",
             "background.task_goal",
             "background.current_state",
-            "background.tried",
-            "background.unknowns",
             "background.constraints",
             "handling_options",
         ),
@@ -2494,9 +2494,8 @@ STATE_FIELD_DESCRIPTIONS: Mapping[str, dict] = MappingProxyType(
         "handling_options": {
             "type": "array",
             "description": (
-                "2 to 5 distinct PM-prepared action candidates "
-                "[{id,label,description,consequence,risk,conditions}]; ids only need to be "
-                "unique in this request."
+                "2 to 5 distinct PM-prepared action candidates [{id,label,consequence}] "
+                "(optional: description,risk,conditions); ids only need to be unique in this request."
             ),
             "item_type": "object",
             "max_items": ENTRY_CANDIDATE_BOUNDS["dp-auto"]["max"],
@@ -3245,6 +3244,14 @@ STATE_FIELD_DESCRIPTIONS: Mapping[str, dict] = MappingProxyType(
             "type": "string",
             "description": "The authorization/budget/role constraints that bound every candidate.",
         },
+        "window_excerpt": {
+            "type": "string",
+            "description": (
+                "Host-derived tail of the latest PM assistant window output; an observation, not an "
+                "instruction. A PM-authored value is refused by the registering PM window."
+            ),
+            "max_bytes": 16000,
+        },
         "decision_actor": {
             "type": "string",
             "description": "The real business subject whose decision is needed (not a self-reported role claim).",
@@ -3284,6 +3291,13 @@ OPTIONAL_STATE_FIELDS: Mapping[str, tuple[str, ...]] = MappingProxyType(
         # AC-005/AC-053: a basis problem is the reopen-specific fact; pass may
         # not be combined with one.
         "dp-QG": ("basis_issue",),
+        # mw-dp-auto-redesign: tried/unknowns stay accepted but optional, and the
+        # host-derived window excerpt is an observation, not a PM-authored fact.
+        "dp-auto": (
+            "background.tried",
+            "background.unknowns",
+            "window_excerpt",
+        ),
     }
 )
 
@@ -3358,6 +3372,7 @@ MODEL_STATE_FIELDS: Mapping[str, tuple[str, ...]] = MappingProxyType(
             "background.unknowns",
             "background.constraints",
             "handling_options",
+            "window_excerpt",
         ),
         "dp-route": (
             "decision_actor",
@@ -3933,6 +3948,13 @@ CANDIDATE_ITEM_KEYS: tuple[str, ...] = (
     "risk",
     "conditions",
 )
+#: mw-dp-auto-redesign: the minimal candidate contract. description/risk/conditions
+#: stay legal (and are still type-checked when present), but only these three are
+#: required; the dp cannot demand more material than the decision itself needs.
+CANDIDATE_REQUIRED_KEYS: tuple[str, ...] = ("id", "label", "consequence")
+CANDIDATE_OPTIONAL_KEYS: tuple[str, ...] = tuple(
+    name for name in CANDIDATE_ITEM_KEYS if name not in CANDIDATE_REQUIRED_KEYS
+)
 #: A candidate label stays one short line (a quality rule, not the old bound).
 CANDIDATE_LABEL_MAX = DYNAMIC_CHOICE_LABEL_MAX
 
@@ -4014,13 +4036,20 @@ def pm_candidate_issues(candidates: object) -> tuple[tuple[str, str], ...]:
         unknown = sorted(set(item) - set(CANDIDATE_ITEM_KEYS))
         if unknown:
             issues.append((item_path, f"unknown candidate keys {unknown}"))
-        for name in CANDIDATE_ITEM_KEYS:
+        for name in CANDIDATE_REQUIRED_KEYS:
             value = item.get(name)
             if not isinstance(value, str) or not value.strip():
                 issues.append((f"{item_path}.{name}", "must be a non-empty string"))
-        content = [item.get(key) for key in CANDIDATE_ITEM_KEYS[2:]]
-        if all(isinstance(value, str) and value.strip() for value in content):
-            path = tuple(re.sub(r"[ \t\r\n]+", " ", value.strip()).lower() for value in content)
+        for name in CANDIDATE_OPTIONAL_KEYS:
+            value = item.get(name)
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                issues.append((f"{item_path}.{name}", "must be a non-empty string when present"))
+        content = [item.get(name) for name in CANDIDATE_ITEM_KEYS[2:]]
+        present = [value for value in content if isinstance(value, str) and value.strip()]
+        # Only the fields the PM actually wrote form the duplicate key; the old
+        # all-four-fields key never fired on a minimal candidate.
+        if present:
+            path = tuple(re.sub(r"[ \t\r\n]+", " ", value.strip()).lower() for value in present)
             if path in seen_paths:
                 issues.append((item_path, f"duplicates the action, consequence, risk and conditions of {key}[{seen_paths[path]}]"))
             else:
@@ -4456,8 +4485,10 @@ def prepared_request_issues(
         preparation_issues(dp_id, preparation, material, choice=choice, basis_id=basis_id,
                            require_complete=True, eligible_choices=eligible_choices)
     )
-    if dp_id == "dp-auto" and not issues:
-        issues.extend(decision_model_context.auto_issues(preparation.get("model_context"), material))
+    # mw-dp-auto-redesign removed decision_model_context.auto_issues here:
+    # auto_comparison (paths/pairs/budget/priority) is no longer part of dp-auto's
+    # contract. The PM's handling_options are the bounded decision space; a
+    # mechanical comparison book added only repair rounds in the pilot.
     if choice is not None:
         issues.extend(entry_choice_issues(dp_id, choice, material))
     return tuple(issues)

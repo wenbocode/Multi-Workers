@@ -435,17 +435,31 @@ def test_dp_apply_narrow_must_not_promote(
 def test_dp_apply_revoke_disables_every_enabled_dp(
     tmp_path: pathlib.Path, capsys: pytest.CaptureFixture
 ) -> None:
+    # Every entry is off by default (mw-decide-default-off): the revoke closes
+    # the rows the human opened.
+    opened = ("dp-w-type", "dp-auto")
+    _write_table(tmp_path, {dp_id: {"tier": "P2", "enabled": True, "mode": "auto"} for dp_id in opened})
     sign = _sign_file(tmp_path, "conclusion: revoke\np0-open: -\n")
     assert mw.cmd_decide(_apply_args(tmp_path, sign)) == 0
     rows = _table_rows(tmp_path)
     enabled = {dp_id for dp_id, row in rows.items() if row["enabled"]}
     assert enabled == set()
-    # One audit row for every dp the revoke closed (the P2 defaults).
-    default_on = {point.id for point in dpts.DP_REGISTRY if point.default_enabled}
+    # One audit row for every dp the revoke closed.
     archive = _archive_rows(tmp_path)
-    assert {row["dp"] for row in archive} == default_on
-    assert {row["change"] for row in archive} == {f"disable {dp_id}" for dp_id in default_on}
+    assert {row["dp"] for row in archive} == set(opened)
+    assert {row["change"] for row in archive} == {f"disable {dp_id}" for dp_id in opened}
     assert "revoke" in capsys.readouterr().out
+
+
+def test_dp_apply_revoke_on_an_all_off_table_audits_that_nothing_was_enabled(
+    tmp_path: pathlib.Path,
+) -> None:
+    sign = _sign_file(tmp_path, "conclusion: revoke\np0-open: -\n")
+    assert mw.cmd_decide(_apply_args(tmp_path, sign)) == 0
+    archive = _archive_rows(tmp_path)
+    assert [(row["dp"], row["change"]) for row in archive] == [
+        (dpts.DP_REGISTRY[0].id, "signoff revoke: no decision point is enabled")
+    ]
 
 
 def test_dp_apply_p0_open_must_match_the_current_open_p0_set(
@@ -505,13 +519,15 @@ def test_dp_apply_is_atomic_when_a_dp_id_is_unknown(
 def test_dp_apply_continue_without_a_delta_still_audits_the_kept_authorities(
     tmp_path: pathlib.Path, capsys: pytest.CaptureFixture
 ) -> None:
-    _write_table(tmp_path, {})
+    # Every entry is off by default (mw-decide-default-off): the kept
+    # authorities are the rows the human opened.
+    kept = ("dp-w-type", "dp-auto")
+    _write_table(tmp_path, {dp_id: {"tier": "P2", "enabled": True, "mode": "auto"} for dp_id in kept})
     sign = _sign_file(tmp_path, "conclusion: continue\np0-open: -\n")
     assert mw.cmd_decide(_apply_args(tmp_path, sign)) == 0
     archive = _archive_rows(tmp_path)
-    default_on = {point.id for point in dpts.DP_REGISTRY if point.default_enabled}
-    assert {row["dp"] for row in archive} == default_on
-    assert all(row["change"].startswith("keep ") for row in archive)
+    assert {row["dp"] for row in archive} == set(kept)
+    assert all(row["change"] == f"keep {row['dp']} enabled" for row in archive)
     assert all(row["conclusion"] == "continue" for row in archive)
     # The table is still written (updated_by/updated_at carry the verdict).
     table = json.loads(_table_path(tmp_path).read_text(encoding="utf-8"))

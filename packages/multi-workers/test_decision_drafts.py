@@ -3,11 +3,14 @@
 import copy
 import json
 from io import BytesIO
+from uuid import uuid4
 
 import pytest
 
 import decision
 import decision_backends
+import decision_blocked
+import decision_drafts
 import decision_points
 from autopilot import conductor, dispatch, gates, timeline
 import test_dp_consolidation_cli as cli
@@ -269,6 +272,62 @@ def test_a_durable_result_resolves_the_hold_and_replays_without_a_post(tmp_path,
     assert json.loads(existing)["available"] and len(backend.calls) == 1
 
 
+def test_auto_reopen_replays_a_repaired_draft_after_host_observations_change(tmp_path, monkeypatch, isolated_credentials):
+    dp = "dp-auto"
+    env = cli._envelope(dp, "auto-original-action", task_key=None)
+    env["preparation"] = {"prepared_at": cli.PREPARED_AT}
+    env["material"]["window_excerpt"] = "Original window observation."
+    del env["material"]["background"]["constraints"]
+    first = invoke(tmp_path, monkeypatch, dp, env, repair_loop=True, minimal_auto=True)
+    repair = next(edit for issue in first["issues"] for edit in issue.get("repairs", [])
+                  if edit["field"] == "background.constraints")
+    ready = invoke(tmp_path, monkeypatch, dp, env, repair_loop=True, draft_ref=first["draft_ref"],
+                   changes=[{"repair_id": repair["repair_id"], "value": "Stay within the current policy."}])
+    assert ready["status"] == "ready" and ready["minimal_auto"] is True
+    frozen = ready["book"]
+    original = {"meta": env["meta"], **frozen}
+
+    def answer(state, questions, cfg):
+        choice = questions["decision_selection"]["choices"][0]
+        return decision.BackendOutcome(
+            available=True, reason=None, retryable=False, latency_ms=1, detail="",
+            answers={"decision_selection": {"value": choice, "confidence": 0.99}},
+        )
+
+    backend = decision.FakeBackend([answer])
+    monkeypatch.setattr(decision, "DEFAULT_BACKEND_FACTORY", lambda cfg: backend)
+    run = {"dp": dp, "stdin_flag": True, "stdin": json.dumps(original), "prepared_snapshot": ready["snapshot"]}
+    _, sent, _ = cli._invoke("run", tmp_path, monkeypatch, **run)
+    action = json.loads(sent)["decision_id"]
+    held = invoke(tmp_path, monkeypatch, dp, original, repair_loop=True, draft_ref=first["draft_ref"], hold_action=action)
+    assert held["status"] == "effect-unknown"
+
+    reopened = copy.deepcopy(original)
+    reopened["material"]["window_excerpt"] = "A later window observation."
+    reopened["preparation"]["prepared_at"] = "2026-11-08T10:01:00+00:00"
+    lookup = invoke(tmp_path, monkeypatch, dp, reopened, repair_loop=True, minimal_auto=True, lookup=True)
+    assert lookup["status"] == "effect-unknown"
+    reviewed = invoke(tmp_path, monkeypatch, dp, reopened, repair_loop=True, minimal_auto=True)
+    assert reviewed["status"] == "review" and reviewed["next"]["action_ref"] == action
+    lookup = invoke(tmp_path, monkeypatch, dp, reopened, repair_loop=True, minimal_auto=True, lookup=True)
+    assert lookup["status"] == "recorded"
+    receipt = invoke(tmp_path, monkeypatch, dp, reopened, repair_loop=True, minimal_auto=True)
+    assert receipt["recorded_action"] == action and receipt["book"] == frozen
+    assert receipt["snapshot"] == ready["snapshot"]
+    _, replayed, _ = cli._invoke("run", tmp_path, monkeypatch, **run)
+    assert json.loads(replayed)["replayed"] and len(backend.calls) == 1
+
+    replacement = copy.deepcopy(env)
+    replacement["material"]["question"] = "What should happen for the next review?"
+    fresh = invoke(tmp_path, monkeypatch, dp, replacement, repair_loop=True, minimal_auto=True)
+    assert fresh["status"] == "needs-repair" and fresh["repair_rounds"] == 0
+    for count in range(1, 4):
+        replacement["material"]["background"]["current_state"] = f"Review {count} remains in progress."
+        current = invoke(tmp_path, monkeypatch, dp, replacement, repair_loop=True, minimal_auto=True)
+        assert current["repair_rounds"] == count
+        assert current["status"] == ("paused" if count == 3 else "needs-repair")
+
+
 def test_existing_draft_and_repair_handle_continue_under_the_scoped_loop(tmp_path, monkeypatch, isolated_credentials):
     dp = "dp-pm-steer"
     env = cli._envelope(dp, "old-draft")
@@ -279,3 +338,153 @@ def test_existing_draft_and_repair_handle_continue_under_the_scoped_loop(tmp_pat
     repaired = invoke(tmp_path, monkeypatch, dp, env, repair_loop=True, draft_ref=previous["draft_ref"],
                       changes=[{"repair_id": field, "value": cli.PREPARED_AT}])
     assert repaired["status"] == "ready" and repaired["draft_ref"] != previous["draft_ref"]
+
+
+@pytest.mark.parametrize("third_value, expected", [("Stay within policy.", "ready"), (None, "paused")])
+def test_auto_counts_total_rounds_even_when_fields_are_fixed(
+    tmp_path, monkeypatch, isolated_credentials, third_value, expected,
+):
+    dp = "dp-auto"
+    env = cli._envelope(dp, "auto-repair-rounds", task_key=None)
+    env["preparation"] = {"prepared_at": cli.PREPARED_AT}
+    background = env["material"]["background"]
+    for field in ("task_goal", "current_state", "constraints"):
+        del background[field]
+    tracked = {"repair_loop": True, "host_stage_ref": "same-stage"}
+    current = invoke(tmp_path, monkeypatch, dp, env, minimal_auto=True, **tracked)
+    assert current["status"] == "needs-repair" and current["repair_rounds"] == 0
+    ref = current["draft_ref"]
+    for count, (field, value) in enumerate((
+        ("background.task_goal", "Finish verification."),
+        ("background.current_state", "One check remains."),
+        ("background.constraints", third_value),
+    ), start=1):
+        current = invoke(tmp_path, monkeypatch, dp, env, draft_ref=ref, **tracked)
+        assert current["repair_rounds"] == count - 1
+        handle = next(edit["repair_id"] for issue in current["issues"] for edit in issue.get("repairs", [])
+                      if edit["field"] == field)
+        current = invoke(tmp_path, monkeypatch, dp, env, draft_ref=ref, **tracked,
+                         changes=[{"repair_id": handle, "value": value}])
+        assert current["repair_rounds"] == count
+        assert current["status"] == ("needs-repair" if count < 3 else expected)
+    if expected == "ready":
+        assert current["snapshot"]
+        # A host-only recheck can still discover a local validation error at the limit.
+        checked = invoke(tmp_path, monkeypatch, dp, env, draft_ref=ref, **tracked,
+                         book_digest=current["book_digest"],
+                         local_issues=[{"field": "background.constraints", "issue": "Local validation failed."}])
+        assert checked["status"] == "paused" and checked["repair_rounds"] == 3
+    else:
+        assert current["reason"] == "repair-limit" and current["next"]["action"] == "decide-locally"
+        blocked = invoke(tmp_path, monkeypatch, dp, env, draft_ref=ref, **tracked,
+                         changes=[{"repair_id": handle, "value": "Stay within policy."}])
+        assert blocked["status"] == "paused" and blocked["repair_rounds"] == 3
+        background.update(task_goal="Finish verification.", current_state="One check remains.",
+                          constraints="Stay within policy.")
+        rewritten = invoke(tmp_path, monkeypatch, dp, env, minimal_auto=True, **tracked)
+        assert rewritten["status"] == "paused" and rewritten["draft_ref"] == ref
+        independent = invoke(tmp_path, monkeypatch, dp, env, minimal_auto=True,
+                             repair_loop=True, host_stage_ref="new-stage")
+        assert independent["status"] == "ready" and independent["repair_rounds"] == 0
+        gate = gates.create(conductor.gates_dir(tmp_path), "stalled", "Authorize the next repair cycle.",
+                            [f"decision-draft:{ref}"], key=env["meta"]["key"])
+        controller = conductor.ConductorState(timeline.Timeline(timeline.timeline_path(tmp_path)), None)
+        approval = conductor.answer_gate_confirmed(tmp_path, controller, gate.stem, "approve", answered_by="human")
+        assert approval.ok, approval.error
+        reopened = invoke(tmp_path, monkeypatch, dp, env, draft_ref=ref, **tracked, recovery_approval=gate.stem)
+        assert reopened["status"] == "needs-repair" and reopened["repair_rounds"] == 0
+
+
+def test_auto_transient_unavailable_draft_does_not_stick(tmp_path):
+    binding = ["dp-auto", "key-1", None, "pm", "owner", None]
+    scope = ["dp-auto", "key-1", "pm", None]
+    request = {"book": {"material": {}}}
+    status = "unavailable"
+
+    def inspect(_book):
+        return {"status": status, "issues": []}, {}
+
+    redactor = decision.known_secret_redactor(decision.DecisionConfig())
+    first = decision_drafts.operate(tmp_path, binding, request, inspect, redactor, scope=scope)
+    assert first["status"] == "unavailable"
+    lookup = decision_drafts.operate(tmp_path, binding, {**request, "lookup": True}, inspect, redactor, scope=scope)
+    assert lookup["status"] == "absent"
+    status = "ready"
+    ready = decision_drafts.operate(tmp_path, binding, request, inspect, redactor, scope=scope)
+    assert ready["status"] == "ready" and ready["repair_rounds"] == 0
+
+
+def test_auto_distinct_questions_share_the_key_but_keep_independent_repair_limits(
+    tmp_path, monkeypatch, isolated_credentials,
+):
+    dp = "dp-auto"
+    tracked = {"repair_loop": True, "minimal_auto": True}
+    budget = cli._envelope(dp, "budget-draft", task_key=None)
+    budget["preparation"] = {"prepared_at": cli.PREPARED_AT}
+    budget["material"]["question"] = "Should we request more budget?"
+    del budget["material"]["background"]["constraints"]
+    authority = copy.deepcopy(budget)
+    authority["material"]["question"] = "Should we request authority for a new write face?"
+
+    first = invoke(tmp_path, monkeypatch, dp, budget, **tracked)
+    for count in range(1, 4):
+        budget["material"]["background"]["current_state"] = f"Budget investigation {count}."
+        blocked = invoke(tmp_path, monkeypatch, dp, budget, **tracked)
+        assert blocked["draft_ref"] == first["draft_ref"] and blocked["repair_rounds"] == count
+    assert blocked["status"] == "paused"
+
+    second = invoke(tmp_path, monkeypatch, dp, authority, **tracked)
+    assert second["status"] == "needs-repair" and second["repair_rounds"] == 0
+    assert second["draft_ref"] != first["draft_ref"]
+    for count in range(1, 4):
+        authority["material"]["background"]["current_state"] = f"Authority investigation {count}."
+        result = invoke(tmp_path, monkeypatch, dp, authority, **tracked)
+        assert result["draft_ref"] == second["draft_ref"] and result["repair_rounds"] == count
+    assert result["status"] == "paused"
+    budget["material"]["question"] = "  SHOULD we request more budget?  "
+    original = invoke(tmp_path, monkeypatch, dp, budget, **tracked)
+    assert original["status"] == "paused" and original["draft_ref"] == first["draft_ref"]
+
+
+def test_auto_imports_an_existing_untracked_draft(tmp_path, monkeypatch, isolated_credentials):
+    dp = "dp-auto"
+    book = cli._envelope(dp, "untracked-auto", task_key=None)
+    constraints = book["material"]["background"].pop("constraints")
+    initial = invoke(tmp_path, monkeypatch, dp, book)
+    repair = next(edit for issue in initial["issues"] for edit in issue.get("repairs", [])
+                  if edit["field"] == "background.constraints")
+    ready = invoke(tmp_path, monkeypatch, dp, book, repair_loop=True, draft_ref=initial["draft_ref"],
+                   changes=[{"repair_id": repair["repair_id"], "value": constraints}])
+    assert ready["status"] == "ready" and ready["repair_rounds"] == 1, ready
+    assert ready["draft_ref"] != initial["draft_ref"]
+
+
+def test_dp_off_updates_the_effective_normalized_row(tmp_path, capsys):
+    points = tmp_path / ".mw" / "decide-points.json"
+    points.parent.mkdir(exist_ok=True)
+    points.write_text(json.dumps({"points": {
+        "dp-auto": {"enabled": False},
+        " dp-auto ": {"enabled": True},
+    }}), encoding="utf-8")
+    args = cli.mw._parse_args(["decide", "dp", "off", "dp-auto", "--project", str(tmp_path)])
+    rc = cli.mw.cmd_decide(args)
+    captured = capsys.readouterr()
+    assert rc == 0, captured.err
+    assert json.loads(points.read_bytes())["points"][" dp-auto "]["enabled"] is False
+    config = decision_points.load_points_config(tmp_path, use_cache=False)
+    assert config.effective(decision_points.get_decision_point("dp-auto")).enabled is False
+
+
+def test_prepared_qg_failure_replays_its_persisted_ballot_notice(tmp_path, isolated_credentials):
+    dp, logical = "dp-QG", str(uuid4())
+    notice = {"code": "qg-independent-review-required", "withheld": ["pass"], "eligible": ["fix"],
+              "reason": "Current independent review is required."}
+    event_id = decision_blocked.record(
+        tmp_path, source="mw-decide-run", stage="request", key="key-1", task_key=None,
+        result={"dp": dp, "logical_id": logical, "reason": "upstream-error", "ballot_notice": notice},
+    )
+    assert event_id
+    block = decision_blocked.recall_prepared_block(tmp_path, logical, dp, "key-1", None)
+    replay = cli.mw._decide_replayed_payload(dp, logical, [], replay_block=block)
+    assert replay["available"] is False and replay["replayed"] is True
+    assert replay["ballot_notice"] == notice and replay["original_blocked_event_id"] == event_id

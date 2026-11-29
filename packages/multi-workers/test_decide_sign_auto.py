@@ -555,7 +555,7 @@ def test_dp25_is_registered_with_the_contracted_shape() -> None:
     assert len(dpts.DP_REGISTRY) == dpts.EXPECTED_DP_COUNT == 25
     point = dpts.get_decision_point(decide_signoff.SIGNOFF_DP_ID)
     assert point.tier == "P2"
-    assert point.default_enabled is True
+    assert point.default_enabled is False
     assert point.default_mode == "auto"
     assert dpts._executor_kind(point.executor) == "wired"
     # T01/T05: the sign-off material itself, never archive counts.
@@ -574,12 +574,19 @@ def test_dp25_is_registered_with_the_contracted_shape() -> None:
     assert set(question["labels"]) == {"finalize", "continue", "user-confirm"}
 
 
-def test_dp25_is_on_by_default(tmp_path: pathlib.Path) -> None:
+def test_dp25_is_off_until_a_table_row_enables_it(tmp_path: pathlib.Path) -> None:
+    """mw-decide-default-off: no tier is on by default, dp25 included."""
     project = _project(tmp_path)
     _write_config(project)
     point = dpts.get_decision_point(decide_signoff.SIGNOFF_DP_ID)
     effective = dpts.load_points_config(project).effective(point)
     assert effective.source == "default", "no .mw/decide-points.json row exists yet"
+    assert effective.enabled is False
+    assert effective.mode == "auto"
+
+    _enable_dp25(project)
+    effective = dpts.load_points_config(project).effective(point)
+    assert effective.source == "config"
     assert effective.enabled is True
     assert effective.mode == "auto"
 

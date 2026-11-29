@@ -477,6 +477,7 @@ describe("dp-auto material contract (AC-005)", () => {
 			"background.unknowns",
 			"background.constraints",
 			"handling_options",
+			"window_excerpt",
 		]);
 	});
 });
@@ -1151,9 +1152,14 @@ describe("real entry: roles, prompts and the production stdin boundary", () => {
 		}
 	});
 
-	it("exposes preparation and every generated material contract to the PM", () => {
+	it("exposes preparation and every generated material contract to the PM when every entry is on", () => {
 		const { capture, pi } = capturingApi();
-		registerAskDecisionTool(pi, { projectDir: pmProject().root, initiatorRole: "pm", key: KEY });
+		registerAskDecisionTool(pi, {
+			projectDir: pmProject().root,
+			initiatorRole: "pm",
+			key: KEY,
+			enabledDps: Object.keys(DECIDE_REGISTRY),
+		});
 		const tool = capture.tools.get(ASK_DECISION_TOOL) as CapturedTool;
 		const guidelines = (tool.promptGuidelines ?? []).join("\n");
 		for (const [id, entry] of Object.entries(DECIDE_REGISTRY)) {
@@ -1195,6 +1201,10 @@ describe("real entry: roles, prompts and the production stdin boundary", () => {
 	if (hasPython()) {
 		it("pipes the real envelope on the production --stdin boundary (stub mw.py)", async () => {
 			const project = workerProject();
+			fs.writeFileSync(
+				path.join(project.root, ".mw", "decide-points.json"),
+				JSON.stringify({ points: { "dp-auto": { enabled: true } } }),
+			);
 			const stub = writeStubMw(project.root);
 			process.env.MW_PY = stub.stubPath;
 			process.env.MW_STUB_SEEN = stub.seenDir;
@@ -1459,6 +1469,10 @@ it.each([
 
 it("checks the current PM window's live claim on each ask and receipt", async () => {
 	const project = pmProject();
+	fs.writeFileSync(
+		path.join(project.root, ".mw", "decide-points.json"),
+		JSON.stringify({ points: { "dp-auto": { enabled: true } } }),
+	);
 	const indexFile = path.join(project.root, ".agenticdoc", "_index.parallel");
 	const cwd = process.cwd();
 	const self = `${os.hostname()}:${process.pid}`;

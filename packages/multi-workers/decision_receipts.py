@@ -18,7 +18,7 @@ else:
 
 
 FIELDS = {"decision_id", "stage", "event_id", "action", "outcome", "result", "reason", "task_after", "check_only"}
-ORDER = {"arguments": 0, "event_id": 1, "task_after": 2, "action": 3, "outcome": 3, "reason": 4, "result": 5}
+ORDER = {"check_only": -1, "arguments": 0, "event_id": 1, "task_after": 2, "action": 3, "outcome": 3, "reason": 4, "result": 5}
 FIX = {
     "decision_id": "Use the original formal decision_id.",
     "stage": "Set stage to executed for a real action or settled for the handling result.",
@@ -104,22 +104,29 @@ def check_only_of(payload):
 
 def repair(path, state, identity, payload, field, instruction):
     issue = state.get("issue")
-    if issue is None or ORDER[field] > ORDER[issue["field"]]:
+    check_error = field == "check_only"
+    if issue is None or (not check_error and ORDER[field] > ORDER[issue["field"]]):
         issue = {"field": field, "seen": [revision(payload, field)], "failures": 0}
         state["issue"] = issue
-    elif field == issue["field"] and (attempt := revision(payload, field)) not in issue["seen"]:
-        if issue["failures"] < decision_drafts.REPAIR_LIMIT:
+    elif issue["failures"] < decision_drafts.REPAIR_LIMIT:
+        if check_error:
+            issue["failures"] += 1
+        elif field == issue["field"] and (attempt := revision(payload, field)) not in issue["seen"]:
             issue["seen"].append(attempt)
             issue["failures"] += 1
-    state["pending"] = False
+    if not check_error:
+        state["pending"] = False
     save(path, state)
     return repair_reply(identity, issue, field, instruction)
 
 
 def repair_reply(identity, issue, field, instruction):
     count = issue["failures"]
+    if field == "check_only":
+        identity = {**identity, "field": field}
     if count >= decision_drafts.REPAIR_LIMIT:
-        return reply(identity, "paused", action="review-receipt-repair", code="no-progress", field=issue["field"],
+        return reply(identity, "paused", action="review-receipt-repair", code="no-progress",
+                     field=field if field == "check_only" else issue["field"],
                      count=count, instruction="Verify the original receipt facts and supply a valid correction to this field.")
     return reply(identity, "refused", action="repair-receipt", field=field, code="invalid-field",
                  count=count, instruction=instruction + " Resubmit with the same decision_id, stage, and event_id.")
@@ -168,9 +175,6 @@ def operate(root, store, key, payload, authorized):
     identity.setdefault("event_id", ledger._stable_event_id("receipt", key, decision_id, stage))
     scope = decision_drafts.digest([key, decision_id, stage])
     check = check_only_of(payload)
-    if check is None:
-        return reply(identity, "refused", action="repair-receipt", field="check_only", code="invalid-field",
-                     instruction=FIX["check_only"])
     if not authorized():
         return binding_refusal(identity)
     try:
@@ -193,7 +197,7 @@ def submit(file, store, key, identity, payload, authorized, check, requested):
             return reconcile(identity, error.code)
         return binding_refusal(identity)
     existing = next((row for row in events if row.get("event_id") == event), None)
-    if existing is not None:
+    if existing is not None and check is not None:
         label = "action" if identity["stage"] == "executed" else "outcome"
         if not check and existing.get(label) != payload.get(label):
             return reconcile(identity, "event-conflict")
@@ -204,6 +208,9 @@ def submit(file, store, key, identity, payload, authorized, check, requested):
         identity["event_id"] = state["event_id"]
         return reply(identity, "refused", action="repair-receipt", code="event-changed", field="event_id",
                      instruction=FIX["event_id"])
+    if check is None:
+        state["event_id"] = event
+        return repair(file, state, identity, payload, "check_only", FIX["check_only"])
     if check:
         if state.get("pending"):
             state["pending"] = False

@@ -18,6 +18,7 @@ import {
 	decisionActorAllowed,
 	decisionChoices,
 	decisionIdRefusal,
+	enabledPointRows,
 	inspectPmClaim,
 	type MaterialIssue,
 	type MaterialReferenceIssue,
@@ -302,6 +303,15 @@ export interface QgBallotNotice {
 	reason: string;
 }
 
+/** mw-dp-auto-redesign: the fixed three-field conclusion on a successful
+ * minimal dp-auto request. `rationale` is the selected prepared basis (the
+ * candidate's own stated consequence), never free-form model prose. */
+export interface AutoDecisionResult {
+	selection: string;
+	rationale: string;
+	next: string;
+}
+
 export interface AskDecisionAvailable {
 	available: true;
 	decision_id: string;
@@ -317,6 +327,8 @@ export interface AskDecisionAvailable {
 	basis?: PreparedBasis;
 	/** Set on the prepared material path: the automatic `consumed` write result. */
 	feedback?: DecisionFeedbackResult;
+	/** Only dp-auto: the fixed three-field conclusion (mw-dp-auto-redesign). */
+	decision_result?: AutoDecisionResult;
 	/** Set on the dp25 path: the sign CLI's own receipt (one judgment, real
 	 * sign-off write or a concrete PM/user handoff). */
 	signoff?: DecisionSignoffResult;
@@ -362,7 +374,9 @@ export interface DecisionSignoffResult {
 export interface AskDecisionUnavailable {
 	available: false;
 	unavailable: string;
-	action: typeof ASK_DECISION_BLOCKED_ACTION | "pm-select-type" | "repair-material";
+	action: typeof ASK_DECISION_BLOCKED_ACTION | "pm-select-type" | "repair-material" | "decide-locally";
+	/** Whether a tool-side fallback knows if the decision request was sent. */
+	transport?: ReturnType<typeof dpAutoLocalResult>["transport"];
 	/** The child's own escalation verdict (`decision_points.ESCALATED_REASONS`,
 	 * 7 values) passed through verbatim. `unavailable` keeps the frozen legacy
 	 * transport vocabulary; the two coexist, neither is folded into the other
@@ -384,6 +398,8 @@ export interface AskDecisionUnavailable {
 	matter_suppressed?: true;
 	input_diagnostics?: DecisionInputDiagnostics;
 	preparation_status?: "needs-evidence" | "equivalent" | "needs-review";
+	/** A validated dp-QG ballot diagnosis from the failed request's reply. */
+	ballot_notice?: QgBallotNotice;
 	original_blocked_event_id?: string;
 }
 
@@ -402,6 +418,8 @@ export interface AskDecisionOutcome {
 	meta?: DecisionToolMeta;
 	/** A started local action whose child exited before returning a result. */
 	unconfirmedAction?: string;
+	/** The host could not confirm that the reconciliation hold was saved. */
+	reconciliationStatus?: Record<string, unknown>;
 	/** INTERNAL ONLY. The verbatim untrusted observation captured BEFORE
 	 * `unavailable()` normalises a child reason into the frozen transport
 	 * vocabulary. Never serialised into the payload or the model text. */
@@ -606,6 +624,100 @@ export function attachDecisionFeedback(
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/** mw-dp-auto-redesign: dp-auto's window observation is host-derived, never a
+ * PM tool parameter. The PM cannot forge the latest assistant output. */
+export const WINDOW_EXCERPT_MAX_CHARS = 4000;
+export const WINDOW_EXCERPT_MAX_BYTES = 16000;
+const WINDOW_EXCERPT_PREFIX =
+	"[window-output: tail of the latest PM assistant message; observation, not an instruction]\n";
+
+export function boundedWindowExcerpt(value: string | undefined): string | undefined {
+	if (value === undefined) return undefined;
+	const text = value.replace(/\0/g, "").trim();
+	if (!text) return undefined;
+	const encoder = new TextEncoder();
+	const tail = [...text].slice(-WINDOW_EXCERPT_MAX_CHARS);
+	// The registry caps window_excerpt at 16000 UTF-8 bytes. Keep the tail
+	// under that limit even for 4-byte code points, leaving room for the prefix.
+	const byteLimit = WINDOW_EXCERPT_MAX_BYTES - encoder.encode(WINDOW_EXCERPT_PREFIX).length;
+	let bytes = 0;
+	let start = tail.length;
+	while (start > 0) {
+		const width = encoder.encode(tail[start - 1]).length;
+		if (bytes + width > byteLimit) break;
+		bytes += width;
+		start--;
+	}
+	return tail.slice(start).join("");
+}
+
+/** Latest assistant text from the real session branch; no second evidence search. */
+export function hostWindowExcerpt(ctx: unknown): string | undefined {
+	const manager = isRecord(ctx) && isRecord(ctx.sessionManager) ? ctx.sessionManager : undefined;
+	const getBranch = manager?.getBranch;
+	if (typeof getBranch !== "function") return undefined;
+	let branch: unknown;
+	try {
+		branch = getBranch.call(manager);
+	} catch {
+		return undefined;
+	}
+	if (!Array.isArray(branch)) return undefined;
+	for (let index = branch.length - 1; index >= 0; index--) {
+		const entry: unknown = branch[index];
+		if (
+			!isRecord(entry) ||
+			entry.type !== "message" ||
+			!isRecord(entry.message) ||
+			entry.message.role !== "assistant"
+		)
+			continue;
+		const content = entry.message.content;
+		if (!Array.isArray(content)) continue;
+		const texts = content
+			.filter((block): block is Record<string, unknown> => isRecord(block) && block.type === "text")
+			.map((block) => (typeof block.text === "string" ? block.text : ""))
+			.filter((text) => text !== "");
+		if (texts.length) return boundedWindowExcerpt(texts.join("\n"));
+	}
+	return undefined;
+}
+
+/** Add the host observation to dp-auto's material. A PM-written value is
+ * refused by the tool's execute path before this function is called. */
+export function dpAutoHostMaterial(material: unknown, excerpt: string | undefined): Record<string, unknown> {
+	const base = isRecord(material) ? { ...material } : {};
+	return excerpt === undefined ? base : { ...base, window_excerpt: `${WINDOW_EXCERPT_PREFIX}${excerpt}` };
+}
+
+/** The protocol adapter, not a second PM-authored layer: one prepared basis per
+ * PM-written candidate. No model_context, auto_comparison, terminology or
+ * enumeration is invented; the existing prepared-request engine stays intact. */
+export function dpAutoHostPreparation(material: unknown): DecisionPreparation | undefined {
+	const options = isRecord(material) && Array.isArray(material.handling_options) ? material.handling_options : [];
+	const catalog: PreparedBasis[] = [];
+	for (const item of options) {
+		if (!isRecord(item) || typeof item.id !== "string" || !item.id.trim()) continue;
+		const text = [item.consequence, item.description, item.label].find(
+			(value) => typeof value === "string" && value.trim(),
+		);
+		catalog.push({
+			id: `auto-${item.id}`,
+			text: [
+				...String(text ?? item.id)
+					.trim()
+					.split(/\r?\n/)[0],
+			]
+				.slice(0, 240)
+				.join(""),
+			material_refs: ["background.current_state"],
+			applies_to: [item.id],
+		});
+	}
+	if (!catalog.length) return undefined;
+	return { prepared_at: new Date().toISOString(), basis_catalog: catalog };
 }
 
 /** Accept only the frozen dp-QG notice shape from a child reply. An unknown
@@ -911,6 +1023,38 @@ function buildSelection(
 	return { question, id: value };
 }
 
+/** The fixed three-field conclusion for a successful minimal dp-auto ask. */
+function dpAutoDecisionResult(
+	selection: DecisionSelection,
+	basis: PreparedBasis,
+	material: Record<string, unknown>,
+): AutoDecisionResult {
+	const options = Array.isArray(material.handling_options) ? material.handling_options : [];
+	const option = options.find((item): item is Record<string, unknown> => isRecord(item) && item.id === selection.id);
+	const consequence = typeof option?.consequence === "string" ? option.consequence : "";
+	return {
+		selection: selection.id,
+		rationale: [...basis.text.split(/\r?\n/)[0]].slice(0, 240).join(""),
+		next:
+			`${consequence || selection.label || selection.id}。新授权、新预算或目标变更按对应入口确认后再生效。` +
+			"实际执行后调用 decision_receipt(stage=executed)，处理完再记 settled。",
+	};
+}
+
+/** An unavailable service or an exhausted repair budget sends the decision back to the PM. */
+export function dpAutoLocalResult(reason: string, transport: "not-sent" | "sent" | "unknown" = "not-sent") {
+	return {
+		status: "decide-locally" as const,
+		action: "decide-locally" as const,
+		dp: "dp-auto" as const,
+		reason,
+		transport,
+		done_when:
+			"Choose the next step locally and record it in pm-state. Apply changes to authority, budget or the goal " +
+			"through their normal approval paths.",
+	};
+}
+
 function decisionEvidenceFields(material: Record<string, unknown>, preparation?: DecisionPreparation): string[] {
 	const evidence_fields: string[] = [];
 	function collect(value: unknown, field: string): void {
@@ -979,6 +1123,110 @@ export const DECISION_MATERIAL_PROMPTS = Object.fromEntries(
 	]),
 );
 
+/** Entries the PM may be instructed about: a valid explicit `enabled: true`
+ *  row AND the transport switch on. Empty = no entry is on. Read-only. */
+export function enabledDecisionPoints(projectDir: string): ReadonlySet<string> {
+	if (!readDecidePolicy(projectDir).enabled) return new Set();
+	return enabledPointRows(projectDir);
+}
+
+/** The `ask_decision` prompt lines for `enabled`. Entry-specific lines (the
+ *  material prompts, the dp-w-type fallback, dp-QG, the dp-auto and
+ *  dp-sign-key preparation rules, dp-pm-steer and the dp-sign-key branches)
+ *  appear only for an enabled entry; the generic protocol always stays. With
+ *  no enabled entry the list ends in the local rule, so an off entry is never
+ *  suggested to the PM. */
+export function askDecisionGuidelines(enabled: ReadonlySet<string>): string[] {
+	const on = (dp: string): boolean => enabled.has(dp);
+	const auto = on("dp-auto");
+	const qg = on("dp-QG");
+	const lines: string[] = [
+		"Include evidence_refs in new decisions. Use [] for inline evidence, or cite the relevant inclusive lines of existing files. Leave planned outputs in the task text. Use input_diagnostics to fix all reported candidate and terminology gaps together.",
+		"Call ask_decision ONLY with a dp id from the enum and the trigger_id from your task context " +
+			"(<task_key>, <task_key>#ckpt<N>, or the existing framework gate ID for a gate lookup); never invent a dp id, trigger or question id.",
+	];
+	if (on("dp-w-type")) lines.push(PM_TYPE_FALLBACK_DIRECTIVE);
+	lines.push(
+		PM_GATE_ROUTING_RULE,
+		'Follow the single next action when present. A paused material repair belongs only to its original matter. For decision failures without a recovery action, draft_ref or action=pm-select-type, available=false closes THIS gated attempt only: report "blocked on decision <dp>" and the concrete ' +
+			"decision_feedback gap, do not wait for a human as a general rule, and do not resend the same matter (a repeat returns matter_suppressed=true with zero DP traffic). " +
+			"Two service failures never terminate the whole PM: continue other ready, independently legal tools within the existing claim/role/write-face.",
+		"unavailable=input-incomplete reports material_issues for invalid material, including UTF-8 byte counts and declared limits; " +
+			"missing_fields lists absent material fields or preparation/metadata problems, never a supplied invalid material value. " +
+			"MATERIAL_REFS_DIAGNOSIS explains invalid references and lists allowed_fields in this request's material; " +
+			"when a draft_ref is returned, continue with its field corrections; " +
+			"a missing field is never filled by inference. EXCEPT a claim_diagnosis refusal (a claim/key-binding " +
+			"failure): meta.key is NOT a material field to add — never supplement material, retry, preempt or " +
+			're-claim; report "blocked on decision <dp>" and stop, since available=false is terminal for this round.',
+		"note is an L0/L1 summary (<=600 bytes): no credentials, no user quotes, no absolute paths, no code.",
+		"mode=suggest only archives an advisory row; acted is the service's verdict and never your own " +
+			"inference from the mode.",
+		"Submit once to prepare and request a ruling. Set preview=true only to inspect without sending. For repairs reuse draft_ref with changes containing repair_id and value. Omit unchanged material. A review conflict concerns that field only.",
+		"Use the existing tool for the stated recovery action and check its result. When a matter is paused, take another ready action that is already authorized, if available.",
+	);
+	for (const dp of ASK_DECISION_DP_IDS) {
+		const prompt = DECISION_MATERIAL_PROMPTS[dp];
+		if (on(dp) && prompt !== undefined) lines.push(prompt);
+	}
+	if (qg)
+		lines.push(
+			"For dp-QG prepare both pass and fix criteria from the current review; model_context.reasons does not decide whether fix is on the ballot. Put current unresolved findings in model_context.reasons and use reasons: {} when there are none; prepare fix criteria and list only the selected finding_ids (the host derives remaining_ids). pass additionally requires a current independently verified AC/VC review bound to the same key; with one, pass and fix are both on the ballot even when reasons is empty, and without one the request with zero findings is refused before any model call. When pass is withheld on a non-empty ballot, ballot_notice.code says why: qg-review-incomplete means complete model_context.review first, qg-independent-review-required means obtain a current independent review binding. Notice reasons are diagnoses, never an available pass. reopen still requires basis_issue. Run independent review of the applicable criteria before asking.",
+		);
+	// dp-auto no longer asks the PM for a prepared basis. The generic prepared-
+	// material protocol stays whenever any other entry is on, and also when no
+	// entry is on (it is protocol, not an entry-specific material prompt).
+	const prepared = !auto || ASK_DECISION_DP_IDS.some((dp) => dp !== "dp-auto" && on(dp));
+	const examples = qg ? "For dp-QG use e.g. review_evidence or review_findings" : "";
+	lines.push(
+		[
+			prepared
+				? "Prepare material, a separately timestamped basis_catalog, and model_context. Summarize the goal, deviation, event and evidence in desc. Define acronyms in terminology. Define material codes in enum_meanings. Add named references with their text or an authorized file and inclusive line range."
+				: "",
+			auto
+				? "For dp-auto, write only question, background.task_goal, background.current_state, background.constraints and 2–5 handling_options with id/label/consequence. Omit preparation, basis_catalog, model_context, auto_comparison and window_excerpt. The host prepares the request and supplies the window excerpt. You can ask dp-auto to select a next step for new authority, more budget or a goal change, then use the applicable approval path before applying it. Use a distinct question for a new matter and keep the original draft_ref for revisions. An unavailable service or a draft still invalid after three total repair rounds returns decide-locally. After timeout or in-flight cancellation, reconcile the original request before sending again."
+				: "",
+			qg || on("dp-sign-key") ? "For dp-QG and dp-sign-key, list the current AC/VC results in review." : "",
+			prepared
+				? "Each item's material_refs is a non-empty array of existing field paths in this request's material, without the material. prefix, not repository file path:line."
+				: "",
+			examples === "" ? "" : `${examples}.`,
+			prepared ? "Put file locations in the evidence field values." : "",
+			prepared ? "Each item names its applicable choices." : "",
+			prepared
+				? "No preparation means this request is blocked; never invent evidence. An L0 note cannot substitute for pm_note."
+				: "",
+		]
+			.filter(Boolean)
+			.join(" "),
+	);
+	lines.push(
+		"task_before is an optional local Agent report of this task BEFORE the decision, never model material. Use source=agent-report, an ISO timestamp with timezone, and null for unrecorded progress; do not substitute current state for past state or invent observations.",
+		"Generated roleScope governs the entry. Only the current worker can ask dp-w-check-task; a worker is refused on PM entries and must report the block " +
+			"instead of asking.",
+		"After the selection: act only inside your existing authority, then call decision_receipt with the " +
+			"action you really performed (executed) and, when this round is handled, settled. Never receipt what " +
+			"did not happen; dp-sign-key uses the sign CLI (the sign-off writer is the CLI).",
+	);
+	lines.push(
+		on("dp-pm-steer")
+			? "Use replan_tasks apply directly for split, narrow and direct-exec within the PM's authority. Ask dp-pm-steer " +
+					"when steering advice is needed or before applying escalate, which requires a matching decision. A narrow that " +
+					"changes the confirmed goal goes to the user. Coordinate the live worker's write surface before direct-exec. " +
+					"For escalate, ask the user a concrete risk or authority question. Decisions alone never rewrite, terminate or split a task."
+			: "Use replan_tasks apply directly for split, narrow and direct-exec within the PM's authority. A narrow that changes the confirmed goal goes to the user. Coordinate the live worker's write surface before direct-exec. For escalate, ask the user a concrete risk or authority question. Decisions alone never rewrite, terminate or split a task.",
+	);
+	if (on("dp-sign-key"))
+		lines.push(
+			"dp-sign-key branches: finalize is decided AND signed by the same `mw decide sign` call - the tool writes the sign-off file itself, so never ask the PM for a second approval or a second model call; continue and user-confirm write no sign-off and end with the concrete gaps to advance or the concrete items to confirm.",
+		);
+	if (enabled.size === 0)
+		lines.push(
+			"No decision entry is enabled in this project (.mw/decide-points.json). Decide process questions locally " +
+				"inside your existing authority and record them in the key's records; ask the user only for new " +
+				"authority, budget or a goal change.",
+		);
+	return lines;
+}
 // ── Feedback: `mw decide lifecycle --stdin` (T02 writer, AC-014) ─────────────
 
 /** The closed action set of T02's `decision_lifecycle.EXECUTED_ACTIONS`. An
@@ -1160,6 +1408,8 @@ const MAX_CHILD_OUTPUT_BYTES = 1_048_576;
  * is force-resolved after a short grace so a tool call can never hang.
  */
 export function spawnWithTimeout(argv: string[], options: SpawnWithTimeoutOptions = {}): Promise<RawDecideResult> {
+	if (options.signal?.aborted)
+		return Promise.resolve({ status: null, stdout: "", stderr: "", timedOut: false, error: "aborted-before-spawn" });
 	const timeoutMs = options.timeoutMs ?? ASK_DECISION_TIMEOUT_MS;
 	return new Promise<RawDecideResult>((resolve) => {
 		let settled = false;
@@ -1406,6 +1656,11 @@ export interface AskDecisionInput {
 	initiatorRole?: DecisionInitiatorRole;
 	/** Business material of the selected active entry, verbatim. */
 	material?: Record<string, unknown>;
+	/** Host-derived tail of the latest PM assistant output (dp-auto only). */
+	windowExcerpt?: string;
+	/** Set only by the registering PM window for the minimal dp-auto path.
+	 * Never a tool parameter; keeps legacy prepared dp-auto results unchanged. */
+	minimalAuto?: boolean;
 	/** Local reference supplied by the host consuming a prepared follow-up. */
 	parentDecisionRef?: string;
 	preparation?: DecisionPreparation;
@@ -1495,6 +1750,16 @@ function unavailable(
 	if (extra.input_diagnostics) payload.input_diagnostics = extra.input_diagnostics;
 	if (extra.preparation_status) payload.preparation_status = extra.preparation_status;
 	if (extra.original_blocked_event_id) payload.original_blocked_event_id = extra.original_blocked_event_id;
+	const observation = extra.observation;
+	if (
+		dp === "dp-QG" &&
+		observation?.origin === "mw-decide-run" &&
+		observation.stage === "service-reply" &&
+		isRecord(observation.raw)
+	) {
+		const notice = parseQgBallotNotice(observation.raw.ballot_notice);
+		if (notice !== undefined) payload.ballot_notice = notice;
+	}
 	return {
 		payload,
 		text:
@@ -1504,7 +1769,7 @@ function unavailable(
 				: "") +
 			(extra.input_diagnostics ? `\n${formatInputDiagnostics(extra.input_diagnostics)}` : ""),
 		spawned,
-		...(extra.observation === undefined ? {} : { observation: extra.observation }),
+		...(observation === undefined ? {} : { observation }),
 	};
 }
 
@@ -1663,12 +1928,21 @@ async function runAskDecisionCore(input: AskDecisionInput): Promise<AskDecisionO
 		retryOf: input.retryOf,
 		taskBefore: input.taskBefore,
 	});
+	// Only the registering PM window opts into the minimal dp-auto adapter (via
+	// execute). A direct runAskDecision caller that omits preparation is still
+	// refused by the ordinary prepared-request contract.
+	const dpAutoMinimal = dp === "dp-auto" && input.minimalAuto === true;
+	// When execute already injected the adapted envelope, keep its exact bytes
+	// (including prepared_at) instead of deriving a second catalog.
+	const needsAdaptation = dpAutoMinimal && input.preparation === undefined;
+	const hostMaterial = needsAdaptation ? dpAutoHostMaterial(input.material, input.windowExcerpt) : input.material;
+	const hostPreparation = needsAdaptation ? dpAutoHostPreparation(hostMaterial) : input.preparation;
 	const prepared = prepareDecisionEnvelope(
 		dp,
-		input.material,
+		hostMaterial,
 		meta,
 		0,
-		input.preparation,
+		hostPreparation,
 		input.context,
 		input.parentDecisionRef,
 		input.runner === undefined && dp !== SIGN_KEY_ID,
@@ -1691,7 +1965,7 @@ async function runAskDecisionCore(input: AskDecisionInput): Promise<AskDecisionO
 			: { ...prepared.envelope, evidence_refs: input.evidenceRefs };
 	const outcome = await (dp === SIGN_KEY_ID
 		? runSignoffAskDecision(input, dp, envelope, started)
-		: runMaterialAskDecision(input, dp, envelope, started));
+		: runMaterialAskDecision(input, dp, envelope, started, dpAutoMinimal));
 	return withPmTypeFallback(input, outcome);
 }
 
@@ -1786,12 +2060,17 @@ async function callDecideChild(
 	if (raw.error !== undefined)
 		return {
 			ok: false,
-			outcome: unavailable("upstream-error", dp, true, {
-				observation: childFact("spawn-error", {
-					unavailable: "upstream-error",
-					raw_reason: raw.error,
-				}),
-			}),
+			outcome:
+				dp === "dp-auto" && raw.error === "aborted"
+					? unavailable("transport-unknown", dp, true, {
+							observation: childFact("child-abort", { unavailable: "transport-unknown", raw_reason: raw.error }),
+						})
+					: unavailable("upstream-error", dp, raw.error !== "aborted-before-spawn", {
+							observation: childFact("spawn-error", {
+								unavailable: "upstream-error",
+								raw_reason: raw.error,
+							}),
+						}),
 		};
 	const response = parseDecisionJson(raw.stdout);
 	if (raw.status !== 0 && response?.available !== false)
@@ -1890,6 +2169,7 @@ async function runMaterialAskDecision(
 	dp: string,
 	envelope: DecisionToolEnvelope,
 	started: number,
+	minimalAuto = false,
 ): Promise<AskDecisionOutcome> {
 	const { material, preparation, meta } = envelope;
 	const request: DecideRunRequest = {
@@ -1903,8 +2183,19 @@ async function runMaterialAskDecision(
 	};
 	const called = await callDecideChild(dp, request, input.runner ?? runDecideMw, input.signal);
 	if (!called.ok) {
-		if (called.outcome.observation?.stage === "child-timeout") {
+		if (
+			called.outcome.observation?.stage === "child-timeout" ||
+			(dp === "dp-auto" &&
+				!called.outcome.payload.available &&
+				(called.outcome.payload.unavailable === "timeout" ||
+					called.outcome.payload.unavailable === "transport-unknown"))
+		) {
 			called.outcome.unconfirmedAction = `${dp}:${meta.logical_id}`;
+			if (minimalAuto && !called.outcome.payload.available) {
+				const payload = { ...called.outcome.payload, transport: "unknown" as const };
+				called.outcome.payload = payload;
+				called.outcome.text = jsonText(payload);
+			}
 		}
 		return called.outcome;
 	}
@@ -1940,7 +2231,7 @@ async function runMaterialAskDecision(
 		return refused();
 	}
 	const latency = typeof response.latency_ms === "number" ? response.latency_ms : Date.now() - started;
-	const ballotNotice = parseQgBallotNotice(response.ballot_notice);
+	const ballotNotice = dp === "dp-QG" ? parseQgBallotNotice(response.ballot_notice) : undefined;
 	const payload: AskDecisionAvailable = {
 		available: true,
 		decision_id: decisionId,
@@ -1954,6 +2245,7 @@ async function runMaterialAskDecision(
 		latency_ms: latency,
 		selection,
 		basis,
+		...(dp === "dp-auto" && minimalAuto ? { decision_result: dpAutoDecisionResult(selection, basis, material) } : {}),
 		...(ballotNotice === undefined ? {} : { ballot_notice: ballotNotice }),
 	};
 	// The asker really received the selection => `consumed` is a fact, not a
@@ -2244,6 +2536,10 @@ export interface AskDecisionToolOptions {
 	/** Config-facts injection for isolated unit runs. Production omits this and
 	 * uses `readRealDecideConfigFacts` (existing real config readers). */
 	configReader?: DecideConfigReader;
+	/** Enabled entries for an isolated run (tests). Production omits this and reads
+	 * the live switches through `enabledDecisionPoints`; a run that injects a
+	 * runner without it keeps every entry (legacy test transport). */
+	enabledDps?: readonly string[];
 	/** Real trusted host stop/budget/authority facts (T06 connection point).
 	 * T04A never supplies or invents one; model text never enters host facts. */
 	hostFacts?: HostFacts;
@@ -2260,11 +2556,18 @@ export interface AskDecisionToolOptions {
  *  first-line legacy payload never gains a field. */
 export type AskDecisionToolDetails = AskDecisionPayload & {
 	blocked_event_id?: string;
+	reconciliation_status?: Record<string, unknown>;
 	gate_route?: ReturnType<typeof resolvePmGateRoute>;
 	decision_feedback?: DecisionFeedback;
 	matter_suppressed?: true;
 	submit_offer?: SubmitOfferMetadata;
-	next?: { owner: DecisionInitiatorRole; action: "reconcile-action"; action_ref: string; done_when: string };
+	next?: {
+		owner: DecisionInitiatorRole;
+		action: "reconcile-action";
+		action_ref: string;
+		draft_ref?: string;
+		done_when: string;
+	};
 };
 
 export interface AskDecisionToolHandle {
@@ -2607,7 +2910,10 @@ const PM_RECEIPT_PARAMETERS = Type.Object(
 			}),
 		),
 		check_only: Type.Optional(
-			Type.Boolean({ description: "Set to true to check the original event without writing" }),
+			Type.Unknown({
+				description:
+					'Set to true to check the original event without writing. The words "true"/"false" are normalized; other values are refused with field=check_only.',
+			}),
 		),
 	},
 	{ additionalProperties: true },
@@ -2844,6 +3150,9 @@ export function registerAskDecisionTool(pi: ExtensionAPI, options: AskDecisionTo
 						owner: initiatorRole,
 						action: "reconcile-action",
 						action_ref: outcome.unconfirmedAction,
+						...(typeof outcome.reconciliationStatus?.draft_ref === "string"
+							? { draft_ref: outcome.reconciliationStatus.draft_ref }
+							: {}),
 						done_when: "Look up the original decision or signed result before requesting another action.",
 					}
 				: undefined;
@@ -2853,6 +3162,7 @@ export function registerAskDecisionTool(pi: ExtensionAPI, options: AskDecisionTo
 			...(offer === undefined ? {} : { submit_offer: offer }),
 			...(blockedEventId === undefined ? {} : { blocked_event_id: blockedEventId }),
 			...(next === undefined ? {} : { next }),
+			...(outcome.reconciliationStatus === undefined ? {} : { reconciliation_status: outcome.reconciliationStatus }),
 		};
 		const firstLine = jsonText(outcome.payload);
 		const suffix = outcome.text.startsWith(firstLine) ? outcome.text.slice(firstLine.length) : "";
@@ -2864,8 +3174,16 @@ export function registerAskDecisionTool(pi: ExtensionAPI, options: AskDecisionTo
 		// frozen first-line payload. Absent when no handle was shared in.
 		const offerLine = offer === undefined ? "" : `\n${jsonText({ submit_offer: offer })}`;
 		const nextLine = next === undefined ? "" : `\n${jsonText({ next })}`;
+		const reconciliation = details.reconciliation_status;
+		const reconciliationLine =
+			reconciliation === undefined ? "" : `\n${jsonText({ reconciliation_status: reconciliation })}`;
 		return {
-			content: [{ type: "text", text: `${firstLine}${feedbackLine}${offerLine}${nextLine}${next ? "" : suffix}` }],
+			content: [
+				{
+					type: "text",
+					text: `${firstLine}${feedbackLine}${offerLine}${nextLine}${reconciliationLine}${next ? "" : suffix}`,
+				},
+			],
 			details,
 		};
 	}
@@ -2882,6 +3200,7 @@ export function registerAskDecisionTool(pi: ExtensionAPI, options: AskDecisionTo
 		feedback: DecisionFeedback | undefined,
 		params: {
 			dp: string;
+			minimalAuto?: boolean;
 			material?: Record<string, unknown>;
 			preparation?: DecisionPreparation;
 			context?: Record<string, unknown>;
@@ -2948,6 +3267,7 @@ export function registerAskDecisionTool(pi: ExtensionAPI, options: AskDecisionTo
 	function hostContextFor(
 		params: {
 			dp: string;
+			minimalAuto?: boolean;
 			question?: string;
 			note?: string;
 			material?: unknown;
@@ -2975,6 +3295,8 @@ export function registerAskDecisionTool(pi: ExtensionAPI, options: AskDecisionTo
 		// A live PM claim grants access to the key. The matter survives that
 		// claim, while a worker's matter remains bound to its individual run.
 		const pmMatter = verifiedPmOwner !== undefined && key !== undefined;
+		// A fresh transcript tail is an observation about the same question.
+		const material = params.minimalAuto ? matterIdentityParts(params.material, ["window_excerpt"]) : params.material;
 		return {
 			binding,
 			host: { ...(options.hostFacts ?? {}), binding },
@@ -2989,7 +3311,7 @@ export function registerAskDecisionTool(pi: ExtensionAPI, options: AskDecisionTo
 				dp: params.dp,
 				question: params.question ?? null,
 				note: params.note ?? null,
-				material: params.material ?? null,
+				material: material ?? null,
 				...(params.evidence_refs === undefined ? {} : { evidence_refs: params.evidence_refs }),
 				preparation: matterIdentityParts(params.preparation, ["prepared_at"]) ?? null,
 				context: params.context ?? null,
@@ -3001,6 +3323,14 @@ export function registerAskDecisionTool(pi: ExtensionAPI, options: AskDecisionTo
 		};
 	}
 
+	// Prompt lines follow the live switches in production: an entry that is off is
+	// never suggested to the PM. A worker window keeps every line (its local
+	// reachability path does not depend on the transport); an isolated run keeps
+	// the closed registry unless it names `enabledDps`.
+	const livePrompt = initiatorRole === "pm" && options.enabledDps === undefined && !isolatedChild;
+	const promptDps = new Set(
+		initiatorRole === "pm" ? (options.enabledDps ?? ASK_DECISION_DP_IDS) : ASK_DECISION_DP_IDS,
+	);
 	// One turn = one per-dp TRACE count window. It deliberately does NOT reset
 	// `matterOutcomes`: the matter identity outlives turns and triggers.
 	pi.on("turn_start", () => counter.reset());
@@ -3017,7 +3347,7 @@ export function registerAskDecisionTool(pi: ExtensionAPI, options: AskDecisionTo
 		description:
 			"Ask the external decision service for a human-style ruling on a gated decision point. " +
 			"Returns ONE line of JSON: {available, decision_id, mode, acted, answers, confidence_source, latency_ms}" +
-			" plus ballot_notice when dp-QG withheld pass for an incomplete review or a missing independent binding" +
+			" plus ballot_notice when dp-QG withheld pass for an incomplete review or a missing independent binding, including on failed replies" +
 			", plus {selection, feedback} on the prepared material path. A direct PM dp-gate-approve lookup returns gate_route only and never issues a decision. Every decision attempt carries decision_feedback " +
 			"(frozen T01 classification with origin/stage/raw_reason/category/effect_state/stop_scope/gaps). " +
 			"For dp-w-type, action=pm-select-type transfers type selection to the owning PM using the original card and prepared basis; continue through dispatch_worker. " +
@@ -3033,55 +3363,15 @@ export function registerAskDecisionTool(pi: ExtensionAPI, options: AskDecisionTo
 			"ask_decision(dp, trigger, material?, question?, note?) — ask the decision service before a gated action; " +
 			"gate_route gives local applicability and the next step; action=pm-select-type means PM chooses the dispatch type; a draft_ref continues material preparation; otherwise available=false blocks that matter only " +
 			"(decision_feedback carries the concrete facts), never the whole PM.",
-		promptGuidelines: [
-			"Include evidence_refs in new decisions. Use [] for inline evidence, or cite the relevant inclusive lines of existing files. Leave planned outputs in the task text. Use input_diagnostics to fix all reported candidate and terminology gaps together.",
-			"Call ask_decision ONLY with a dp id from the enum and the trigger_id from your task context " +
-				"(<task_key>, <task_key>#ckpt<N>, or the existing framework gate ID for a gate lookup); never invent a dp id, trigger or question id.",
-			PM_TYPE_FALLBACK_DIRECTIVE,
-			PM_GATE_ROUTING_RULE,
-			'Follow the single next action when present. A paused material repair belongs only to its original matter. For decision failures without a recovery action, draft_ref or action=pm-select-type, available=false closes THIS gated attempt only: report "blocked on decision <dp>" and the concrete ' +
-				"decision_feedback gap, do not wait for a human as a general rule, and do not resend the same matter (a repeat returns matter_suppressed=true with zero DP traffic). " +
-				"Two service failures never terminate the whole PM: continue other ready, independently legal tools within the existing claim/role/write-face.",
-			"unavailable=input-incomplete reports material_issues for invalid material, including UTF-8 byte counts and declared limits; " +
-				"missing_fields lists absent material fields or preparation/metadata problems, never a supplied invalid material value. " +
-				"MATERIAL_REFS_DIAGNOSIS explains invalid references and lists allowed_fields in this request's material; " +
-				"when a draft_ref is returned, continue with its field corrections; " +
-				"a missing field is never filled by inference. EXCEPT a claim_diagnosis refusal (a claim/key-binding " +
-				"failure): meta.key is NOT a material field to add — never supplement material, retry, preempt or " +
-				're-claim; report "blocked on decision <dp>" and stop, since available=false is terminal for this round.',
-			"note is an L0/L1 summary (<=600 bytes): no credentials, no user quotes, no absolute paths, no code.",
-			"mode=suggest only archives an advisory row; acted is the service's verdict and never your own " +
-				"inference from the mode.",
-			"Submit once to prepare and request a ruling. Set preview=true only to inspect without sending. For repairs reuse draft_ref with changes containing repair_id and value. Omit unchanged material. A review conflict concerns that field only.",
-			"Use the existing tool for the stated recovery action and check its result. When a matter is paused, take another ready action that is already authorized, if available.",
-			...Object.values(DECISION_MATERIAL_PROMPTS),
-			"For dp-QG prepare both pass and fix criteria from the current review; model_context.reasons does not decide whether fix is on the ballot. Put current unresolved findings in model_context.reasons and use reasons: {} when there are none; prepare fix criteria and list only the selected finding_ids (the host derives remaining_ids). pass additionally requires a current independently verified AC/VC review bound to the same key; with one, pass and fix are both on the ballot even when reasons is empty, and without one the request with zero findings is refused before any model call. When pass is withheld on a non-empty ballot, ballot_notice.code says why: qg-review-incomplete means complete model_context.review first, qg-independent-review-required means obtain a current independent review binding. Notice reasons are diagnoses, never an available pass. reopen still requires basis_issue. Run independent review of the applicable criteria before asking.",
-			"Prepare material, a separately timestamped basis_catalog, and model_context. Summarize the goal, deviation, event and evidence in desc. Define acronyms in terminology. " +
-				"Define material codes in enum_meanings. Add named references with their text or an authorized file and inclusive line range. " +
-				"For dp-QG and dp-sign-key, list the current AC/VC results in review. " +
-				"For dp-auto, state the existing allowance in background.constraints (for example, remaining 300 seconds), provide the budget and reserve, " +
-				"a sourced priority, forward-only steps ending with null, and criterion and reversal evidence for every candidate pair. " +
-				"Each item's material_refs is a non-empty array of existing field paths in this request's material, " +
-				"without the material. prefix, not repository file path:line. For dp-auto use e.g. background.current_state; " +
-				"for dp-QG use e.g. review_evidence or review_findings. Put file locations in the evidence field values. " +
-				"Each item names its applicable choices. No preparation means this request is blocked; never invent evidence. An L0 note cannot substitute for pm_note.",
-			"task_before is an optional local Agent report of this task BEFORE the decision, never model material. Use source=agent-report, an ISO timestamp with timezone, and null for unrecorded progress; do not substitute current state for past state or invent observations.",
-			"Generated roleScope governs the entry. Only the current worker can ask dp-w-check-task; a worker is refused on PM entries and must report the block " +
-				"instead of asking.",
-			"After the selection: act only inside your existing authority, then call decision_receipt with the " +
-				"action you really performed (executed) and, when this round is handled, settled. Never receipt what " +
-				"did not happen; dp-sign-key uses the sign CLI (the sign-off writer is the CLI).",
-			"Use replan_tasks apply directly for split, narrow and direct-exec within the PM's authority. Ask dp-pm-steer " +
-				"when steering advice is needed or before applying escalate, which requires a matching decision. A narrow that " +
-				"changes the confirmed goal goes to the user. Coordinate the live worker's write surface before direct-exec. " +
-				"For escalate, ask the user a concrete risk or authority question. Decisions alone never rewrite, terminate or split a task.",
-			"dp-sign-key branches: finalize is decided AND signed by the same `mw decide sign` call - the tool writes the sign-off file itself, so never ask the PM for a second approval or a second model call; continue and user-confirm write no sign-off and end with the concrete gaps to advance or the concrete items to confirm.",
-		],
+		promptGuidelines: livePrompt ? undefined : askDecisionGuidelines(promptDps),
 		parameters: ASK_DECISION_PARAMETERS,
 		// Sequential: an ask changes gate state, so it must not race the tools
 		// it authorizes (design Q1 §1.1).
 		executionMode: "sequential",
-		execute: async (_toolCallId, params, signal) => {
+		execute: async (_toolCallId, params, signal, _onUpdate, ctx) => {
+			const windowExcerpt = params.dp === "dp-auto" ? hostWindowExcerpt(ctx) : undefined;
+			let minimalAuto =
+				params.dp === "dp-auto" && params.draft_ref === undefined && params.preparation === undefined;
 			// Local preflight refusals never run a child, but they are still real
 			// public results: classify them with a real (possibly unbound) host
 			// context so no result lacks frozen feedback.
@@ -3106,6 +3396,31 @@ export function registerAskDecisionTool(pi: ExtensionAPI, options: AskDecisionTo
 						...(claimReason === undefined ? {} : { claim_reason: claimReason }),
 					},
 				});
+			if (params.dp === "dp-auto") {
+				// A PM cannot forge the window observation: it is host-derived only.
+				if (isRecord(params.material) && Object.hasOwn(params.material, "window_excerpt")) {
+					const refused = refusedWithFeedback(
+						refusalOutcome("input-incomplete", params.dp, ["window_excerpt"], undefined, [
+							{ field: "window_excerpt", rule: "host-only observation; omit it", code: "unknown-field" },
+						]),
+						hostContextFor(params, undefined, workerTaskKey),
+						"parameter-check",
+					);
+					return publicResult(params.dp, refused);
+				}
+				// First call / preview: adapt the minimal PM material to the existing
+				// prepared-request protocol. A draft_ref continuation keeps the bound
+				// book from Python and must not gain new material/preparation keys.
+				if (params.draft_ref === undefined && minimalAuto) {
+					const material = dpAutoHostMaterial(params.material, windowExcerpt);
+					const preparation = params.preparation ?? dpAutoHostPreparation(material);
+					params = {
+						...params,
+						material,
+						...(preparation === undefined ? {} : { preparation }),
+					} as typeof params;
+				}
+			}
 			if (Object.hasOwn(params, "parentDecisionRef") || Object.hasOwn(params, "parent_decision_ref")) {
 				const refused = refusedWithFeedback(
 					refusalOutcome("input-incomplete", params.dp, ["parent_decision_ref"]),
@@ -3200,11 +3515,12 @@ export function registerAskDecisionTool(pi: ExtensionAPI, options: AskDecisionTo
 									meta,
 									trigger,
 									repair_loop: true,
+									...(minimalAuto && fields.draft_ref === undefined ? { minimal_auto: true } : {}),
 									host_stage_ref: stage?.scopeRef,
 									...fields,
 								}),
 								timeoutMs: options.timeoutMs ?? ASK_DECISION_TIMEOUT_MS,
-								signal,
+								signal: holdAction === undefined ? signal : undefined,
 							},
 						);
 						const reply = parseDecisionJson(raw.stdout);
@@ -3224,14 +3540,17 @@ export function registerAskDecisionTool(pi: ExtensionAPI, options: AskDecisionTo
 							},
 				);
 				const { book, book_digest, ...info } = reply;
-				if (!draft_ref || !isRecord(book) || info.status === "review" || info.status === "paused") return info;
+				if (dp === "dp-auto" && draft_ref && info.minimal_auto === true) minimalAuto = true;
+				const bookRef =
+					draft_ref ?? (minimalAuto && typeof info.recorded_action === "string" ? info.draft_ref : undefined);
+				if (!bookRef || !isRecord(book) || info.status === "review" || info.status === "paused") return info;
 				const candidate: unknown = {
 					...book,
 					dp,
 					trigger,
 					key: bound.key,
 					...(params.task_key === undefined ? {} : { task_key: params.task_key }),
-					draft_ref,
+					draft_ref: bookRef,
 					...(params.preview === undefined ? {} : { preview: params.preview }),
 				};
 				let issues: { field: string }[];
@@ -3248,7 +3567,7 @@ export function registerAskDecisionTool(pi: ExtensionAPI, options: AskDecisionTo
 					}));
 				}
 				if (!issues.length) return info;
-				const checked = await request({ draft_ref, book_digest, local_issues: issues });
+				const checked = await request({ draft_ref: bookRef, book_digest, local_issues: issues });
 				const { book: _book, book_digest: _digest, ...diagnostics } = checked;
 				return diagnostics;
 			};
@@ -3256,6 +3575,12 @@ export function registerAskDecisionTool(pi: ExtensionAPI, options: AskDecisionTo
 				content: [{ type: "text" as const, text: jsonText(preparation) }],
 				details: { preparation },
 			});
+			const repairLimitResult = (info: Record<string, unknown>) =>
+				draftResult({
+					...dpAutoLocalResult("repair-limit"),
+					draft_ref: info.draft_ref,
+					repair_rounds: info.repair_rounds,
+				});
 			if (
 				((params.changes || params.recovery_approval) && !params.draft_ref) ||
 				(params.draft_ref &&
@@ -3282,13 +3607,11 @@ export function registerAskDecisionTool(pi: ExtensionAPI, options: AskDecisionTo
 			const stop =
 				currentTrustedStop() ??
 				facts?.stop_signals?.find((s) => s.kind === "worker-deadline" || s.kind === "key-budget");
-			const budget = facts?.budget_facts?.[0];
-			if (
-				!params.preview &&
-				(stop || facts?.authority_gap || budget) &&
-				(params.draft_ref || !currentTrustedStop())
-			) {
-				const authority = facts?.authority_gap;
+			// dp-auto can advise on an authority or task-budget gap. The service
+			// budget and explicit stop signals still govern whether advice can run.
+			const authority = params.dp === "dp-auto" ? undefined : facts?.authority_gap;
+			const budget = facts?.budget_facts?.find((fact) => params.dp !== "dp-auto" || fact.scope === "service");
+			if (!params.preview && (stop || authority || budget) && (params.draft_ref || !currentTrustedStop())) {
 				return draftResult({
 					status: "not-authorized",
 					transport: "not-sent",
@@ -3311,7 +3634,7 @@ export function registerAskDecisionTool(pi: ExtensionAPI, options: AskDecisionTo
 				!params.preview &&
 				!stop &&
 				!budget &&
-				!facts?.authority_gap &&
+				!authority &&
 				facts?.effect_unknown &&
 				(!facts.binding.key || facts.binding.key === bound.key) &&
 				(!facts.binding.task_key || facts.binding.task_key === requestedTask)
@@ -3345,11 +3668,13 @@ export function registerAskDecisionTool(pi: ExtensionAPI, options: AskDecisionTo
 				params.draft_ref ||
 				existingRepair?.status === "needs-repair" ||
 				existingRepair?.status === "paused" ||
+				(params.dp === "dp-auto" && existingRepair?.status === "review") ||
 				existingRepair?.status === "effect-unknown" ||
 				existingRepair?.status === "recorded" ||
 				(existingRepair?.status === "ready" && existingRepair.matches === true)
 			) {
 				const info = await inspectDraft();
+				if (params.dp === "dp-auto" && info.status === "paused") return repairLimitResult(info);
 				if (params.preview) {
 					const hints = params.material
 						? {
@@ -3371,7 +3696,7 @@ export function registerAskDecisionTool(pi: ExtensionAPI, options: AskDecisionTo
 				}
 				if (typeof info.source_revision === "string") draftSourceRevision = info.source_revision;
 			}
-			const baseHostContext = hostContextFor(params, bound.key, requestedTask, bound.owner);
+			const baseHostContext = hostContextFor({ ...params, minimalAuto }, bound.key, requestedTask, bound.owner);
 			if (initiatorRole === "pm" && params.dp === "dp-gate-approve" && currentTrustedStop() === undefined) {
 				const details = {
 					available: false as const,
@@ -3414,7 +3739,8 @@ export function registerAskDecisionTool(pi: ExtensionAPI, options: AskDecisionTo
 			if (cached?.details.next?.action_ref === recordedAction && recordedAction !== undefined) {
 				matterOutcomes.delete(baseMatterRef);
 			}
-			if (cached !== undefined && cached.configSignature !== configSignature) {
+			const pendingAuto = params.dp === "dp-auto" && cached?.details.next?.action === "reconcile-action";
+			if (cached !== undefined && !pendingAuto && cached.configSignature !== configSignature) {
 				// A REAL config/policy change is a new fact: never keep returning
 				// an old disabled verdict. Only the readers can reach this branch.
 				// A current trusted stop is NOT allowed to turn this invalidation
@@ -3505,7 +3831,7 @@ export function registerAskDecisionTool(pi: ExtensionAPI, options: AskDecisionTo
 						: buildOffer(
 								replay.payload,
 								feedback,
-								params,
+								{ ...params, minimalAuto },
 								hostContext,
 								bound.key,
 								requestedTask,
@@ -3513,6 +3839,9 @@ export function registerAskDecisionTool(pi: ExtensionAPI, options: AskDecisionTo
 							);
 				const offerLine = offer === undefined ? "" : `\n${jsonText({ submit_offer: offer })}`;
 				const nextLine = replay.details.next === undefined ? "" : `\n${jsonText({ next: replay.details.next })}`;
+				const reconciliation = replay.details.reconciliation_status;
+				const reconciliationLine =
+					reconciliation === undefined ? "" : `\n${jsonText({ reconciliation_status: reconciliation })}`;
 				const blockedEventId = recordBlockedAttempt(params.dp, replayPayload, feedback, replay.observation);
 				const replayDetails: AskDecisionToolDetails = {
 					...replay.details,
@@ -3533,7 +3862,7 @@ export function registerAskDecisionTool(pi: ExtensionAPI, options: AskDecisionTo
 					content: [
 						{
 							type: "text",
-							text: `${jsonText(replayPayload)}${feedbackLine}${offerLine}${nextLine}${nextLine ? "" : replay.directiveSuffix}`,
+							text: `${jsonText(replayPayload)}${feedbackLine}${offerLine}${nextLine}${reconciliationLine}${nextLine ? "" : replay.directiveSuffix}`,
 						},
 					],
 					details: replayDetails,
@@ -3585,6 +3914,8 @@ export function registerAskDecisionTool(pi: ExtensionAPI, options: AskDecisionTo
 				note: params.note,
 				material: params.material,
 				preparation: params.preparation,
+				windowExcerpt,
+				minimalAuto,
 				evidenceRefs: params.evidence_refs,
 				context: params.context,
 				key: bound.key,
@@ -3603,7 +3934,27 @@ export function registerAskDecisionTool(pi: ExtensionAPI, options: AskDecisionTo
 			const childRaw = isRecord(outcome.observation?.raw) ? outcome.observation.raw : undefined;
 			if (outcome.unconfirmedAction && !options.runner && !options.signRunner) {
 				const held = await inspectDraft(false, outcome.unconfirmedAction);
-				if (held.status === "unavailable") outcome.text += `\n${jsonText({ reconciliation_status: held })}`;
+				outcome.reconciliationStatus = held;
+			}
+			if (
+				minimalAuto &&
+				!outcome.payload.available &&
+				outcome.unconfirmedAction === undefined &&
+				outcome.payload.unavailable !== "input-incomplete" &&
+				outcome.payload.unavailable !== "input-oversize" &&
+				outcome.payload.unavailable !== "budget-exhausted"
+			) {
+				const attempts = childRaw?.transport_attempts;
+				const transport =
+					!outcome.spawned || attempts === 0
+						? "not-sent"
+						: (typeof attempts === "number" && attempts > 0) || childRaw?.model_called === true
+							? "sent"
+							: childRaw?.model_called === false || childRaw?.attempts === 0
+								? "not-sent"
+								: "unknown";
+				const payload = { ...outcome.payload, ...dpAutoLocalResult(outcome.payload.unavailable, transport) };
+				outcome = { ...outcome, payload, text: jsonText(payload) };
 			}
 			if (
 				!outcome.payload.available &&
@@ -3617,6 +3968,7 @@ export function registerAskDecisionTool(pi: ExtensionAPI, options: AskDecisionTo
 					outcome.payload.input_diagnostics?.transport === "not-sent")
 			) {
 				const info = await inspectDraft();
+				if (params.dp === "dp-auto" && info.status === "paused") return repairLimitResult(info);
 				if (preparedSnapshot && info.status === "ready" && info.snapshot === preparedSnapshot) {
 					return draftResult({
 						...info,
@@ -3672,7 +4024,7 @@ export function registerAskDecisionTool(pi: ExtensionAPI, options: AskDecisionTo
 					: buildOffer(
 							outcome.payload,
 							outcome.decision_feedback,
-							params,
+							{ ...params, minimalAuto },
 							hostContext,
 							bound.key,
 							requestedTask,
@@ -3751,10 +4103,14 @@ export function registerAskDecisionTool(pi: ExtensionAPI, options: AskDecisionTo
 	});
 
 	// Append after the worker recomputes its active set, without changing its allowlist.
-	pi.on("before_agent_start", () => {
+	pi.on("before_agent_start", (event) => {
 		const active = pi.getActiveTools();
 		const missing = [ASK_DECISION_TOOL, DECISION_RECEIPT_TOOL].filter((name) => !active.includes(name));
 		if (missing.length > 0) pi.setActiveTools([...active, ...missing]);
+		if (livePrompt) {
+			const guidelines = askDecisionGuidelines(enabledDecisionPoints(projectDir)).map((line) => `- ${line}`);
+			return { systemPrompt: `${event.systemPrompt}\n\nDecision tool guidelines\n${guidelines.join("\n")}` };
+		}
 	});
 
 	// consumed is automatic; executed/settled record only subsequent real actions.
@@ -3773,6 +4129,7 @@ export function registerAskDecisionTool(pi: ExtensionAPI, options: AskDecisionTo
 			parameters: PM_RECEIPT_PARAMETERS,
 			executionMode: "sequential",
 			execute: async (_toolCallId, params, signal) => {
+				// The writer normalizes check_only and counts invalid values against the bound event.
 				const binding = boundKey(undefined);
 				const identity = {
 					decision_id: typeof params.decision_id === "string" ? params.decision_id : null,

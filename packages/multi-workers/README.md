@@ -918,7 +918,7 @@ triage: ERROR — <配置错误串>
 
 决策服务之上是**决策替换**：框架里 24 个「会等人」的决策点（dp）各在注册表登记一次，由一个项目级
 授权表 `.mw/decide-points.json` 决定哪些点由决策服务直接给答案/执行、哪些照旧上抛人。**配置表是唯一
-授权权威**（P2 默认开、P1/P0 默认关），人用指令或直接改文件开/关单个 dp，**下一次决策即生效**——
+授权权威**（所有入口默认关，只有表里显式 `enabled: true` 的入口才开），人用指令或直接改文件开/关单个 dp，**下一次决策即生效**——
 无需重启；关掉即回原路径（零 spawn、关闭态字节同构）。失效安全：未开启 / 不可用 / 低置信 / 输入缺失
 一律上抛人，**没有默认动作**。
 
@@ -928,7 +928,7 @@ triage: ERROR — <配置错误串>
 | 指令 | `mw decide dp list/show/on/off/set/refresh/check/apply/export/verify`（`export [--json|--write]` 把注册表导出成 `decide_registry.json`，每个 point 自带 `wired`/`trigger`/`adopted_at`/`wiring_note` 且 `required_state_fields` 带 `{name,type,description}`，重生成保留手写 wiring；`verify [--json|--live|--dp ID]` 离线把每个 dp 的最小合法 state 跑过 `decide` + 线上 body 形状检查，`--live` 打真 jev-latest，任一 dp 不可用 exit 1）（`on <P0>` 必须带 `--i-understand-p0`，否则 exit 2 且不写文件） |
 | 档案 | `.agenticdoc/_autopilot/decisions.jsonl`：`decide`/`override`/`settle`/`authority-change` 四类行 + `prev_sha` 哈希链，单写者 append-only，`decision_id` 幂等 |
 | 报告 | `mw decide report --key <key> --write`：phase 末由 `advance_phase` 自动生成 `evidence/review/decision-review-<phase>-*.md`；`N<5` 强制「数据不足，不结论」，机器只给 `suggest:` 不给动作 |
-| 收尾签收 | `mw decide sign --project .agenticdoc/<key>` 触发签收：结论由决策模型（`dp25-signoff-conclusion`）给出，命令生成 `<key>/evidence/review/sign-final.md`（机器行 `counted_rows`/`rows_sha256` 由命令算）+ 一条 `authority-change` 档案行。done 门禁无条件校验签收内容；`.mw/decide.json` 的 `signoff: disable` 或该 key 档案无 `kind=decide` 行 → 无需签收（见下） |
+| 收尾签收 | `mw decide sign <key> --project . --stdin --json` 使用已显式启用的 `dp-sign-key`。`finalize` 通过当前独立质量复核后写入 `evidence/review/sign-final.md`。 |
 
 #### per-dp 策略旋钮（`min_confidence` / `max_questions` / `timeout_s`）
 
@@ -954,68 +954,15 @@ triage: ERROR — <配置错误串>
 - 这三键目前是**只读表内容**：`mw decide dp set` 仍只接受 `tier/enabled/mode/note`（未知键照旧 exit 2），
   需要时直接编辑 `.mw/decide-points.json`（下一次决策即生效）。
 
-#### `mw decide sign`（签收 = 决策摘要 + 机器行，结论由决策模型给）
+#### `mw decide sign`（签收）
 
-签收不再由人给结论：命令先算出本 key 的决策事实，再由 `dp25-signoff-conclusion` 决定
-`continue|narrow|revoke`。命令没有结论参数。
+模型签收使用 `dp-sign-key`。在 `.mw/decide-points.json` 为该行显式设置 `enabled: true`，并开启决策传输。PM 提交交付目标、实际完成情况、已验证和未验证证据、未完成影响，以及当前的准备依据。
 
 ```bash
-python mw.py decide sign --project .agenticdoc/<key>                        # 决策模型签收（或无需签收）
-python mw.py decide sign --project .agenticdoc/<key> --dry-run --json       # 只读预判：三个 verdict，零写入
-python mw.py decide sign --project .agenticdoc/<key> --reason 'closing EXECUTE'
-python mw.py decide sign --project .agenticdoc/<key> --disable            # 显式关掉签收（写 .mw/decide.json）
+mw decide sign <key> --project . --stdin --json < sign-envelope.json
 ```
 
-- 摘要含：`counted_rows`（本 key 的 `kind=decide` 行数）、`n_available` / `n_acted` / `n_escalated`、
-  `engines`（`transport/model/confidence_source` 三元组计数）、按 dp 的计数、`escalated_reason` 分布、
-  已开 P0、`rows_sha256`（被计数行的规范 JSON 哈希，档案一改就变），以及三个结论各自的 `{ok, problems}`。
-- 结论只来自 `dp25-signoff-conclusion`（jev）：`continue` 要求 `N>=1`、档案哈希链完整、且**每一行**都是
-  真 jev（`timi-decisions` / `jev-latest` / `api`）；`narrow` / `revoke` 是减权，只要求链完整（`N=0` 也允许）。
-  `N=0` 还要 `continue` 时必须显式 `--allow-empty`，文件里落 `allow_empty: true` 与 `counted_rows: 0`。
-- **决策模型不可用就不写文件**（传输关 / dp 关 / 低置信 / 超时 / 不可达）：exit 0，打印
-  `decision model unavailable (<reason>); sign-off not required`。done 门禁此后仍报 MISSING（签收文件不存在），
-  重跑一次即可，不需要人。
-- 校验不过 → stderr 逐条原因、exit 2、**不写文件**。写入成功后追加一条 `kind=authority-change`
-  档案行（`by=signoff:<conclusion>`、`change=signoff`、`conclusion=<x>`；`by` 沿用档案层冻结词表），
-  文件落 `signed_via: auto-decide`（写面词表只有这一个值）。
-- 固定落 `<key>/evidence/review/sign-final.md`（父目录自动创建，`conclusion:` 列 0 单行），并写出
-  `promote:` / `demote:` / `p0-open:` 三行，所以同一份文件仍可直接给 `mw decide dp apply` 消费。
-- **零 `kind=decide` 行 → 无需签收**：done 门禁跳过（不要求 `sign-final.md`）。此情形下 `continue` 被
-  `N=0` 拒（必须显式 `--allow-empty`），只有 `narrow` / `revoke` 能过（减权只需链完整）；
-  `--dry-run --json` 可直接看到 `counted_rows: 0` 与三个 verdict。
-- `--dry-run --json` 永不写入、也不调决策模型，输出
-  `{"conclusion": null, "ok": null, "problems": [], "facts": {...}, "path": null, "verdicts": {"continue": {"ok": true, "problems": []}, "narrow": {...}, "revoke": {...}}}`；
-  窗口与脚本用 `verdicts` 预判。其它 `--json` 输出 `{conclusion, ok, problems, facts, path, verdicts}`
-  （失败时 `path=null`）。
-- `mw decide sign` 不再按 agent 会话拒绝：结论由决策模型给，任何调用方都给不出（`mw decide dp apply`
-  的会话守卫照旧，它是独立的授权变更动作）。
-
-**pi 窗口入口：窗口只触发签收，不产生结论。** `/mw decide show` 与
-`/mw decide sign [--allow-empty] [--key <k>]`。
-
-```text
-/mw decide show                                  # 只跑 preview（mw decide sign --dry-run --json），不写任何文件
-/mw decide sign --key my-key                     # 写面：mw decide sign --key <k> --json
-```
-
-- `show` 渲染 `counted_rows/available/acted/escalated`、`engines:` 直方图、三个 verdict、
-  `rows_sha256` 前 12 位与 `p0-open`；`--dry-run` preview 零写入、零决策模型调用。
-- `sign` 只有一个写面：`mw decide sign --key <k> --json`。没有结论参数（调用方没有结论可给）、不弹确认框、
-  不要求 `ctx.hasUI`（headless / `-p` / rpc 走同一条路径）；回显解析真实 `signed_via: auto-decide` 与
-  `conclusion:`，不猜结论。`--reason` 是 CLI 面，窗口不转发；项目 `signoff: disable` 仍生效（只打印预览）。
-- key 取 `--key` > 当前窗口 watch 的 key > usage 报错（不猜）。
-
-**done 门禁的 `decision_signoff` 检查（无条件执行）**：适用性由检查函数判断——`.mw/decide.json` 的
-`signoff: disable` 或该 key 档案没有一条 `kind=decide` 行 → 跳过（无需签收；档案读不出则 fail-loud）。
-否则校验 ①`sign-final.md` 存在 ②`conclusion:` 可解析 ③`counted_rows:` / `rows_sha256:` 存在
-④用 `decide_signoff.collect` 重算并比对 sha（签名后档案被追加/篡改即失败）⑤`continue` 再跑
-`verdict()`（N>=1 + 全部真 jev + 链完整）。「文件存在 + `conclusion:` 行」已并入这一条规则：原先
-`decision-scope.md` 开关与另外两条无条件签收规则已删除，`decision-scope.md` 不再被读取。
-
-当前只有 **dp1（派发前分诊，`mode=auto` 时写 `decision:` 头行）/ dp2（checkpoint 只允许收窄）/ dp3
-（worker 澄清自答）** 有真实调用点，其余 21 项仅注册（开启不改变任何行为）。完整说明（24 项一览与
-档位、配置表 8 层降级与热生效、`mode` 语义、档案字段与读法、报告与签收流程、失败与回退阶梯）：
-[`docs/decision-substitution.md`](../../docs/decision-substitution.md)。
+`finalize` 要求当前 AC/VC 独立质量复核和有效证据，成功写入该 key 的 `evidence/review/sign-final.md`。`continue` 或 `user-confirm` 返回后续动作。已有合规签收材料时，也可以通过 [正式签收入口](docs/codex-pm.md#2-codex-直接执行和验证) 提交 PM 证据或人工签收。Done 门禁按当前验收与独立评审状态核验签收文件。
 
 ### 派 decide_prepare worker 写决策本（`type: decide_prepare`）
 

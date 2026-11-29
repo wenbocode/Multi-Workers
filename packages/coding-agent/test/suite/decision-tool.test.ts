@@ -772,7 +772,7 @@ describe("ask_decision anti-retry breaker", () => {
 // ── 9. PM receipt schema (persistent PM branch) ─────────────────────────────
 
 describe("decision_receipt PM schema", () => {
-	it("declares check_only as a boolean so the caller sends a boolean, not a word", () => {
+	it("leaves check_only untyped so the PM handler names the real bad field", () => {
 		const projectDir = makeTempDir("mw-receipt-schema-");
 		const { capture, pi } = api();
 		registerAskDecisionTool(pi, {
@@ -785,7 +785,9 @@ describe("decision_receipt PM schema", () => {
 			properties?: Record<string, unknown>;
 			additionalProperties?: unknown;
 		};
-		expect(parameters.properties?.check_only).toMatchObject({ type: "boolean" });
+		// The two word forms are normalized in the handler; other values get a
+		// repair step naming check_only instead of a schema-level generic refusal.
+		expect(parameters.properties?.check_only).not.toMatchObject({ type: "boolean" });
 		// Invalid receipt fields must still reach the PM handler for a repair step.
 		expect(parameters.additionalProperties).toBe(true);
 	});
@@ -832,7 +834,7 @@ describe("dp-QG ballot notice", () => {
 		],
 	});
 
-	function qgReply(extra: Record<string, unknown>): FakeReply {
+	function qgReply(extra: Record<string, unknown>, status = 0): FakeReply {
 		return (request) => {
 			const envelope = JSON.parse(request.input) as { meta: { logical_id: string } };
 			const stdout = JSON.stringify({
@@ -841,7 +843,7 @@ describe("dp-QG ballot notice", () => {
 				answers: { qg_verdict: { value: "fix" }, basis_id: { value: "basis" } },
 				...extra,
 			});
-			return { status: 0, stdout, stderr: "", timedOut: false };
+			return { status, stdout, stderr: "", timedOut: false };
 		};
 	}
 
@@ -888,6 +890,68 @@ describe("dp-QG ballot notice", () => {
 			if (expected === undefined) expect(payload.ballot_notice).toBeUndefined();
 			else expect(payload.ballot_notice).toEqual(expected);
 		}
+	});
+
+	it.each([
+		["upstream-error", notice],
+		["bad-response", incompleteNotice],
+		["input-incomplete", notice],
+	] as const)("keeps ballot_notice on a post-send %s and its replay", async (reason, ballotNotice) => {
+		const projectDir = makePmProject("mw-qg-failure-notice-");
+		const { calls, runner } = fakeRunner(
+			qgReply({ available: false, answers: null, reason, attempts: 1, ballot_notice: ballotNotice }, 2),
+		);
+		const { capture, pi } = api();
+		registerAskDecisionTool(pi, { projectDir, initiatorRole: "pm", runner, lifecycleRunner: fakeLifecycle });
+		const tool = toolOf(capture, ASK_DECISION_TOOL);
+		const params = { dp: "dp-QG", trigger: "qg-review", material: qgMaterial(), preparation: qgPreparation() };
+		const expected = { available: false, unavailable: reason, ballot_notice: ballotNotice };
+
+		const failed = await tool.execute("initial", params);
+		expect(failed.details).toMatchObject(expected);
+		expect(parseText(failed.content[0].text)).toMatchObject(expected);
+		expect(failed.details).not.toHaveProperty("selection");
+		expect(failed.details).toMatchObject({ decision_feedback: { raw_reason: reason } });
+
+		const replay = await tool.execute("replay", params);
+		expect(replay.details).toMatchObject({ ...expected, matter_suppressed: true });
+		expect(parseText(replay.content[0].text)).toMatchObject({ ...expected, matter_suppressed: true });
+		expect(calls).toHaveLength(1);
+	});
+
+	it("drops malformed dp-QG notices and notices on other failed decision points", async () => {
+		const projectDir = makeTempDir("mw-qg-invalid-notice-");
+		const qg = fakeRunner(
+			qgReply({ available: false, reason: "bad-response", ballot_notice: { ...notice, reason: null } }),
+		);
+		const outcome = await baseAsk(projectDir, qg.runner, {
+			dp: "dp-QG",
+			material: qgMaterial(),
+			preparation: qgPreparation(),
+		});
+		expect(expectUnavailableText(outcome.text, "bad-response")).not.toHaveProperty("ballot_notice");
+
+		const other = fakeRunner(
+			raw(2, JSON.stringify({ available: false, reason: "upstream-error", ballot_notice: notice })),
+		);
+		const nonQG = await baseAsk(projectDir, other.runner);
+		expect(expectUnavailableText(nonQG.text, "upstream-error")).not.toHaveProperty("ballot_notice");
+	});
+
+	it("keeps the notice when the host rejects the returned basis", async () => {
+		const projectDir = makeTempDir("mw-qg-rejected-basis-");
+		const { runner } = fakeRunner(
+			qgReply({
+				answers: { qg_verdict: { value: "fix" }, basis_id: { value: "basis-pass" } },
+				ballot_notice: notice,
+			}),
+		);
+		const outcome = await baseAsk(projectDir, runner, {
+			dp: "dp-QG",
+			material: qgMaterial(),
+			preparation: qgPreparation(),
+		});
+		expect(expectUnavailableText(outcome.text, "bad-response")).toMatchObject({ ballot_notice: notice });
 	});
 });
 

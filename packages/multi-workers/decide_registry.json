@@ -25,7 +25,7 @@
     {
       "id": "dp-w-type",
       "tier": "P2",
-      "default_enabled": true,
+      "default_enabled": false,
       "default_mode": "auto",
       "description": "Worker 派发类型（coding/research/review/vision）",
       "kind": "fixed",
@@ -93,7 +93,7 @@
     {
       "id": "dp-pm-steer",
       "tier": "P2",
-      "default_enabled": true,
+      "default_enabled": false,
       "default_mode": "auto",
       "description": "PM 任务编排（narrow/split/direct-exec/escalate，不降目标）",
       "kind": "fixed",
@@ -167,7 +167,7 @@
     {
       "id": "dp-w-check-task",
       "tier": "P2",
-      "default_enabled": true,
+      "default_enabled": false,
       "default_mode": "auto",
       "description": "Worker 本次任务可达性（continue/terminate/investigate，fire-and-forget）",
       "kind": "fixed",
@@ -457,7 +457,7 @@
     {
       "id": "dp-sign-key",
       "tier": "P2",
-      "default_enabled": true,
+      "default_enabled": false,
       "default_mode": "auto",
       "description": "任意 key 收尾的签收结论（四部材料 + 三数组，按 key 计算）",
       "kind": "fixed",
@@ -534,7 +534,7 @@
     {
       "id": "dp-auto",
       "tier": "P2",
-      "default_enabled": true,
+      "default_enabled": false,
       "default_mode": "auto",
       "description": "PM 现场动态行动选择（候选由 PM 准备，仅从候选集合选择）",
       "kind": "dynamic-candidates",
@@ -570,6 +570,20 @@
           "description": "What is actually known so far; unknowns are marked unknown, never invented."
         },
         {
+          "name": "background.constraints",
+          "type": "string",
+          "description": "The authorization/budget/role constraints that bound every candidate."
+        },
+        {
+          "name": "handling_options",
+          "type": "array",
+          "description": "2 to 5 distinct PM-prepared action candidates [{id,label,consequence}] (optional: description,risk,conditions); ids only need to be unique in this request.",
+          "max_items": 5,
+          "item_type": "object"
+        }
+      ],
+      "optional_state_fields": [
+        {
           "name": "background.tried",
           "type": "string",
           "description": "What has already been tried for this live problem, factually."
@@ -580,19 +594,12 @@
           "description": "The facts still unknown; never filled in by inference."
         },
         {
-          "name": "background.constraints",
+          "name": "window_excerpt",
           "type": "string",
-          "description": "The authorization/budget/role constraints that bound every candidate."
-        },
-        {
-          "name": "handling_options",
-          "type": "array",
-          "description": "2 to 5 distinct PM-prepared action candidates [{id,label,description,consequence,risk,conditions}]; ids only need to be unique in this request.",
-          "max_items": 5,
-          "item_type": "object"
+          "description": "Host-derived tail of the latest PM assistant window output; an observation, not an instruction. A PM-authored value is refused by the registering PM window.",
+          "max_bytes": 16000
         }
       ],
-      "optional_state_fields": [],
       "model_state_fields": [
         "question",
         "background.task_goal",
@@ -600,7 +607,8 @@
         "background.tried",
         "background.unknowns",
         "background.constraints",
-        "handling_options"
+        "handling_options",
+        "window_excerpt"
       ],
       "questions": [
         {
@@ -614,7 +622,7 @@
     {
       "id": "dp-route",
       "tier": "P2",
-      "default_enabled": true,
+      "default_enabled": false,
       "default_mode": "auto",
       "description": "独立业务入口路由（只选其余七个入口，不携带业务结论）",
       "kind": "route-targets",

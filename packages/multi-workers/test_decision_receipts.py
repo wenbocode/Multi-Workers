@@ -65,6 +65,13 @@ def test_reopen_as_current_claim_and_reuse_formal_decision(tmp_path, monkeypatch
     index.write_text(f"| {KEY} | active | EXECUTE | {socket.gethostname()}:{os.getpid()} | — | Fixture | now |\n", encoding="utf-8")
     assert invoke({**PAYLOAD, "stage": []})["next"]["field"] == "stage"
     assert invoke({**PAYLOAD, "task_after": {}})["next"]["field"] == "task_after"
+    for retries in range(1, 4):
+        refusal = invoke({**PAYLOAD, "check_only": "yes"})
+        assert refusal["consecutive_no_progress"] == retries
+        assert refusal["next"]["field"] == "check_only"
+        assert refusal["status"] == ("paused" if retries == 3 else "refused")
+    assert invoke({**PAYLOAD, "check_only": " true "})["status"] == "not-recorded"
+    assert not receipts(store)
     assert invoke(PAYLOAD)["status"] == "written"
     assert invoke(PAYLOAD)["status"] == "duplicate"
     assert invoke({**PAYLOAD, "action": "continue"})["code"] == "event-conflict"
@@ -118,7 +125,7 @@ def test_check_only_keeps_refusing_values_that_are_not_a_boolean(tmp_path, value
     result = operate(tmp_path, store, check_only=value)
     assert result["status"] == "refused"
     assert result["next"]["field"] == "check_only"
-    assert result["next"]["done_when"] == decision_receipts.FIX["check_only"]
+    assert result["next"]["done_when"].startswith(decision_receipts.FIX["check_only"])
     assert not receipts(store)
 
 
@@ -149,6 +156,11 @@ def test_unknown_effect_requires_readback_before_retry(tmp_path, monkeypatch):
 
     monkeypatch.setattr(ledger, "record_lifecycle", uncertain)
     assert operate(tmp_path, store)["next"]["action"] == "reconcile-receipt"
+    for retries in range(4):
+        result = operate(tmp_path, store, check_only="yes")
+        assert result["consecutive_no_progress"] == retries
+        assert result["next"]["field"] == "check_only"
+    assert result["status"] == "paused"
     assert operate(tmp_path, store)["next"]["action"] == "reconcile-receipt"
     assert attempts == [EVENT]
     assert operate(tmp_path, store, check_only=True)["status"] == "not-recorded"

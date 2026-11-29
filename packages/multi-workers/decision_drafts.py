@@ -13,6 +13,10 @@ from mw_common import acquire_lock, release_lock
 from pm_state import atomic_write, child
 
 
+if os.name != "nt":
+    import fcntl
+
+
 FIELDS = {"material", "preparation", "context", "evidence_refs", "question", "note", "task_before"}
 EDITABLE = {"material", "preparation", "context", "evidence_refs", "task_before"}
 MISSING = object()
@@ -21,6 +25,26 @@ REPAIR_LIMIT = 3
 
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def book_identity(book, minimal_auto):
+    if minimal_auto and isinstance(book, dict):
+        book = dict(book)
+        for name, observation in (("material", "window_excerpt"), ("preparation", "prepared_at"),
+                                  ("task_before", "observed_at")):
+            section = book.get(name)
+            if isinstance(section, dict):
+                book[name] = {key: value for key, value in section.items() if key != observation}
+    return digest(book)
+
+
+def auto_matter(book, trigger):
+    material = book.get("material")
+    question = material.get("question") if isinstance(material, dict) else None
+    for value in (question, book.get("question"), trigger):
+        if isinstance(value, str) and value.split():
+            return digest(" ".join(value.split()).casefold())[:32]
+    return digest(None)[:32]
 
 
 def locate(book, path):
@@ -78,6 +102,10 @@ def correction(state, path, label):
     return {"repair_id": handle, "field": label}
 
 
+def auto_host_field(path):
+    return path[0] == "preparation" or (path[0] == "material" and (len(path) == 1 or path[1] == "window_excerpt"))
+
+
 def merge(state, changes):
     candidate = copy.deepcopy(state["book"])
     versions = state["versions"].copy()
@@ -87,6 +115,8 @@ def merge(state, changes):
         if handle is None:
             raise ValueError("unknown repair id for this draft")
         path = handle["path"]
+        if state.get("minimal_auto") is True and auto_host_field(path):
+            raise ValueError("this dp-auto field is prepared by the host")
         current = locate(candidate, path)
         value = edit["value"]
         same_row = lineage(versions, path) == handle["parents"]
@@ -174,6 +204,9 @@ def repair_step(state, result, evidence, before):
 
 def next_step(result, ref, role):
     status = result["status"]
+    if status == "paused" and result.get("reason") == "repair-limit":
+        return {"owner": "pm", "action": "decide-locally", "draft_ref": ref,
+                "done_when": "Choose the next step locally and record it in pm-state."}
     if status == "paused":
         return {"owner": "pm", "action": "review-material-recovery", "draft_ref": ref,
                 "done_when": "New evidence for the remaining gap or explicit recovery approval is recorded."}
@@ -206,6 +239,30 @@ def replace_book(state, book):
             state["versions"][key] = state["versions"].get(key, 0) + 1
 
 
+def refresh_auto_preparation(book):
+    """Rebuild the host's basis catalog after merging corrections to candidates."""
+    material = book.get("material")
+    options = material.get("handling_options") if isinstance(material, dict) else None
+    bases = []
+    for item in options if isinstance(options, list) else []:
+        candidate_id = item.get("id") if isinstance(item, dict) else None
+        if not isinstance(candidate_id, str) or not candidate_id.strip():
+            continue
+        text = next((value for key in ("consequence", "description", "label")
+                     if isinstance(value := item.get(key), str) and value.strip()), candidate_id)
+        bases.append({"id": f"auto-{candidate_id}", "text": re.split(r"\r?\n", text.strip(), maxsplit=1)[0][:240],
+                      "material_refs": ["background.current_state"], "applies_to": [candidate_id]})
+    if bases:
+        previous = book.get("preparation")
+        prepared_at = previous.get("prepared_at") if isinstance(previous, dict) else None
+        book["preparation"] = {
+            "prepared_at": prepared_at or datetime.datetime.now(datetime.UTC).isoformat(),
+            "basis_catalog": bases,
+        }
+    else:
+        book.pop("preparation", None)
+
+
 def save_draft(path, state):
     encoded = json.dumps(state, ensure_ascii=False).encode()
     if len(encoded) > 2 * 1024 * 1024:
@@ -214,28 +271,83 @@ def save_draft(path, state):
 
 
 def operate(directory, binding, request, inspect, redactor, *, scope=None, recovery=None, recorded=None):
+    if scope is None or binding[0] != "dp-auto" or (request.get("lookup") is True and not directory.is_dir()):
+        return _operate(directory, binding, request, inspect, redactor, scope, recovery, recorded)
+    directory.mkdir(parents=True, exist_ok=True)
+    lock = child(directory, digest(scope)[:32] + ".routes.lock")
+    if os.name != "nt":
+        with lock.open("ab") as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            return _operate(directory, binding, request, inspect, redactor, scope, recovery, recorded)
+    fd = acquire_lock(lock, deadline_s=2, delete_on_close=True)
+    try:
+        return _operate(directory, binding, request, inspect, redactor, scope, recovery, recorded)
+    finally:
+        os.close(fd)
+
+
+def auto_route(directory, scope, book, trigger):
+    scoped = [*scope, "matter", auto_matter(book, trigger)]
+    ref = digest(scoped)[:32]
+    alias = child(directory, ref + ".alias")
+    return scoped, (alias.read_text(encoding="ascii") if alias.is_file() else ref), alias
+
+
+def _operate(directory, binding, request, inspect, redactor, scope, recovery, recorded):
     ref = request.get("draft_ref")
     opening = ref is None
     tracked = scope is not None
+    bounded_auto = tracked and binding[0] == "dp-auto"
+    minimal_auto = request.get("minimal_auto") is True
+    if minimal_auto and (not opening or not tracked or binding[0] != "dp-auto" or binding[3] != "pm"):
+        raise ValueError("minimal dp-auto is set when the PM opens a tracked draft")
+    book = request.get("book") if opening else None
+    if opening and (not isinstance(book, dict) or set(book) - FIELDS):
+        raise ValueError("invalid draft material")
+    base_scope = scope
     previous_ref = None
     if opening:
         ref = digest(scope)[:32] if tracked else uuid.uuid4().hex
+        if bounded_auto:
+            scoped, candidate, alias = auto_route(directory, scope, book, request.get("trigger"))
+            # Previously the slot was shared by the whole key/stage. Keep its
+            # rounds and pending request for the original subject on upgrade.
+            legacy = child(directory, ref + ".json")
+            state = json.loads(legacy.read_bytes()) if legacy.is_file() else None
+            if (alias.is_file() or not state or state.get("scope") != scope
+                    or auto_matter(state["book"], None) != scoped[-1]):
+                scope, ref = scoped, candidate
     if not isinstance(ref, str) or not re.fullmatch(r"[0-9a-f]{32}", ref):
         raise ValueError("invalid draft reference")
-    if tracked and ref != (canonical := digest(scope)[:32]):
+    if bounded_auto and not opening:
+        prior = child(directory, ref + ".json")
+        if prior.is_file():
+            state = json.loads(prior.read_bytes())
+            if "scope" not in state and state["binding"] == binding:
+                scope, candidate, _ = auto_route(directory, base_scope, state["book"], request.get("trigger"))
+                if ref != candidate:
+                    previous_ref, ref = ref, candidate
+    elif tracked and not bounded_auto and ref != (canonical := digest(scope)[:32]):
         previous_ref, ref = ref, canonical
+    if not re.fullmatch(r"[0-9a-f]{32}", ref):
+        raise ValueError("invalid draft reference")
     if request.get("lookup") is True and not directory.is_dir():
         return {"status": "absent"}
     directory.mkdir(parents=True, exist_ok=True)
     path = child(directory, ref + ".json")
     lock = child(directory, ref + ".lock")
-    fd = acquire_lock(lock, deadline_s=2, delete_on_close=os.name == "nt")
+    fd = None if bounded_auto else acquire_lock(lock, deadline_s=2, delete_on_close=os.name == "nt")
     try:
         new = not path.is_file() and (opening or previous_ref is not None)
         if not new:
             if not path.is_file() and request.get("lookup") is True:
                 return {"status": "absent"}
             state = json.loads(path.read_bytes())
+            if bounded_auto:
+                stored_scope = state.get("scope")
+                if (stored_scope == base_scope or isinstance(stored_scope, list) and stored_scope[:-2] == base_scope
+                        and stored_scope[-2] == "matter") and ref == digest(stored_scope)[:32]:
+                    scope = stored_scope
             if (state.get("scope") != scope if tracked else state["binding"] != binding):
                 raise ValueError("draft belongs to another actor or matter")
             if tracked and request.get("lookup") is True:
@@ -243,8 +355,10 @@ def operate(directory, binding, request, inspect, redactor, *, scope=None, recov
                 if loop.get("pending_action"):
                     return {"status": "effect-unknown", "draft_ref": ref}
                 stored = loop.get("result") or {}
-                matching = request.get("book") == state["book"]
-                if matching and loop.get("recorded_action", {}).get("book") == digest(state["book"]):
+                same_mode = minimal_auto == (state.get("minimal_auto") is True)
+                stored_identity = book_identity(state["book"], minimal_auto)
+                matching = same_mode and book_identity(request.get("book"), minimal_auto) == stored_identity
+                if matching and loop.get("recorded_action", {}).get("book") == stored_identity:
                     return {"status": "recorded", "draft_ref": ref}
                 return {"status": stored.get("status", "absent"), "draft_ref": ref,
                         "matches": matching}
@@ -252,10 +366,6 @@ def operate(directory, binding, request, inspect, redactor, *, scope=None, recov
                 raise ValueError("continue using the current draft reference for this matter")
         elif request.get("lookup") is True:
             return {"status": "absent"}
-        book = request.get("book") if opening else None
-        if opening:
-            if not isinstance(book, dict) or set(book) - FIELDS:
-                raise ValueError("invalid draft material")
         if new:
             if previous_ref is not None:
                 state = json.loads(child(directory, previous_ref + ".json").read_bytes())
@@ -266,6 +376,8 @@ def operate(directory, binding, request, inspect, redactor, *, scope=None, recov
                 state = {"id": ref, "binding": binding, "book": book, "handles": {}, "versions": {}, "snapshot": None, "evidence": {}}
             if tracked:
                 state.update(scope=scope, repair_loop={"failures": 0, "attempts": [], "seen": [], "used_recovery": []})
+            if minimal_auto:
+                state["minimal_auto"] = True
         changes = request.get("changes", [])
         if not isinstance(changes, list) or any(not isinstance(item, dict) or set(item) != {"repair_id", "value"}
                                                 or not isinstance(item["repair_id"], str) for item in changes):
@@ -276,6 +388,7 @@ def operate(directory, binding, request, inspect, redactor, *, scope=None, recov
             raise ValueError("invalid local issue list")
         if decision.secret_hit(json.dumps([state["book"], book, changes, local_issues], ensure_ascii=False), redactor):
             raise ValueError("redact credential-looking input before saving a draft")
+        mode = {"minimal_auto": True} if state.get("minimal_auto") is True else {}
         before = state["book"]
         loop = state.get("repair_loop")
         if loop is not None:
@@ -294,7 +407,7 @@ def operate(directory, binding, request, inspect, redactor, *, scope=None, recov
                           "draft_ref": ref, "done_when": "Verify the original decision or signed result before sending again."}
                 if request.get("hold_action") is None and recorded is not None and recorded(pending):
                     loop.pop("pending_action")
-                    loop["recorded_action"] = {"ref": pending, "book": digest(before)}
+                    loop["recorded_action"] = {"ref": pending, "book": book_identity(before, bool(mode))}
                     save_draft(path, state)
                     action["done_when"] = "Read the recorded result by resubmitting this draft with its original action reference."
                     return {"status": "review", "stage": "result-reconciliation", "transport": "not-sent",
@@ -302,7 +415,28 @@ def operate(directory, binding, request, inspect, redactor, *, scope=None, recov
                 return {"status": "effect-unknown", "stage": "result-reconciliation", "transport": "not-sent",
                         "draft_ref": ref, "next": action}
         previous = loop.get("result") if loop else None
-        if previous and previous["status"] == "paused":
+        recorded_book = loop.get("recorded_action", {}).get("book") if loop is not None else None
+        aliases = []
+        if bounded_auto:
+            rounds = loop.get("repair_rounds", loop["failures"])
+            paused = previous and previous["status"] == "paused"
+            if (paused and recovery and recovery[0] not in loop["used_recovery"]
+                    and recovery[1] >= loop["paused_at"]):
+                loop["used_recovery"].append(recovery[0])
+                loop.update(repair_rounds=0, result=None)
+                previous = None
+                paused = False
+                rounds = 0
+            rewritten = opening and (minimal_auto != bool(mode)
+                                     or book_identity(book, minimal_auto) != book_identity(before, minimal_auto))
+            replacing_recorded = rewritten and recorded_book == book_identity(before, bool(mode))
+            repairing = bool(changes) or bool(rewritten and not replacing_recorded
+                                              and previous and previous["status"] != "ready")
+            if paused or (repairing and rounds >= REPAIR_LIMIT):
+                result = {**(previous or {}), "status": "paused", "reason": "repair-limit", "repair_rounds": rounds}
+                return {**result, **mode, "draft_ref": ref, "stage": "material-preparation", "transport": "not-sent",
+                        "next": next_step(result, ref, binding[3])}
+        elif previous and previous["status"] == "paused":
             checked, current_evidence = inspect(before)
             present = {(issue.get("code"), issue["field"], issue.get("path")) for issue in checked["issues"]}
             relevant = {issue["path"] for issue in previous["issues"] if issue.get("path")
@@ -314,7 +448,7 @@ def operate(directory, binding, request, inspect, redactor, *, scope=None, recov
                                    if any(path.replace("\\", "/").endswith("/" + item) for item in relevant))
             approved = recovery and recovery[0] not in loop["used_recovery"] and recovery[1] >= loop["paused_at"]
             if not evidence_changed and not approved:
-                return {**previous, "draft_ref": ref, "stage": "material-preparation", "transport": "not-sent",
+                return {**previous, **mode, "draft_ref": ref, "stage": "material-preparation", "transport": "not-sent",
                         "next": next_step(previous, ref, binding[3])}
             if approved:
                 loop["used_recovery"].append(recovery[0])
@@ -325,12 +459,34 @@ def operate(directory, binding, request, inspect, redactor, *, scope=None, recov
             result = {"status": "review", "issues": [{"field": "draft", "issue": "verify the previous owner's draft before continuing"}]}
             return {**result, "draft_ref": ref, "stage": "material-preparation",
                     "transport": "not-sent", "next": next_step(result, ref, binding[3])}
+        # Replay the frozen envelope when only host observations changed. The
+        # prepared snapshot and the original logical ID must survive the retry.
+        if (opening and minimal_auto and mode
+                and book_identity(book, True) == recorded_book == book_identity(before, True)):
+            book = None
+        if opening and book is not None and book != before:
+            if bounded_auto and rewritten:
+                loop.pop("recorded_action", None)
+            if minimal_auto:
+                state["minimal_auto"] = True
+                mode = {"minimal_auto": True}
+            else:
+                state.pop("minimal_auto", None)
+                mode = {}
         replace_book(state, book)
-        conflicts = merge(state, changes)
-        if conflicts:
-            result = {"status": "review", "conflicts": conflicts, "issues": [{"field": "changes",
-                      "issue": "review the current value and resubmit the intended changes"}]}
-        else:
+        result = None
+        try:
+            conflicts = merge(state, changes)
+            if conflicts:
+                result = {"status": "review", "conflicts": conflicts, "issues": [{"field": "changes",
+                          "issue": "review the current value and resubmit the intended changes"}]}
+        except ValueError as error:
+            if not bounded_auto or not repairing:
+                raise
+            result = {"status": "review", "issues": [{"field": "changes", "issue": str(error)}]}
+        if result is None:
+            if mode:
+                refresh_auto_preparation(state["book"])
             result, evidence = inspect(state["book"])
             if "book_digest" in request and request["book_digest"] != digest(state["book"]):
                 return {"draft_ref": ref, "status": "review", "transport": "not-sent",
@@ -349,25 +505,51 @@ def operate(directory, binding, request, inspect, redactor, *, scope=None, recov
                                          "changed_files": sorted(changed)})
             state.update(snapshot=snapshot, evidence=evidence)
             for issue in result["issues"]:
-                repairs = [correction(state, path, label) for path, label in targets(state["book"], issue)]
+                repairs = [correction(state, path, label) for path, label in targets(state["book"], issue)
+                           if not mode or not auto_host_field(path)]
                 if repairs:
                     issue["repairs"] = repairs
-            if tracked:
+            if tracked and not bounded_auto:
                 result = repair_step(state, result, evidence, before)
                 if result.get("replayed"):
-                    return {**result, "draft_ref": ref, "stage": "material-preparation", "transport": "not-sent",
+                    return {**result, **mode, "draft_ref": ref, "stage": "material-preparation", "transport": "not-sent",
                             "next": next_step(result, ref, binding[3])}
-        save_draft(path, state)
+        if bounded_auto:
+            rounds += int(repairing)
+            loop["repair_rounds"] = rounds
+            result["repair_rounds"] = rounds
+            if result["status"] != "unavailable":
+                if result["status"] != "ready":
+                    loop["had_gap"] = True
+                    if rounds >= REPAIR_LIMIT:
+                        result.update(status="paused", reason="repair-limit")
+                        loop["paused_at"] = datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds")
+                loop["result"] = result
+            for book_version in (before, state["book"]):
+                _, candidate, alias = auto_route(directory, base_scope, book_version, request.get("trigger"))
+                if candidate == ref or alias in aliases:
+                    continue
+                if alias.is_file() or child(directory, candidate + ".json").is_file():
+                    raise ValueError("the question is already bound to another draft; use its existing draft reference")
+                aliases.append(alias)
+        if new:
+            save_draft(path, state)
+        for alias in aliases:
+            atomic_write(alias, ref.encode("ascii"), expected=None)
+        if not new:
+            save_draft(path, state)
         next_action = next_step(result, ref, binding[3]) if tracked else None
         reviewed_action = loop.get("recorded_action", {}) if loop is not None else {}
-        return {**result, "draft_ref": ref, "book": state["book"], "book_digest": digest(state["book"]),
+        return {**result, **mode, "draft_ref": ref, "book": state["book"], "book_digest": digest(state["book"]),
                 **({"next": next_action, "stage": "material-preparation"} if next_action is not None else {}),
                 **({"repair_history": True} if loop and loop.get("had_gap") else {}),
-                **({"recorded_action": reviewed_action["ref"]} if reviewed_action.get("book") == digest(state["book"]) else {}),
+                **({"recorded_action": reviewed_action["ref"]}
+                   if reviewed_action.get("book") == book_identity(state["book"], bool(mode)) else {}),
                 **({"source_revision": state["source_revision"]} if "source_revision" in state else {}),
                 "transport": "not-sent"}
     finally:
-        if fd is None:
-            release_lock(lock)
-        else:
-            os.close(fd)
+        if not bounded_auto:
+            if fd is None:
+                release_lock(lock)
+            else:
+                os.close(fd)

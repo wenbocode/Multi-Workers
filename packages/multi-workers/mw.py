@@ -1745,6 +1745,8 @@ def _decide_replayed_payload(
         })
         if "input_diagnostics" in replay_block:
             result["input_diagnostics"] = replay_block["input_diagnostics"]
+        if dp == "dp-QG" and "ballot_notice" in replay_block:
+            result["ballot_notice"] = replay_block["ballot_notice"]
     if linked and control_root is not None and isinstance(last.get("decision_id"), str):
         try:
             source_required = bool(evidence_refs) if evidence_refs is not None else bool(
@@ -4201,11 +4203,12 @@ def _dp_ensure_row(
 ) -> tuple[dict | None, str | None]:
     """Return the mutable row for ``point``, creating it when absent."""
     points = raw["points"]
-    existing = points.get(point.id)
-    if existing is None:
+    key = next((name for name in reversed(points) if name.strip() == point.id), None)
+    if key is None:
         row = _dp_row_for(point)
         points[point.id] = row
         return row, None
+    existing = points[key]
     if not isinstance(existing, dict):
         return None, f"row {point.id!r} is not a JSON object; run `mw decide dp check`"
     return existing, None
@@ -4372,15 +4375,16 @@ def _dp_refresh(args: argparse.Namespace, project_dir: pathlib.Path) -> int:
         return 2
     points = raw["points"]
     registered = {point.id for point in decision_points.DP_REGISTRY}
+    present = {dp_id.strip() for dp_id in points}
     added: list[str] = []
     kept = 0
     for point in decision_points.DP_REGISTRY:
-        if point.id in points:
+        if point.id in present:
             kept += 1
         else:
             points[point.id] = _dp_row_for(point)
             added.append(point.id)
-    orphaned = [dp_id for dp_id in points if dp_id not in registered]
+    orphaned = [dp_id for dp_id in points if dp_id.strip() not in registered]
     if added:
         raw["updated_by"] = "refresh"
         # `updated_at` is the table's "last write" stamp: refresh/set keep it
@@ -4506,7 +4510,7 @@ def _dp_check(args: argparse.Namespace, project_dir: pathlib.Path) -> int:
         return code
     print(f"check: {payload['path']} (exists={str(config.exists).lower()} layer={config.layer})")
     if not config.exists:
-        print("  info: table absent; the registry defaults apply (P2 on, P1/P0 off)")
+        print("  info: table absent; every dp is off until a table row enables it")
     for issue in issues:
         label = "ERROR" if issue["level"] == "error" else "WARN "
         where = f" {issue['dp']}" if issue["dp"] else ""

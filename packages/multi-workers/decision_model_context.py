@@ -506,7 +506,10 @@ def project(dp, material, preparation, questions, options):
             else:
                 issues.append((f"{field}.references.{name}", "expected inline text or a file and optional line range"))
     if dp == "dp-auto":
-        issues.extend(auto_issues(context, material))
+        # mw-dp-auto-redesign: auto_comparison is no longer required. A legacy
+        # caller that still supplies one gets the same validation as before.
+        if isinstance(context, Mapping) and "auto_comparison" in context:
+            issues.extend(auto_issues(context, material))
     elif "auto_comparison" in context:
         issues.append((f"{field}.auto_comparison", "only dp-auto accepts path comparison"))
     if issues:
@@ -539,7 +542,10 @@ def project(dp, material, preparation, questions, options):
     model_fields = {"desc": desc}
     if selected_reason_ids:
         model_fields["reasons"] = {name: reasons[name] for name in sorted(selected_reason_ids)}
-    if dp == "dp-auto":
+    if dp == "dp-auto" and isinstance(context, Mapping) and "auto_comparison" in context:
+        # mw-dp-auto-redesign: the comparison is a legacy optional input, not a
+        # required projection. Only a validated, actually supplied comparison
+        # may enter the model state; the minimal entry has none.
         model_fields["path_comparison"] = context["auto_comparison"]
     model_fields["references"] = generic
     choice_meanings = {}

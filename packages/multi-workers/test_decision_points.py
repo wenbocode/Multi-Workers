@@ -203,7 +203,7 @@ def install_test_dp(
     dp_point = dpts.DecisionPoint(
         id=dp_id,
         tier=tier,
-        default_enabled=(tier == "P2"),
+        default_enabled=False,
         default_mode="auto",
         questions=({"id": "answer", "type": "choice", "choices": ["narrow", "split"]},),
         build_state=build_state
@@ -245,9 +245,10 @@ def test_registry_has_the_25_spec_ids_with_spec_tiers() -> None:
         assert dp_point.description
 
 
-def test_registry_defaults_are_derived_from_tier() -> None:
+def test_registry_entries_are_off_by_default() -> None:
+    """mw-decide-default-off: no tier is on until its table row says so."""
     for dp_point in dpts.DP_REGISTRY:
-        assert dp_point.default_enabled is (dp_point.tier == "P2"), dp_point.id
+        assert dp_point.default_enabled is False, dp_point.id
         assert dp_point.default_mode in dpts.MODES
         assert isinstance(dp_point.questions_version, str) and dp_point.questions_version
         assert dp_point.questions and isinstance(dp_point.questions, tuple)
@@ -277,6 +278,7 @@ def test_p2_executors_present_and_p0_consequences_declared() -> None:
         {"tier": "P0", "p0_consequences": "   "},
         {"tier": "P2", "executor": None},
         {"tier": "P1", "default_enabled": True},
+        {"tier": "P2", "default_enabled": True},
         {"tier": "P2", "default_mode": "shadow"},
         {"tier": "P1", "questions": ()},
         {"tier": "P1", "questions": ({"id": "q1", "type": "not-a-type"},)},

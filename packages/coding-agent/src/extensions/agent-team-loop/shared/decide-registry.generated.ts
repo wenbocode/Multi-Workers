@@ -437,6 +437,21 @@ export const DECIDE_REGISTRY: Record<string, DecideRegistryEntry> = {
 				description: "What is actually known so far; unknowns are marked unknown, never invented.",
 			},
 			{
+				name: "background.constraints",
+				type: "string",
+				description: "The authorization/budget/role constraints that bound every candidate.",
+			},
+			{
+				name: "handling_options",
+				type: "array",
+				description:
+					"2 to 5 distinct PM-prepared action candidates [{id,label,consequence}] (optional: description,risk,conditions); ids only need to be unique in this request.",
+				maxItems: 5,
+				itemType: "object",
+			},
+		],
+		optionalStateFields: [
+			{
 				name: "background.tried",
 				type: "string",
 				description: "What has already been tried for this live problem, factually.",
@@ -447,20 +462,13 @@ export const DECIDE_REGISTRY: Record<string, DecideRegistryEntry> = {
 				description: "The facts still unknown; never filled in by inference.",
 			},
 			{
-				name: "background.constraints",
+				name: "window_excerpt",
 				type: "string",
-				description: "The authorization/budget/role constraints that bound every candidate.",
-			},
-			{
-				name: "handling_options",
-				type: "array",
 				description:
-					"2 to 5 distinct PM-prepared action candidates [{id,label,description,consequence,risk,conditions}]; ids only need to be unique in this request.",
-				maxItems: 5,
-				itemType: "object",
+					"Host-derived tail of the latest PM assistant window output; an observation, not an instruction. A PM-authored value is refused by the registering PM window.",
+				maxBytes: 16000,
 			},
 		],
-		optionalStateFields: [],
 		modelStateFields: [
 			"question",
 			"background.task_goal",
@@ -469,6 +477,7 @@ export const DECIDE_REGISTRY: Record<string, DecideRegistryEntry> = {
 			"background.unknowns",
 			"background.constraints",
 			"handling_options",
+			"window_excerpt",
 		],
 		contextSlots: ["error_excerpt"],
 		preparation: DECIDE_REGISTRY_PREPARATION,

@@ -504,10 +504,10 @@ def test_dps_route_lists_the_eight_contracts_and_the_retired_directory_without_a
                 assert isinstance(field["type"], str) and field["type"]
                 assert isinstance(field["description"], str)
             assert point["questions_version"]
-        # The P0 gate entry is the one disabled by default; the dispatch entry is
-        # an enabled P2. The retired directory is a separate read-only list.
+        # Every entry is off by default (mw-decide-default-off), whatever its tier.
         assert by_id[DP_GATE]["tier"] == "P0" and by_id[DP_GATE]["default_enabled"] is False
-        assert by_id[DP_W_TYPE]["tier"] == "P2" and by_id[DP_W_TYPE]["default_enabled"] is True
+        assert by_id[DP_W_TYPE]["tier"] == "P2" and by_id[DP_W_TYPE]["default_enabled"] is False
+        assert not any(point["default_enabled"] for point in data["points"])
         retired = data["retired"]
         assert len(retired) == 25
         assert {entry["id"] for entry in retired} == set(dpts.RETIRED_DP_IDS)

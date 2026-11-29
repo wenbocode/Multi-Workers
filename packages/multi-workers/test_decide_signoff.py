@@ -975,6 +975,13 @@ def test_basis_change_during_the_model_request_is_not_bound_or_signed(
 
     project = _project(tmp_path)
     _write_config(project)
+    # dp-sign-key is off by default (mw-decide-default-off): open its row.
+    (project / ".mw" / "decide-points.json").write_text(
+        json.dumps({"version": 1, "points": {"dp-sign-key": {"enabled": True}}}), encoding="utf-8",
+    )
+    import decision_points
+
+    decision_points.clear_points_config_cache()
     cli_fixtures._bind_pm_claim(project, KEY)
     key_dir = project / ".agenticdoc" / KEY
     (key_dir / "spec.md").write_text(

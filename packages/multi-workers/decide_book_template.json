@@ -45,9 +45,7 @@
         "background": {
           "constraints": "<string: The authorization/budget/role constraints that bound every candidate.>",
           "current_state": "<string: What is actually known so far; unknowns are marked unknown, never invented.>",
-          "task_goal": "<string: Task goal the question is asked against.>",
-          "tried": "<string: What has already been tried for this live problem, factually.>",
-          "unknowns": "<string: The facts still unknown; never filled in by inference.>"
+          "task_goal": "<string: Task goal the question is asked against.>"
         },
         "handling_options": [],
         "question": "<string: The pending question verbatim (what exactly needs a decision), written before any answer.>"
@@ -57,8 +55,6 @@
           "background.constraints": "<待填: path:line 或命令原文>",
           "background.current_state": "<待填: path:line 或命令原文>",
           "background.task_goal": "<待填: path:line 或命令原文>",
-          "background.tried": "<待填: path:line 或命令原文>",
-          "background.unknowns": "<待填: path:line 或命令原文>",
           "handling_options": "<待填: path:line 或命令原文>",
           "question": "<待填: path:line 或命令原文>"
         }

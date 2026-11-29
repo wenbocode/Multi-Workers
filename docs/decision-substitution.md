@@ -48,8 +48,8 @@
 id 唯一、tier 合法、P0 必须写 `p0_consequences`、共 24 项）。TS 侧只持 id 字符串常量
 （`packages/coding-agent/src/extensions/agent-team-loop/pm/decision-tool.ts:87`），不持问题集。
 
-档位与默认：**P2 默认开、P1/P0 默认关**（`decision_points.py:307` `_point()` 按 tier 推导
-`default_enabled`；`_parse_row` 兜底同规则）。当前落位 P2=9 / P1=5 / P0=10 = 24。
+档位与默认：**所有入口默认关（2026-11-28 起；此前 P2 默认开、P1/P0 默认关）**（`decision_points.py` 的
+`_point()` 对每个档位都写 `default_enabled=False`，`_parse_row` 只认表里显式的布尔 `enabled: true`）。本节的 24 项统计沿用旧版口径，现行入口见 [注册表](../packages/multi-workers/decide_registry.json)。
 
 | id | 决策点 | 档 | 默认 | 执行器 | 当前真实接线 |
 | --- | --- | --- | --- | --- | --- |

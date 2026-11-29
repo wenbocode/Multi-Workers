@@ -1893,6 +1893,12 @@ def _sign_project(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
     key_dir = project / ".agenticdoc" / _SIGN_KEY
     (key_dir / "evidence" / "review").mkdir(parents=True)
     _write_decide_config(project)
+    # dp-sign-key is off by default (mw-decide-default-off): the sign scenarios
+    # need its explicit row.
+    (project / ".mw" / "decide-points.json").write_text(
+        json.dumps({"version": 1, "points": {"dp-sign-key": {"enabled": True}}}), encoding="utf-8",
+    )
+    dpts.clear_points_config_cache()
     _bind_pm_claim(project, _SIGN_KEY)
     import decide_archive
 
