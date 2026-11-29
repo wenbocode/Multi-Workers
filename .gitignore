@@ -66,9 +66,25 @@ __pycache__/
 context-autosave-*.md
 
 # agenticdoc runtime state: worker run dirs, live worker tables, lock files
-.agenticdoc/**/workers/
-.agenticdoc/**/_workers*
-.agenticdoc/.mw/
-.agenticdoc/**/*.lock
-.agenticdoc/_autopilot/dp-blocked/
-.agenticdoc/**/.mw-achieved-baddraft.json
+/.agenticdoc/*
+!/.agenticdoc/goal.md
+!/.agenticdoc/target.yml
+!/.agenticdoc/_arch_snapshot.md
+!/.agenticdoc/_pitfalls.md
+!/.agenticdoc/_project_log.md
+!/.agenticdoc/_index.md
+!/.agenticdoc/_index.parallel
+
+!/.agenticdoc/*/
+/.agenticdoc/*/*
+!/.agenticdoc/*/spec.md
+!/.agenticdoc/*/design.md
+!/.agenticdoc/*/achieved.md
+!/.agenticdoc/*/change-set.md
+!/.agenticdoc/*/patterns/
+!/.agenticdoc/*/patterns/**
+
+#!/.agenticdoc/_autopilot/
+#!/.agenticdoc/_autopilot/**
+!/.agenticdoc/patterns/
+!/.agenticdoc/patterns/**
