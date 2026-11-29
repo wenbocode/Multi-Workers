@@ -451,6 +451,7 @@ const sandbox = {
   location,
   history: historyApi,
   fetch: mockFetch,
+  TextDecoder,
   URL,
   URLSearchParams,
   setTimeout: fakeTimeout,
@@ -1716,15 +1717,13 @@ def _assert_latin1_view(result: dict, snapshot: str, copied: str, stored: dict, 
     assert _snapshot(result, copied)["clipboard"] == [stored["text"]]
 
 
-@pytest.mark.parametrize("cap", [None, 120], ids=["complete", "truncated"])
-def test_dag_request_latin1_byte_view_is_shown_as_utf8_and_copied_as_stored(tmp_path, cap):
+def _render_dag_request_capture(tmp_path, stored):
     payloads = _published_payloads()
     alpha = payloads["alpha"]
     detail = _published_v2_detail(payloads["detailByOpaque"][alpha]["body"]["data"])
-    stored = _latin1_copy(CJK_BODY, cap=cap)
     request = next(node for node in detail["body"]["data"]["workbench"]["nodes"] if node["id"] == "request")
     request["detail"]["attempts"][0]["request"] = stored
-    request["detail"]["attempts"][0]["capture_status"] = "ok" if cap is None else "partial"
+    request["detail"]["attempts"][0]["capture_status"] = "partial" if stored["truncated"] else "ok"
     scenario = {
         "hash": "#boot=dom-boot-code",
         "bootstrap": wb._bootstrap(payloads["token"]),
@@ -1743,9 +1742,33 @@ def test_dag_request_latin1_byte_view_is_shown_as_utf8_and_copied_as_stored(tmp_
             },
         ],
     }
-    result = _run_dom(tmp_path, scenario)
+    return _run_dom(tmp_path, scenario)
 
+
+@pytest.mark.parametrize("cap", [None, 120], ids=["complete", "truncated"])
+def test_dag_request_latin1_byte_view_is_shown_as_utf8_and_copied_as_stored(tmp_path, cap):
+    stored = _latin1_copy(CJK_BODY, cap=cap)
+    result = _render_dag_request_capture(tmp_path, stored)
     _assert_latin1_view(result, "request", "copied-request", stored, cap)
+
+
+@pytest.mark.parametrize(("fragment", "kept", "display"), [
+    pytest.param(b"\xe0\x80\xafX", None, "\ufffd\ufffd\ufffdX", id="overlong"),
+    pytest.param(b"\xe4\xb8X", None, "\ufffdX", id="interrupted"),
+    pytest.param("中".encode("utf-8"), 2, "\ufffd", id="truncated-cjk"),
+    pytest.param(b"\xf0\x9f\x8c\xb1", 3, "\ufffd", id="truncated-astral"),
+])
+def test_dag_request_latin1_invalid_utf8_display_and_raw_copy(tmp_path, fragment, kept, display):
+    prefix = "\ufeff前文"
+    prefix_bytes = prefix.encode("utf-8")
+    cap = None if kept is None else len(prefix_bytes) + kept
+    stored = _latin1_copy(prefix_bytes + fragment, cap=cap)
+    result = _render_dag_request_capture(tmp_path, stored)
+    capture = next(block for block in _snapshot(result, "request")["captures"] if block["capture"] == "request")
+    assert capture["text"] == prefix + display
+    assert capture["format"] == "text" and capture["encoding"] == "latin-1"
+    assert capture["status"] == ("complete" if kept is None else "truncated")
+    assert _snapshot(result, "copied-request")["clipboard"] == [stored["text"]]
 
 
 def test_log_detail_latin1_byte_view_is_shown_as_utf8_and_copied_as_stored(tmp_path):

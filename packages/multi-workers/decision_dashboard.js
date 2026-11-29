@@ -616,50 +616,14 @@
     }
   }
 
-  // A stored capture keeps its bytes (decision_wire): `encoding: "latin-1"` is a
-  // lossless byte view of a body the strict UTF-8 decode refused, not text to
-  // read. Only the on-page view is decoded back to UTF-8 here; the stored
-  // string, its hash and the raw copy stay exactly as recorded.
-  function decodeUtf8Bytes(bytes) {
-    let out = "";
-    let i = 0;
-    while (i < bytes.length) {
-      const lead = bytes[i];
-      let width = 0;
-      if (lead < 0x80) width = 1;
-      else if (lead >= 0xc2 && lead <= 0xdf) width = 2;
-      else if (lead >= 0xe0 && lead <= 0xef) width = 3;
-      else if (lead >= 0xf0 && lead <= 0xf4) width = 4;
-      let code = -1;
-      if (width > 0 && i + width <= bytes.length) {
-        code = width === 1 ? lead : lead & (0x7f >> width);
-        for (let k = 1; k < width; k += 1) {
-          const part = bytes[i + k];
-          if ((part & 0xc0) !== 0x80) {
-            code = -1;
-            break;
-          }
-          code = (code << 6) | (part & 0x3f);
-        }
-        if (code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) code = -1;
-      }
-      if (code < 0) {
-        out += "\ufffd";
-        i += 1;
-        continue;
-      }
-      out += String.fromCodePoint(code);
-      i += width;
-    }
-    return out;
-  }
-
+  // A latin-1 capture stores one code unit per byte. Decode those bytes for
+  // display and keep a leading BOM as part of the captured text.
   function captureViewText(copy) {
     const stored = copy && typeof copy === "object" ? copy.text : undefined;
     if (typeof stored !== "string" || copy.encoding !== "latin-1") return stored;
     const bytes = new Uint8Array(stored.length);
     for (let i = 0; i < stored.length; i += 1) bytes[i] = stored.charCodeAt(i) & 0xff;
-    return decodeUtf8Bytes(bytes);
+    return new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes);
   }
 
   const LATIN1_VIEW_NOTE = "latin-1 字节视图，按 UTF-8 还原显示";
