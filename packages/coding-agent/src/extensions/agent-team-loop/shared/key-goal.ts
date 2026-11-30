@@ -106,11 +106,18 @@ export function insertKeySpecGoal(spec: string, goal: string): string | undefine
 
 export function appendKeyGoal(systemPrompt: string, docRoot: string, key: string | undefined): string {
 	if (!key || keyNameRefusal(key) || systemPrompt.includes(KEY_GOAL_HEADING)) return systemPrompt;
-	const lite = readKeyDoc(docRoot, key, "codex_doc.md");
-	const liteHeader = lite.split(/^##[ \t]+/m, 1)[0];
-	const goal = /^- Workflow:[ \t]*codex-lite[ \t]*$/m.test(liteHeader)
-		? sectionBody(lite, 2, /^目标$/)
-		: specGoal(readKeyDoc(docRoot, key, "spec.md"));
+	const mwLite = readKeyDoc(docRoot, key, "mw_lite.md");
+	const mwLiteHeader = mwLite.split(/^##[ \t]+/m, 1)[0];
+	const legacyLite = readKeyDoc(docRoot, key, "codex_doc.md");
+	const legacyHeader = legacyLite.split(/^##[ \t]+/m, 1)[0];
+	let goal = "";
+	if (/^- Workflow:[ \t]*mw-lite[ \t]*$/m.test(mwLiteHeader)) {
+		goal = sectionBody(mwLite, 2, /^目标$/);
+	} else if (/^- Workflow:[ \t]*codex-lite[ \t]*$/m.test(legacyHeader)) {
+		goal = sectionBody(legacyLite, 2, /^目标$/);
+	} else {
+		goal = specGoal(readKeyDoc(docRoot, key, "spec.md"));
+	}
 	if (!goal) return systemPrompt;
 	const block = `${KEY_GOAL_HEADING} (${key})\n\n${goal}`;
 	return systemPrompt ? `${systemPrompt}\n\n${block}` : block;

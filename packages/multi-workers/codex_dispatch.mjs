@@ -16,15 +16,16 @@ import { WorkerStore } from "../coding-agent/src/extensions/agent-team-loop/shar
 
 const params = JSON.parse(readFileSync(0, "utf8"));
 const cardType = readEnvelope(params.card_path).type;
-if (cardType !== params.type || (cardType !== "coding" && !(params.workflow === "codex-lite" && cardType === "review"))) {
-	throw new Error("The requested worker type must match a coding card or a Codex lightweight review card");
+const isLiteWorkflow = params.workflow === "mw-lite" || params.workflow === "codex-lite";
+if (cardType !== params.type || (cardType !== "coding" && !(isLiteWorkflow && cardType === "review"))) {
+	throw new Error("The requested worker type must match a coding card or a lightweight review card");
 }
 const cwd = process.cwd();
 const root = path.join(cwd, ".agenticdoc");
 const indexStore = new IndexStore(root);
-if (params.workflow !== undefined && params.workflow !== "codex-lite") throw new Error("Unknown Codex PM workflow");
+if (params.workflow !== undefined && !isLiteWorkflow) throw new Error("Unknown MW Lite / Codex PM workflow");
 const dispatchAdapter =
-	params.workflow === "codex-lite"
+	isLiteWorkflow
 		? createCodexDispatchAdapter(root, indexStore, params.key, params.claim_id, cardType)
 		: undefined;
 const resourceLoader = new DefaultResourceLoader({

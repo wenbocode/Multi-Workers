@@ -57600,9 +57600,18 @@ function insertKeySpecGoal(spec, goal) {
 }
 function appendKeyGoal(systemPrompt, docRoot, key) {
   if (!key || keyNameRefusal(key) || systemPrompt.includes(KEY_GOAL_HEADING)) return systemPrompt;
-  const lite = readKeyDoc(docRoot, key, "codex_doc.md");
-  const liteHeader = lite.split(/^##[ \t]+/m, 1)[0];
-  const goal = /^- Workflow:[ \t]*codex-lite[ \t]*$/m.test(liteHeader) ? sectionBody(lite, 2, /^目标$/) : specGoal(readKeyDoc(docRoot, key, "spec.md"));
+  const mwLite = readKeyDoc(docRoot, key, "mw_lite.md");
+  const mwLiteHeader = mwLite.split(/^##[ \t]+/m, 1)[0];
+  const legacyLite = readKeyDoc(docRoot, key, "codex_doc.md");
+  const legacyHeader = legacyLite.split(/^##[ \t]+/m, 1)[0];
+  let goal = "";
+  if (/^- Workflow:[ \t]*mw-lite[ \t]*$/m.test(mwLiteHeader)) {
+    goal = sectionBody(mwLite, 2, /^目标$/);
+  } else if (/^- Workflow:[ \t]*codex-lite[ \t]*$/m.test(legacyHeader)) {
+    goal = sectionBody(legacyLite, 2, /^目标$/);
+  } else {
+    goal = specGoal(readKeyDoc(docRoot, key, "spec.md"));
+  }
   if (!goal) return systemPrompt;
   const block = `${KEY_GOAL_HEADING} (${key})
 
@@ -80438,6 +80447,9 @@ function registerSpecGoalCommand(pi, projectDir) {
           ctx.ui.notify(currentGoal || `${key} \u5C1A\u672A\u586B\u5199 spec_goal\u3002`, currentGoal ? "info" : "warning");
           return;
         }
+        const mwLite = path79.join(root, key, "mw_lite.md");
+        if (fs70.existsSync(mwLite) && /^- Workflow:[ \t]*mw-lite\s*$/m.test(readLocalDocument(mwLite).split(/^##[ \t]+/m, 1)[0]))
+          throw new Error("MW-lite key \u7684\u76EE\u6807\u7531\u8F7B\u91CF PM \u5728 mw_lite.md \u7684\u300C\u76EE\u6807\u300D\u6BB5\u7EF4\u62A4\u3002");
         const lite = path79.join(root, key, "codex_doc.md");
         if (fs70.existsSync(lite) && /^- Workflow:[ \t]*codex-lite\s*$/m.test(readLocalDocument(lite).split(/^##[ \t]+/m, 1)[0]))
           throw new Error("Codex-lite key \u7684\u76EE\u6807\u7531 Codex PM \u5728 codex_doc.md \u7684\u300C\u76EE\u6807\u300D\u6BB5\u7EF4\u62A4\u3002");

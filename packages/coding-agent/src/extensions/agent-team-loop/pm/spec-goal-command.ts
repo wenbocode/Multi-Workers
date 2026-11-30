@@ -58,6 +58,12 @@ export function registerSpecGoalCommand(pi: ExtensionAPI, projectDir: string): v
 					ctx.ui.notify(currentGoal || `${key} 尚未填写 spec_goal。`, currentGoal ? "info" : "warning");
 					return;
 				}
+				const mwLite = path.join(root, key, "mw_lite.md");
+				if (
+					fs.existsSync(mwLite) &&
+					/^- Workflow:[ \t]*mw-lite\s*$/m.test(readLocalDocument(mwLite).split(/^##[ \t]+/m, 1)[0])
+				)
+					throw new Error("MW-lite key 的目标由轻量 PM 在 mw_lite.md 的「目标」段维护。");
 				const lite = path.join(root, key, "codex_doc.md");
 				if (
 					fs.existsSync(lite) &&
