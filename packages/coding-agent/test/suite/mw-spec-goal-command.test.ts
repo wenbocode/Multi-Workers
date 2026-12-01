@@ -7,14 +7,18 @@ import type { ExtensionUIContext } from "../../src/core/extensions/types.ts";
 import { registerSpecGoalCommand } from "../../src/extensions/agent-team-loop/pm/spec-goal-command.ts";
 import { windowClaimId } from "../../src/extensions/agent-team-loop/pm/ui-bridge.ts";
 import { IndexStore } from "../../src/extensions/agent-team-loop/shared/index-store.ts";
-import { appendKeyGoal } from "../../src/extensions/agent-team-loop/shared/key-goal.ts";
+import {
+	appendKeyGoal,
+	formatKeyGoalReanchor,
+	isKeySpecGoalEnabled,
+	readKeyGoal,
+	SPEC_GOAL_CONFIG_FILE,
+} from "../../src/extensions/agent-team-loop/shared/key-goal.ts";
 import { createHarness, type Harness } from "./harness.ts";
 
 const specification =
 	"---\r\nversion: 1\r\n---\r\n\r\n# Old spec\r\n\r\n## Acceptance\r\n\r\n| AC-001 | Check the report. |\r\n";
-const goal =
-	"Goal ID: alpha/GOAL-01\n目标: Produce an Alpha report aligned with the project.\n" +
-	"范围边界: Report authoring only. Dashboards belong to a separate key.\n停止条件: Readers can verify the report.";
+const goal = "Goal ID: alpha/GOAL-01\n目标: Produce an Alpha report aligned with the project.";
 const roots: string[] = [];
 const harnesses: Harness[] = [];
 
@@ -48,7 +52,8 @@ async function setup(spec = specification, claim = windowClaimId()) {
 	harness.setResponses([
 		(context) => {
 			expect(context.systemPrompt).toContain("Goal ID: <key>/GOAL-01");
-			expect(context.systemPrompt).toContain("停止条件:");
+			expect(context.systemPrompt).toContain("目标:");
+			expect(context.systemPrompt).toContain("<=400");
 			expect(context.tools ?? []).toHaveLength(0);
 			expect(context.messages).toHaveLength(1);
 			expect(context.messages[0]).toMatchObject({
@@ -79,7 +84,9 @@ it("uses the current model once and writes the edited and confirmed goal into a 
 			"",
 		),
 	).toBe(specification);
-	expect(appendKeyGoal("", docs, "alpha")).toBe(`## [mw] Current key goal (alpha)\n\n${goal}`);
+	expect(readKeyGoal(docs, "alpha")).toBe(goal);
+	expect(isKeySpecGoalEnabled(docs, "alpha")).toBe(false);
+	expect(appendKeyGoal("", docs, "alpha")).toBe("");
 	await harness.session.prompt("/mw-spec-goal");
 	expect(generate).toHaveBeenCalledTimes(1);
 	expect(editor).toHaveBeenCalledTimes(1);
@@ -96,7 +103,7 @@ it.each([true, false])("preserves the alignment text with an existing empty goal
 	const updated = fs.readFileSync(file, "utf8");
 	expect(updated.match(/### spec_goal/g)).toHaveLength(1);
 	expect(updated.replace(`\n${hasHeading ? "" : "### spec_goal\n\n"}${goal}\n\n`, "")).toBe(template);
-	expect(appendKeyGoal("", docs, "alpha")).toBe(`## [mw] Current key goal (alpha)\n\n${goal}`);
+	expect(readKeyGoal(docs, "alpha")).toBe(goal);
 });
 
 it.each(["saved", "missing", "unowned"])("shows the %s goal without drafting or writing", async (state) => {
@@ -108,9 +115,9 @@ it.each(["saved", "missing", "unowned"])("shows the %s goal without drafting or 
 	);
 	await harness.session.prompt("/mw-spec-goal show");
 	if (state === "saved") {
-		expect(notify).toHaveBeenCalledWith(`## [mw] Current key goal (alpha)\n\n${goal}`, "info");
+		expect(notify).toHaveBeenCalledWith(`## [mw] Current key goal (alpha) [已关闭]\n\n${goal}`, "info");
 	} else if (state === "missing") {
-		expect(notify).toHaveBeenCalledWith("alpha 尚未填写 spec_goal。", "warning");
+		expect(notify).toHaveBeenCalledWith("alpha 尚未填写 spec_goal（开关：已关闭）。", "warning");
 	} else {
 		expect(notify).toHaveBeenCalledWith("请先在本窗口认领一个进行中的 SDD key。", "error");
 	}
@@ -159,3 +166,49 @@ it.each(["cancel editing", "decline save", "spec changed", "claim switched", "un
 		}
 	},
 );
+
+it.each([
+	["legacy four-line format", "Goal ID: alpha/GOAL-01\n目标: Short goal.\n范围边界: Extra.\n停止条件: Done."],
+	["overlong goal", `Goal ID: alpha/GOAL-01\n目标: ${"A".repeat(400)}`],
+])("rejects %s without modifying spec.md", async (_label, invalidGoal) => {
+	const { file, harness, editor, confirm, notify } = await setup();
+	editor.mockResolvedValue(invalidGoal);
+	await harness.session.prompt("/mw-spec-goal");
+	expect(confirm).not.toHaveBeenCalled();
+	expect(notify).toHaveBeenCalledWith(expect.stringContaining("请按两行填写简短的 spec_goal"), "error");
+	expect(fs.readFileSync(file, "utf8")).toBe(specification);
+});
+
+it("toggles per-key spec_goal on and off via /mw-spec-goal on|off without touching spec.md", async () => {
+	const saved = `# Spec\n\n## §0 Goal Alignment\n\n### spec_goal\n\n${goal}\n`;
+	const { file, docs, harness, notify, generate } = await setup(saved);
+	const toggleFile = path.join(docs, "alpha", SPEC_GOAL_CONFIG_FILE);
+
+	expect(isKeySpecGoalEnabled(docs, "alpha")).toBe(false);
+	expect(appendKeyGoal("", docs, "alpha")).toBe("");
+	expect(formatKeyGoalReanchor(docs, "alpha")).toBe("");
+
+	await harness.session.prompt("/mw-spec-goal on");
+	expect(generate).not.toHaveBeenCalled();
+	expect(isKeySpecGoalEnabled(docs, "alpha")).toBe(true);
+	expect(JSON.parse(fs.readFileSync(toggleFile, "utf8"))).toEqual({ enabled: true });
+	expect(appendKeyGoal("", docs, "alpha")).toBe(`## [mw] Current key goal (alpha)\n\n${goal}`);
+	expect(formatKeyGoalReanchor(docs, "alpha")).toContain(goal);
+
+	await harness.session.prompt("/mw-spec-goal show");
+	expect(notify).toHaveBeenLastCalledWith(`## [mw] Current key goal (alpha) [已开启]\n\n${goal}`, "info");
+
+	await harness.session.prompt("/mw-spec-goal off");
+	expect(isKeySpecGoalEnabled(docs, "alpha")).toBe(false);
+	expect(JSON.parse(fs.readFileSync(toggleFile, "utf8"))).toEqual({ enabled: false });
+	expect(appendKeyGoal("", docs, "alpha")).toBe("");
+	expect(formatKeyGoalReanchor(docs, "alpha")).toBe("");
+	expect(fs.readFileSync(file, "utf8")).toBe(saved);
+});
+
+it("refuses /mw-spec-goal on|off on an unowned key with zero write", async () => {
+	const { docs, harness, notify } = await setup(specification, "some-other-window:9");
+	await harness.session.prompt("/mw-spec-goal on");
+	expect(notify).toHaveBeenCalledWith("请先在本窗口认领一个进行中的 SDD key。", "error");
+	expect(fs.existsSync(path.join(docs, "alpha", SPEC_GOAL_CONFIG_FILE))).toBe(false);
+});

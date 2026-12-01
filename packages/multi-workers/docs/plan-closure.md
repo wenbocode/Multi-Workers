@@ -42,18 +42,21 @@ MW PM 在推进任务时，如果已经找到可行方向、正准备建议下�
 
 已经处于 `PLAN` 的旧计划可在推进前补齐这三节，并在已有功能流中补列必要路径。需要改变已经锁定的 AC 或 VC 时，沿用现有重开流程。
 
-## 复核范围和停止条件
+## 复核主线目标与剪枝
 
-在 `spec.md` 的 `§0 Goal Alignment` 下确认 `### spec_goal`。常规 SPEC 和 `/mw-spec-goal` 使用同一格式。
+`spec_goal` 按 key 粒度控制，**默认关闭**（配置保存在 `.agenticdoc/<key>/spec-goal.json`）。在认领该 key 的 pi 窗口内操作：
 
-在认领该 key 的 pi 窗口运行 `/mw-spec-goal show`，可查看已保存的完整目标。
+- `/mw-spec-goal on`：为当前 key 开启 `spec_goal`（启用 system prompt 注入、拐点回锚与 `scope_review` 校验）
+- `/mw-spec-goal off`：关闭当前 key 的 `spec_goal`（不修改 `spec.md` 与 `scope-review.json`）
+- `/mw-spec-goal show`：查看当前 key 的开关状态与已保存目标
+- `/mw-spec-goal`：为当前 SDD key 拟定并确认写入 `spec.md` 的 `### spec_goal`（两行，总长 ≤400 字）
 
 ```text
 Goal ID: ueperf-t43/GOAL-01
-目标: 让 T25 通过版本化 JSON 合同只读复验固定帧 CSV 完成证据。
-范围边界: 交付复验产品包，公共 C++ API、真实采集和父 key 接收另有归属。
-停止条件: 消费者能独立复验，错哈希明确失败，当前 AC 全部通过。
+目标: 让 T25 通过版本化 JSON 合同只读复验固定帧 CSV 完成证据，错哈希明确失败。
 ```
+
+不在 `spec_goal` 预写“不碰清单”或静态停止条件（已知不纳入项放 `spec.md` 的范围章节）。PM 在规划、拆卡、worker 回流、replan、切 key 和压缩接续时，对照主线执行剪枝自检：**砍掉这项改动、验证或论证，目标主线是不是就不能正确跑通（含目标本身要求的关键失败态）？能跑通就砍掉**，禁止过程发散（如顺手重构无关代码、把内部修复扩成通用公共 API/新 CLI、自造非目标对账脚本、追加边缘论证）。
 
 PM 逐项判断省略工作会让哪个现有 AC 或必要 FLOW 在真实入口失败，以及恢复该结果的最小工作。针对错哈希被接受，复核应指向 `verify`、`AC-305` 和具名非零退出。针对公共 C++ API 提案，现有 JSON 复验路径仍成立，复核结论应拒绝。必要性无法确认也应退回。范围调整走规格确认，replan 只承接原任务的验收范围。
 
@@ -87,4 +90,4 @@ PM 逐项判断省略工作会让哪个现有 AC 或必要 FLOW 在真实入口�
 
 交互式 PM 和 autopilot 会在 `PLAN → TASKS` 阻断范围问题。命令行使用 `python <MW 安装目录>/scope_review.py <项目根目录> <key> --advance` 经过同样的检查推进阶段。省略 `--advance` 只检查。直接运行外部 AgenticTask 原生脚本只执行原生闭环检查。
 
-已有 §0 的 key 要补齐四行目标和复核。没有 §0 和范围复核记录的旧 key、Codex-lite 与框架内部无卡调度沿用各自入口。
+已有 §0 的 key 要补齐简短两行目标和复核。没有 §0 和范围复核记录的旧 key、Codex-lite 与框架内部无卡调度沿用各自入口。

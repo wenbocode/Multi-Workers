@@ -54,6 +54,7 @@ import {
 	RESERVED_INDEX_NAMES,
 	syntheticClaimLive,
 } from "../shared/index-store.ts";
+import { formatKeyGoalReanchor } from "../shared/key-goal.ts";
 import { runConcurrencyCommand } from "../shared/model-concurrency-extension.ts";
 import type { DoctorJson, MwCliResult } from "../shared/mw-runner.ts";
 import {
@@ -4122,6 +4123,7 @@ export function registerSwitchKeyTool(
 					: "";
 			// pm-state.md mirror sync failure is visible but non-fatal (D-108).
 			const syncNote = claimSyncWarningText(trimmed, result.claimSync);
+			const goalAnchor = formatKeyGoalReanchor(agenticdocRoot, trimmed);
 			return {
 				content: [
 					{
@@ -4132,7 +4134,8 @@ export function registerSwitchKeyTool(
 							"This window now watches it; the bottom widget shows its live progress. " +
 							"Only this window's previous active keys were marked idle." +
 							auditNote +
-							(syncNote === "" ? "" : `\n\n${syncNote}`),
+							(syncNote === "" ? "" : `\n\n${syncNote}`) +
+							(goalAnchor ? `\n\n${goalAnchor}` : ""),
 					},
 				],
 				details: undefined,

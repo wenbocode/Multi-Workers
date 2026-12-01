@@ -1,8 +1,12 @@
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { keyNameRefusal } from "./index-store.ts";
+import { GOAL_REANCHOR_PROMPT } from "./spec-goal-prompt.ts";
 
 const KEY_GOAL_HEADING = "## [mw] Current key goal";
+export const KEY_GOAL_REANCHOR_HEADING = "[mw 主线回锚]";
+export const SPEC_GOAL_CONFIG_FILE = "spec-goal.json";
 const GOAL_ALIGNMENT = /^(?:§0(?:\s|$)|Goal Alignment$)/i;
 const SPEC_GOAL = /^spec_goal$/;
 
@@ -104,21 +108,74 @@ export function insertKeySpecGoal(spec: string, goal: string): string | undefine
 	return updated;
 }
 
-export function appendKeyGoal(systemPrompt: string, docRoot: string, key: string | undefined): string {
-	if (!key || keyNameRefusal(key) || systemPrompt.includes(KEY_GOAL_HEADING)) return systemPrompt;
+export function isKeySpecGoalEnabled(docRoot: string, key: string | undefined): boolean {
+	if (!key || keyNameRefusal(key)) return false;
+	try {
+		const root = fs.realpathSync(docRoot);
+		const expected = path.join(root, key, SPEC_GOAL_CONFIG_FILE);
+		const resolved = fs.realpathSync(expected);
+		if (path.relative(expected, resolved) !== "" || !fs.statSync(resolved).isFile()) return false;
+		const parsed: unknown = JSON.parse(fs.readFileSync(resolved, "utf8").replace(/^\uFEFF/, ""));
+		return (
+			typeof parsed === "object" &&
+			parsed !== null &&
+			!Array.isArray(parsed) &&
+			(parsed as Record<string, unknown>).enabled === true
+		);
+	} catch {
+		return false;
+	}
+}
+
+export function writeKeySpecGoalEnabled(docRoot: string, key: string, enabled: boolean): void {
+	if (!key || keyNameRefusal(key)) throw new Error("无效的 key 名称。");
+	const root = fs.realpathSync(docRoot);
+	const keyDir = path.join(root, key);
+	fs.mkdirSync(keyDir, { recursive: true });
+	const resolvedDir = fs.realpathSync(keyDir);
+	if (path.relative(keyDir, resolvedDir) !== "" || !fs.statSync(resolvedDir).isDirectory())
+		throw new Error("key 目录必须位于控制工作区内。");
+	const target = path.join(resolvedDir, SPEC_GOAL_CONFIG_FILE);
+	if (
+		fs.existsSync(target) &&
+		(path.relative(target, fs.realpathSync(target)) !== "" || !fs.statSync(target).isFile())
+	)
+		throw new Error("spec-goal.json 必须是控制工作区内的常规文件。");
+	const temporary = path.join(resolvedDir, `.spec-goal-toggle-${randomUUID()}.tmp`);
+	try {
+		fs.writeFileSync(temporary, `${JSON.stringify({ enabled }, null, 2)}\n`, { flag: "wx" });
+		fs.renameSync(temporary, target);
+	} finally {
+		fs.rmSync(temporary, { force: true });
+	}
+}
+
+export function readKeyGoal(docRoot: string, key: string | undefined): string {
+	if (!key || keyNameRefusal(key)) return "";
 	const mwLite = readKeyDoc(docRoot, key, "mw_lite.md");
 	const mwLiteHeader = mwLite.split(/^##[ \t]+/m, 1)[0];
 	const legacyLite = readKeyDoc(docRoot, key, "codex_doc.md");
 	const legacyHeader = legacyLite.split(/^##[ \t]+/m, 1)[0];
-	let goal = "";
 	if (/^- Workflow:[ \t]*mw-lite[ \t]*$/m.test(mwLiteHeader)) {
-		goal = sectionBody(mwLite, 2, /^目标$/);
-	} else if (/^- Workflow:[ \t]*codex-lite[ \t]*$/m.test(legacyHeader)) {
-		goal = sectionBody(legacyLite, 2, /^目标$/);
-	} else {
-		goal = specGoal(readKeyDoc(docRoot, key, "spec.md"));
+		return sectionBody(mwLite, 2, /^目标$/);
 	}
+	if (/^- Workflow:[ \t]*codex-lite[ \t]*$/m.test(legacyHeader)) {
+		return sectionBody(legacyLite, 2, /^目标$/);
+	}
+	return specGoal(readKeyDoc(docRoot, key, "spec.md"));
+}
+
+export function appendKeyGoal(systemPrompt: string, docRoot: string, key: string | undefined): string {
+	if (!key || systemPrompt.includes(KEY_GOAL_HEADING) || !isKeySpecGoalEnabled(docRoot, key)) return systemPrompt;
+	const goal = readKeyGoal(docRoot, key);
 	if (!goal) return systemPrompt;
 	const block = `${KEY_GOAL_HEADING} (${key})\n\n${goal}`;
 	return systemPrompt ? `${systemPrompt}\n\n${block}` : block;
+}
+
+export function formatKeyGoalReanchor(docRoot: string, key: string | undefined): string {
+	if (!key || !isKeySpecGoalEnabled(docRoot, key)) return "";
+	const goal = readKeyGoal(docRoot, key);
+	if (!goal) return "";
+	return `${KEY_GOAL_REANCHOR_HEADING} (${key})\n${goal}\n${GOAL_REANCHOR_PROMPT}`;
 }

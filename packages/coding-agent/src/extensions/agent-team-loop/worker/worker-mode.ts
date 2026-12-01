@@ -77,7 +77,7 @@ import { roleForTaskType } from "../shared/dispatch-models.ts";
 import { openFixedAllocation } from "../shared/fixed-child-budget.ts";
 import { formatHeartbeatAge, HEARTBEAT_INTERVAL_MS } from "../shared/heartbeat.ts";
 import { IndexStore, normalizeKey } from "../shared/index-store.ts";
-import { appendKeyGoal } from "../shared/key-goal.ts";
+import { appendKeyGoal, formatKeyGoalReanchor } from "../shared/key-goal.ts";
 import { atomicWriteJson } from "../shared/local-selection-store.ts";
 import { controlRootFromTaskPath } from "../shared/paths.ts";
 import { MW_RUN_DETACHED_TOOL, registerRunDetachedTool } from "../shared/run-detached.ts";
@@ -4547,6 +4547,7 @@ export async function workerModeActivate(pi: ExtensionAPI, options?: WorkerModeO
 		// processing" — followUp queues the steer as its own turn after the current
 		// one, so in-flight work is never disrupted (smoke-validated 2026-09-09).
 		// Both role branches keep followUp; only the wording differs (VC-004).
+		const goalAnchor = formatKeyGoalReanchor(meta.trueAgenticdocRoot, runState.owner_key);
 		pi.sendUserMessage(
 			checkpointSteerText({
 				elapsedMs,
@@ -4554,7 +4555,7 @@ export async function workerModeActivate(pi: ExtensionAPI, options?: WorkerModeO
 				progressPath: path.join(taskDir, "progress.md"),
 				hasWriteTools: hasWriteTool,
 				narrowTool: WORKER_FILE_TOOL,
-			}),
+			}) + (goalAnchor ? `\n\n${goalAnchor}` : ""),
 			{ deliverAs: "followUp" },
 		);
 	}

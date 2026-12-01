@@ -3,7 +3,9 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { Type } from "typebox";
 import type { ExtensionAPI } from "../../../core/extensions/types.ts";
+import { formatKeyGoalReanchor } from "../shared/key-goal.ts";
 import { findMwPy, PYTHON_EXE } from "../shared/mw-runner.ts";
+import { agenticdocRoot } from "../shared/paths.ts";
 
 export function requestReplan(project: string, args: Record<string, unknown>): Record<string, unknown> {
 	const mw = findMwPy();
@@ -130,7 +132,12 @@ export function registerReplanTool(pi: ExtensionAPI, project: string, claim: () 
 		executionMode: "sequential",
 		async execute(_id, params) {
 			const result = requestReplan(project, { ...params, claim: claim() });
-			return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };
+			const content: Array<{ type: "text"; text: string }> = [{ type: "text", text: JSON.stringify(result) }];
+			if (params.operation === "inspect" || params.operation === "preview") {
+				const anchor = formatKeyGoalReanchor(agenticdocRoot(project), params.key);
+				if (anchor) content.push({ type: "text", text: anchor });
+			}
+			return { content, details: result };
 		},
 	});
 }

@@ -3705,9 +3705,10 @@ def _phase_writer_prompt(key: str, phase: str, nxt: str) -> str:
 def _plan_phase_instructions(phase: str) -> str:
     if phase == "spec":
         return (
-            "在 spec.md 的 §0 写 ### spec_goal，正文依次四行："
-            "Goal ID: <key>/GOAL-01、目标: …、范围边界: …、停止条件: …。"
-            "明示使用者能完成的动作、容易误纳入的相邻工作及可观察的收工条件。"
+            "在 spec.md 的 §0 写 ### spec_goal，正文依次两行（总长 ≤400 字）："
+            "Goal ID: <key>/GOAL-01 与 目标: …。"
+            "用一两句话写清能指导全部任务的主线目标，不列预定义不碰清单、不写静态停止条件或复述 AC；"
+            "过程中对照主线做“缺了能不能正确跑通”剪枝并禁止发散。"
             "从规格事实提取。缺少依据的字段标记 [NEEDS-CONFIRMATION]。\n"
         )
     design_rule = (

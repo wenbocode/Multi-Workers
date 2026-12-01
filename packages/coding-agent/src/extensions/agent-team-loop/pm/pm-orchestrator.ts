@@ -30,7 +30,7 @@ import {
 	keyStateDocPaths,
 	ownerEvidenceCurrent,
 } from "../shared/index-store.ts";
-import { appendKeyGoal } from "../shared/key-goal.ts";
+import { appendKeyGoal, formatKeyGoalReanchor } from "../shared/key-goal.ts";
 import { LocalSelectionStore } from "../shared/local-selection-store.ts";
 import {
 	findMwPy,
@@ -54,7 +54,7 @@ import {
 	type RunIdentityRefusal,
 	readRunState,
 } from "../shared/run-store.ts";
-import { SPEC_GOAL_GUIDANCE } from "../shared/spec-goal-prompt.ts";
+import { GOAL_PRUNING_PROTOCOL, SPEC_GOAL_GUIDANCE } from "../shared/spec-goal-prompt.ts";
 import { readTaskHeaderScalar, readTaskType } from "../shared/task-frontmatter.ts";
 import { type WorkerEntry, type WorkerStatus, WorkerStore, workerOwnerKey } from "../shared/worker-store.ts";
 import { registerPmWriteJournal } from "../shared/write-journal.ts";
@@ -2340,11 +2340,13 @@ export function startWorkerPollLoop(
 							? `\nworker-deadline: ${run.run_id}。用 read_worker_progress 按 run ID 查看最后进度和活动，用 replan_tasks inspect 核对验收与产物。`
 							: `\n延续本 run 的任务卡在头部使用 parent_worker_run: ${run.run_id}。`
 						: "";
+				const goalAnchor = formatKeyGoalReanchor(agenticdocRoot, watch.key);
 				const continuation =
 					(entry.status === "done"
 						? "[mw] worker 已完成：验收本次交付，按现有计划推进就绪工作。ack_worker_result（或 /mw ack all）只确认已读。"
 						: `[mw] worker 终态回读（key=${watch.key}, task=${entry.taskKey}）。${PM_CONTINUE_HINT}`) +
-					parentHint;
+					parentHint +
+					(goalAnchor ? `\n\n${goalAnchor}` : "");
 				const body = readOutputBody(taskDir);
 				if (body) {
 					deliverWorkerResult(pi, `${header}:\n\n${body}\n\n${continuation}`);
@@ -2445,12 +2447,15 @@ export function startWorkerPollLoop(
  * the text on every run). */
 export const PARALLEL_PROTOCOL_MARKER = "[mw] 并行优先协议";
 
+export const GOAL_REANCHOR_ENTRY_TYPE = "agent-team-loop:goal-reanchor";
+
 /** A static suffix keeps the PM prompt prefix cacheable. before_agent_start
  * keeps it out of session history, and worker mode never registers this hook. */
 export const PARALLEL_PROTOCOL = [
 	`${PARALLEL_PROTOCOL_MARKER}（PM 常驻规则）`,
 	"一个 key 交付一个竖切。先定一条能在目标环境走通的用户路径，再在一页 spec 写可独立验收的结果、下游实际依赖的接口或产物和不超过 5 条 AC，然后写卡。预计超过 10 张卡就在 spec 阶段拆 key，并明确各自验收归属。",
 	`在 spec.md 的 §0 写 ### spec_goal，replan 沿用已确认的目标和 AC。${SPEC_GOAL_GUIDANCE}`,
+	GOAL_PRUNING_PROTOCOL,
 	"先执行最小验证，按观察结果推进。可直接读代码回答的问题由 PM 查证。确需独立调研时用 type: research，每卡写一份独立证据。用户仅要求讨论时按讨论范围回答，缺少授权时说明具体待决事项。",
 	"在 design.md 的 Function Flow 写“### 必要功能路径”表，列 | FLOW-001 | 真实入口或触发 | 可观察结果 | 逗号分隔的 VC |，覆盖必要的正常和失败路径。",
 	"在 plan.md 用“## 计划裁剪”说明取舍。用“## 保留任务”表列 | T-001-slug | 产出 |。用“## 闭环覆盖”表为每条 AC 和 FLOW 列 | AC-001 或 FLOW-001 | 逗号分隔的任务 ID 或 existing: evidence/文件 | 逗号分隔的 VC |。复用能力时先实测并保存证据。按 MW docs/plan-closure.md 写 scope-review.json。通过 PLAN → TASKS 门禁后按保留任务拆卡。",
@@ -3527,6 +3532,11 @@ export function pmActivate(
 	// blocked at the tool layer and the agent is pointed at the script.
 	registerPmStateGuard(pi, projectDir, agenticdocRoot);
 
+	let pendingCompactReanchor = false;
+	pi.on("session_compact", () => {
+		pendingCompactReanchor = true;
+	});
+
 	// Parallel-first protocol (mw-parallel-protocol): append the constant block
 	// to this run's system prompt. Appending (never replacing) preserves what
 	// other extensions chained in before us.
@@ -3538,7 +3548,20 @@ export function pmActivate(
 		}
 		const key = watch.key ? claimedPmKey(projectDir, watch.key) : undefined;
 		const systemPrompt = appendKeyGoal(withRole, agenticdocRoot, key);
-		if (systemPrompt !== base) return { systemPrompt };
+		let message: { customType: string; content: string; display: boolean } | undefined;
+		if (pendingCompactReanchor) {
+			pendingCompactReanchor = false;
+			const anchor = formatKeyGoalReanchor(agenticdocRoot, key);
+			if (anchor) {
+				message = { customType: GOAL_REANCHOR_ENTRY_TYPE, content: anchor, display: false };
+			}
+		}
+		if (systemPrompt !== base || message) {
+			return {
+				...(systemPrompt !== base ? { systemPrompt } : {}),
+				...(message ? { message } : {}),
+			};
+		}
 	});
 
 	// Start worker status poll loop (setInterval is safe; displaySummary inside fires later)

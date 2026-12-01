@@ -13,8 +13,21 @@ import mw_common
 from pm_state import atomic_write
 
 REVIEW_FILE = "scope-review.json"
+SPEC_GOAL_CONFIG_FILE = "spec-goal.json"
 KEY = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 ANCHOR = re.compile(r"(?:AC|FLOW)-\d+")
+
+
+def spec_goal_enabled(key_dir: Path) -> bool:
+    """Per-key spec_goal toggle (.agenticdoc/<key>/spec-goal.json); default OFF."""
+    cfg = key_dir / SPEC_GOAL_CONFIG_FILE
+    try:
+        if cfg.resolve() != cfg or not cfg.is_file():
+            return False
+        data = json.loads(cfg.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, dict) and data.get("enabled") is True
 
 
 def read(path: Path) -> str:
@@ -72,18 +85,19 @@ class Scope:
         self.task_anchors: dict[str, set[str]] = {}
         if KEY.fullmatch(key_dir.name) is None or key_dir.name.endswith("."):
             raise ValueError("invalid key for scope review")
+        if not spec_goal_enabled(key_dir):
+            return
         spec = visible(read(key_dir / "spec.md"))
         alignment = section(spec, 2, r"(?:§0(?:[ \t]+[^\n]*)?|(?i:Goal Alignment))")
         goal = section(alignment or "", 3, "spec_goal") or ""
         file = key_dir / REVIEW_FILE
         if alignment is None and not file.exists():
             return
-        labels = ("目标: ", "范围边界: ", "停止条件: ")
         lines = goal.splitlines()
-        if (len(lines) != 4 or lines[0] != f"Goal ID: {key_dir.name}/GOAL-01"
-                or any(not line.startswith(label) or not line[len(label):].strip()
-                       for label, line in zip(labels, lines[1:]))):
-            raise ValueError("spec_goal requires Goal ID, 目标, 范围边界 and 停止条件")
+        if (len(lines) != 2 or lines[0] != f"Goal ID: {key_dir.name}/GOAL-01"
+                or not lines[1].startswith("目标: ") or not lines[1][len("目标: "):].strip()
+                or len(goal) > 400):
+            raise ValueError("spec_goal requires concise Goal ID and 目标 (<=400 chars)")
         if "[NEEDS-CONFIRMATION]" in goal:
             raise ValueError("resolve spec_goal clarification before proceeding")
         self.plan = read(key_dir / "plan.md")

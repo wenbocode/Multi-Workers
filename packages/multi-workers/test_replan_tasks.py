@@ -963,9 +963,7 @@ def test_trim_inventory_only_surfaces_active_workers(fixture):
 
 AMEND_GOAL = (
     "Goal ID: demo/GOAL-01\n"
-    "目标: 只读复核同一份合同证据并交付报告。\n"
-    "范围边界: 只核对现有工件，不改验收标准。\n"
-    "停止条件: 报告存在且逐项判定完整。"
+    "目标: 只读复核同一份合同证据并交付完整逐项判定报告。"
 )
 AMEND_REASON = "three artifact paths in the card pointed at the project root instead of the key directory"
 
@@ -978,6 +976,7 @@ def amend_fixture(tmp_path):
     put(key.parent / "_index.parallel", "| demo | active | EXECUTE | host:1 | | | now |\n")
     base = card("original", "AC-001 AC-002")
     put(key / "tasks/base.md", base)
+    put(key / scope_review.SPEC_GOAL_CONFIG_FILE, json.dumps({"enabled": True}))
     put(key / "spec.md", "## §0 Goal Alignment\n### spec_goal\n" + AMEND_GOAL
         + "\n\n## AC\n| AC-001 | 合同 |\n| AC-002 | 证据 |\n")
     put(key / "plan.md", "## 保留任务\n| 任务 | 产出 |\n| --- | --- |\n| T-base | 复核 |\n"

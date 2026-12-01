@@ -10,9 +10,7 @@ from autopilot import advance, dispatch
 
 GOAL = (
     "Goal ID: ueperf-t43/GOAL-01\n"
-    "目标: T25 通过版本化 JSON 合同只读复验固定帧 CSV 完成证据。\n"
-    "范围边界: T43 交付 JSON 消费合同，公共 C++ API 和真实采集另有归属。\n"
-    "停止条件: 正控复验通过，缺件、篡改或错哈希具名失败，当前 AC 全部通过。"
+    "目标: T25 通过版本化 JSON 合同只读复验固定帧 CSV 完成证据，正控复验通过且错哈希具名失败。"
 )
 FIX = "修复错哈希被接受，verify 对不匹配的预期哈希具名返回非零"
 EXTRA = "新增公共 C++ API，方便 T25 直接调用 evaluator"
@@ -45,6 +43,7 @@ def card(deliverable):
 @pytest.fixture
 def t43(tmp_path):
     key = tmp_path.resolve() / ".agenticdoc" / "ueperf-t43"
+    write(key / scope_review.SPEC_GOAL_CONFIG_FILE, json.dumps({"enabled": True}))
     write(key / "spec.md", f"## §0 Goal Alignment\n### spec_goal\n{GOAL}\n\n## AC\n| AC-305 | 固定哈希复验 |\n")
     write(key.parent / "target.yml", "active: single\n")
     write(key / "plan.md",
@@ -129,3 +128,33 @@ def test_replan_requires_exact_scope_review_even_with_same_ac(t43):
     write(key / "spec.md", scope_review.read(key / "spec.md").replace("正控复验通过", "无需复验"))
     with pytest.raises(ValueError, match="review current goal_sha256"):
         replan.preview(key.parents[1], key, current, good)
+
+
+@pytest.mark.parametrize(
+    "bad_goal",
+    [
+        "Goal ID: ueperf-t43/GOAL-01\n目标: 短目标。\n范围边界: 多余。\n停止条件: 多余。",
+        f"Goal ID: ueperf-t43/GOAL-01\n目标: {'长' * 400}",
+    ],
+)
+def test_scope_review_rejects_verbose_or_four_line_spec_goal(t43, bad_goal):
+    key, _ = t43
+    write(key / "spec.md", f"## §0 Goal Alignment\n### spec_goal\n{bad_goal}\n\n## AC\n| AC-305 | 固定哈希复验 |\n")
+    refusal = scope_review.plan_refusal(key)
+    assert refusal is not None and "Goal ID and 目标" in refusal
+
+
+@pytest.mark.parametrize("toggle_content", [None, json.dumps({"enabled": False}), "{bad-json"])
+def test_scope_review_disabled_by_default_skips_goal_and_review_checks(t43, toggle_content):
+    key, _ = t43
+    cfg = key / scope_review.SPEC_GOAL_CONFIG_FILE
+    if toggle_content is None:
+        cfg.unlink()
+    else:
+        write(cfg, toggle_content)
+    # Even with broken spec_goal and removed scope-review.json, disabled key passes cleanly.
+    write(key / "spec.md", "## §0 Goal Alignment\n### spec_goal\nnot-valid\n")
+    (key / scope_review.REVIEW_FILE).unlink()
+    assert scope_review.spec_goal_enabled(key) is False
+    assert scope_review.plan_refusal(key) is None
+    assert scope_review.Scope(key).reviews is None
