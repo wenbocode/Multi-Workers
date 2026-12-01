@@ -1,0 +1,527 @@
+"""Frozen, fail-closed control-source -> dual-game deployment.
+
+Only execute mutates the mirror. P4 ownership is explicit; removals require an
+already-open delete in the selected CL (this tool never issues a delete command).
+Plans expire after 24 hours and are single-attempt: re-plan after any attempt.
+"""
+from __future__ import annotations
+
+import argparse
+from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
+import difflib
+import hashlib
+import json
+import os
+from pathlib import Path, PureWindowsPath
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import uuid
+
+import mw_common
+
+IGNORED = {s.casefold() for s in ("Binaries", "Intermediate", "Saved", "DerivedDataCache", ".git")}
+PLAN_MAX_AGE = timedelta(hours=24)
+STATUSES = {"added", "removed", "modified", "identical"}
+HASH_RE = re.compile(r"[a-f0-9]{64}")
+ID_RE = re.compile(r"[a-f0-9]{32}")
+Runner = Callable[..., subprocess.CompletedProcess]
+
+
+class DeployError(ValueError):
+    """An actionable refusal, never a partial success."""
+
+
+def _identity(path: Path | str) -> str:
+    return os.path.normcase(os.path.normpath(os.path.realpath(path)))
+
+
+def _contains(parent: Path | str, child: Path | str) -> bool:
+    parent, child = _identity(parent), _identity(child)
+    try:
+        return os.path.commonpath([parent, child]) == parent
+    except ValueError:
+        return False
+
+
+def _relative(value: object, field: str) -> str:
+    if not isinstance(value, str) or not value.strip() or "\x00" in value:
+        raise DeployError(f"{field} must be a nonempty relative path")
+    windows = PureWindowsPath(value)
+    parts = value.replace("\\", "/").split("/")
+    if windows.drive or windows.root or Path(value).is_absolute() or any(p in ("", ".", "..") for p in parts):
+        raise DeployError(f"{field}: absolute/root/traversal paths are forbidden: {value!r}")
+    # Colons, wildcard/revision syntax and trailing dots/spaces are ambiguous on
+    # Windows/P4, even if a POSIX host happens to accept them as filenames.
+    if any(any(c in p for c in ':*?<>|#@%') or p.endswith((" ", ".")) for p in parts):
+        raise DeployError(f"{field}: ambiguous path: {value!r}")
+    return "/".join(parts)
+
+
+def _under(root: Path | str, relative: str) -> Path:
+    root = Path(root)
+    path = root.joinpath(*_relative(relative, "path").split("/"))
+    if not _contains(root, path) or _identity(root) == _identity(path):
+        raise DeployError(f"path escapes root: {path}")
+    return path
+
+
+def _state(control: Path | str) -> Path:
+    return _under(control, ".mw/ue-deploy")
+
+
+def _cl(value: object) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not re.fullmatch(r"[1-9][0-9]*", str(value)):
+        raise DeployError("cl must be an existing positive numbered P4 changelist")
+    return str(value)
+
+
+def load_deploy_config(project: Path | str, *, cl: str | None = None, toolchain: str | None = None) -> dict:
+    """Read the existing target resolver and local config without creating files."""
+    target = mw_common.load_target_config(Path(project).resolve())
+    if target["mode"] != "dual":
+        raise DeployError("ue-deploy requires dual mode")
+    control = Path(_identity(target["control_root"]))
+    game = Path(_identity(mw_common.workspace_root(target)))
+    engine = Path(_identity(target["engine_root"])) if target.get("engine_root") else None
+    if _contains(control, game) or _contains(game, control):
+        raise DeployError("control and game roots must be distinct, non-overlapping trees")
+    raw = json.loads(_under(control, ".mw/ue-deploy.json").read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise DeployError("ue-deploy.json must be an object")
+    source_rel = _relative(raw.get("source"), "source")
+    mirror_rel = _relative(raw.get("mirror"), "mirror")
+    source, mirror = _under(control, source_rel), _under(game, mirror_rel)
+    if not source.is_dir() or not mirror.is_dir():
+        raise DeployError("source and mirror must both be existing directories")
+    if engine and (_contains(engine, mirror) or _contains(mirror, engine)):
+        raise DeployError("mirror must not overlap the engine root")
+    state = _state(control)
+    if _contains(source, state) or _contains(state, source):
+        raise DeployError("source must not overlap deployment state")
+    name = toolchain if toolchain is not None else raw.get("toolchain")
+    if not isinstance(raw.get("toolchain"), str) or not raw["toolchain"].strip():
+        raise DeployError("toolchain is required in ue-deploy.json")
+    commands = target.get("toolchain") or {}
+    if not isinstance(name, str) or name not in commands:
+        raise DeployError(f"no toolchain command named {name!r} (configured: {', '.join(commands) or 'none'})")
+    if re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", name) is None:
+        raise DeployError("toolchain name must not contain path separators or command-line flags")
+    # Catch unresolvable placeholders before any plan/deployment write.
+    mw_common.render_toolchain_command(commands[name], target)
+    include = raw.get("include")
+    if include is not None:
+        if not isinstance(include, list) or not include:
+            raise DeployError("include must be a nonempty array of relative paths when supplied")
+        include = sorted({_relative(item, "include") for item in include})
+        for item in include:
+            _under(source, item)
+            _under(mirror, item)
+    return {
+        "roots": {"control": str(control), "game": str(game), "engine": str(engine) if engine else None,
+                  "source": _identity(source), "mirror": _identity(mirror)},
+        "toolchain": name, "cl": _cl(cl if cl is not None else raw.get("cl")), "include": include,
+    }
+
+
+def _selected(relative: str, include: list[str] | None) -> bool:
+    return include is None or any(relative == p or relative.startswith(p + "/") for p in include)
+
+
+def _inventory(root: Path, include: list[str] | None) -> dict[str, Path]:
+    files: dict[str, Path] = {}
+    def fail(error: OSError) -> None:
+        raise error
+    for directory, dirs, names in os.walk(root, followlinks=False, onerror=fail):
+        dirs[:] = sorted(d for d in dirs if d.casefold() not in IGNORED)
+        for name in dirs + names:
+            path = Path(directory) / name
+            rel = path.relative_to(root).as_posix()
+            if any(p.casefold() in IGNORED for p in rel.split("/")):
+                continue
+            if path.is_symlink() or os.path.isjunction(path):
+                raise DeployError(f"linked entries are forbidden in deployment trees: {path}")
+            _under(root, rel)
+            if name in names and _selected(rel, include):
+                if not path.is_file():
+                    raise DeployError(f"not a regular file: {path}")
+                files[rel] = path
+    return files
+
+
+def run_p4(args: list[str], *, cwd: Path | str, runner: Runner | None = None) -> str:
+    """The closed command table is also enforced for injected runners."""
+    verb = args[1] if args and args[0] == "-ztag" and len(args) > 1 else (args[0] if args else "")
+    if verb not in {"opened", "edit", "add", "reopen"}:
+        raise DeployError(f"P4 command is not allowed: {verb}")
+    result = (runner or subprocess.run)(["p4", *args], cwd=str(cwd), capture_output=True,
+                                        text=True, encoding="utf-8", errors="replace", check=False)
+    if result.returncode != 0:
+        # `opened` reports an unopened file with exit 1; all other failures
+        # (connection/auth/client errors) remain hard failures.
+        if verb == "opened" and "not opened on this client" in (result.stderr or "").lower():
+            return ""
+        raise DeployError(f"P4 {verb} failed ({result.returncode}): {result.stderr or result.stdout}")
+    return result.stdout or ""
+
+
+def _opened(config: dict, path: Path, runner: Runner | None) -> str | None:
+    # Query by exact local file, not guessed suffixes of depot/client paths.
+    # P4 resolves the client view; tagged change/action prove CL membership.
+    text = run_p4(["-ztag", "opened", "-c", config["cl"], str(path)],
+                  cwd=config["roots"]["game"], runner=runner)
+    changes = re.findall(r"^\.\.\. change (\S+)\s*$", text, re.MULTILINE)
+    actions = re.findall(r"^\.\.\. action (\S+)\s*$", text, re.MULTILINE)
+    if changes == [config["cl"]] and len(actions) == 1:
+        return actions[0]
+    return None
+
+
+def build_diff(config: dict, *, check_cl: bool = False, runner: Runner | None = None) -> dict:
+    source, mirror = Path(config["roots"]["source"]), Path(config["roots"]["mirror"])
+    before, after = _inventory(mirror, config["include"]), _inventory(source, config["include"])
+    files = []
+    for relative in sorted(before.keys() | after.keys()):
+        old = mw_common.sha256_eol_normalized(before[relative]) if relative in before else None
+        new = mw_common.sha256_eol_normalized(after[relative]) if relative in after else None
+        status = "added" if old is None else "removed" if new is None else "identical" if old == new else "modified"
+        files.append({"path": relative, "status": status, "before": old, "after": new})
+    missing = []
+    if check_cl:
+        if config["cl"] is None:
+            raise DeployError("a numbered CL is required for ownership checks")
+        for entry in files:
+            if entry["status"] != "identical":
+                action = _opened(config, _under(mirror, entry["path"]), runner)
+                expected = {"delete", "move/delete"} if entry["status"] == "removed" else {"add", "edit", "move/add", "integrate", "branch"}
+                if action not in expected:
+                    missing.append(entry["path"])
+    return {"roots": config["roots"], "files": files, "cl_missing": missing}
+
+
+def render_diff(diff: dict, *, stat_only: bool = False) -> str:
+    lines = []
+    counts = {s: 0 for s in sorted(STATUSES)}
+    for entry in diff["files"]:
+        counts[entry["status"]] += 1
+        lines.append(f"{entry['status']:9} {entry['path']}")
+        if entry["status"] == "identical" or stat_only:
+            continue
+        relative = entry["path"]
+        old = _under(diff["roots"]["mirror"], relative).read_bytes() if entry["before"] is not None else b""
+        new = _under(diff["roots"]["source"], relative).read_bytes() if entry["after"] is not None else b""
+        try:
+            if b"\0" in old or b"\0" in new:
+                raise UnicodeError()
+            old_text = old.decode("utf-8").replace("\r\n", "\n")
+            new_text = new.decode("utf-8").replace("\r\n", "\n")
+        except UnicodeError:
+            lines.append(f"Binary files differ ({len(old)} -> {len(new)} bytes)")
+            continue
+        lines.extend(line.rstrip("\n") for line in difflib.unified_diff(
+            old_text.splitlines(keepends=True), new_text.splitlines(keepends=True),
+            fromfile=f"a/{relative}" if entry["before"] is not None else "/dev/null",
+            tofile=f"b/{relative}" if entry["after"] is not None else "/dev/null"))
+    lines.append("stat: " + " ".join(f"{s}={n}" for s, n in counts.items()))
+    lines.extend("cl_missing: " + path for path in diff["cl_missing"])
+    return "\n".join(lines) + "\n"
+
+
+def _digest(plan: dict) -> str:
+    frozen = {key: value for key, value in plan.items() if key != "diff_sha256"}
+    return hashlib.sha256(json.dumps(frozen, sort_keys=True, ensure_ascii=False,
+                                     separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest()
+
+
+def make_plan(config: dict, diff: dict | None = None) -> dict:
+    diff = build_diff(config) if diff is None else diff
+    plan = {"id": uuid.uuid4().hex, "created_at": datetime.now(timezone.utc).isoformat(),
+            "roots": diff["roots"], "files": diff["files"], "toolchain": config["toolchain"],
+            "cl": config["cl"], "include": config["include"]}
+    plan["diff_sha256"] = _digest(plan)
+    directory = _under(_state(config["roots"]["control"]), plan["id"])
+    directory.mkdir(parents=True, exist_ok=False)
+    path = directory / "plan.json"
+    with path.open("x", encoding="utf-8", newline="\n") as handle:
+        handle.write(json.dumps(plan, indent=2, ensure_ascii=False) + "\n")
+    return plan
+
+
+def load_plan(config: dict, plan_id: str) -> dict:
+    if not isinstance(plan_id, str) or ID_RE.fullmatch(plan_id) is None:
+        raise DeployError("--plan must be a plan id, not a path")
+    path = _under(_state(config["roots"]["control"]), plan_id + "/plan.json")
+    plan = json.loads(path.read_text(encoding="utf-8"))
+    expected = {"id", "created_at", "roots", "files", "toolchain", "cl", "include", "diff_sha256"}
+    if not isinstance(plan, dict) or set(plan) != expected or plan.get("diff_sha256") != _digest(plan):
+        raise DeployError("plan diff_sha256 mismatch or invalid schema (plan edited)")
+    if plan["id"] != plan_id:
+        raise DeployError("plan id mismatch")
+    for key in ("roots", "toolchain", "cl", "include"):
+        if plan[key] != config[key]:
+            raise DeployError(f"plan {key} differs from current configuration; create a new plan")
+    try:
+        created = datetime.fromisoformat(plan["created_at"])
+        now = datetime.now(timezone.utc)
+        if created.tzinfo is None or created > now or now - created > PLAN_MAX_AGE:
+            raise ValueError("expired/future/naive timestamp")
+    except (TypeError, ValueError) as exc:
+        raise DeployError(f"invalid plan timestamp: {exc}") from exc
+    if not isinstance(plan["files"], list):
+        raise DeployError("invalid plan file list")
+    paths = []
+    for entry in plan["files"]:
+        if not isinstance(entry, dict) or set(entry) != {"path", "status", "before", "after"}:
+            raise DeployError("invalid plan file entry")
+        relative = _relative(entry["path"], "plan file")
+        if not _selected(relative, config["include"]) or any(p.casefold() in IGNORED for p in relative.split("/")):
+            raise DeployError("plan file is outside selected paths")
+        for side in ("before", "after"):
+            digest = entry[side]
+            if digest is not None and (not isinstance(digest, str) or HASH_RE.fullmatch(digest) is None):
+                raise DeployError("invalid file hash")
+        old, new = entry["before"], entry["after"]
+        status = "added" if old is None else "removed" if new is None else "identical" if old == new else "modified"
+        if (old is None and new is None) or entry["status"] != status:
+            raise DeployError("invalid plan file status")
+        paths.append(relative)
+    if paths != sorted(set(paths)):
+        raise DeployError("plan file list must be sorted and unique")
+    return plan
+
+
+def _history(control: Path | str) -> list[dict]:
+    path = _under(_state(control), "history.jsonl")
+    if not path.exists():
+        return []
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    if any(not isinstance(row, dict) for row in rows):
+        raise DeployError("invalid history row")
+    return rows
+
+
+def append_history(control: Path | str, record: dict) -> None:
+    path = _under(_state(control), "history.jsonl")
+    data = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        if os.write(fd, data) != len(data):
+            raise OSError("short history append")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _toolchain_cli(args: argparse.Namespace) -> int:
+    argv = [sys.executable, "-X", "utf8", str(Path(__file__).with_name("mw.py")),
+            "ue-toolchain", args.toolchain_action, "--project", args.project]
+    if args.toolchain_action == "run":
+        argv.extend([args.name, "--out", args.out])
+        for path in args.watch:
+            argv.extend(["--watch", path])
+    result = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+    # Keep the ue-deploy stdout a single JSON document, including on failures.
+    if result.stdout:
+        print(result.stdout, end="", file=sys.stderr)
+    if result.stderr:
+        print(result.stderr, end="", file=sys.stderr)
+    return result.returncode
+
+
+def verify_with_toolchain(config: dict, run_dir: Path, *, toolchain_runner: Callable | None = None) -> dict:
+    command = toolchain_runner or _toolchain_cli
+    project = config["roots"]["control"]
+    if command(argparse.Namespace(toolchain_action="targets", project=project)) != 0:
+        raise DeployError("ue-toolchain targets failed")
+    watch = []
+    for side in ("source", "mirror"):
+        watch.extend(str(path) for path in _inventory(Path(config["roots"][side]), config["include"]).values())
+    out = _under(run_dir, "toolchain")
+    args = argparse.Namespace(toolchain_action="run", project=project, name=config["toolchain"],
+                              out=str(out), watch=watch, json=False, args=None)
+    if command(args) != 0:
+        raise DeployError("ue-toolchain run failed (exit/error signature/watch drift/configuration)")
+    metas = list(out.glob("*/meta.json"))
+    if len(metas) != 1:
+        raise DeployError("ue-toolchain did not produce exactly one verification record")
+    meta = json.loads(metas[0].read_text(encoding="utf-8"))
+    if (not isinstance(meta, dict) or meta.get("ok") is not True
+            or meta.get("exit_code") != 0 or meta.get("error_line_count") != 0
+            or meta.get("watched_drift_count") != 0):
+        raise DeployError("ue-toolchain verification metadata reports failure")
+    evidence = metas[0].parent
+    for filename in ("cmd.txt", "run.log", "exit.txt", "errors.txt"):
+        if not (evidence / filename).is_file():
+            raise DeployError(f"ue-toolchain evidence missing: {filename}")
+    log = (evidence / "run.log").read_text(encoding="utf-8")
+    if ((evidence / "exit.txt").read_text(encoding="utf-8").strip() != "0"
+            or (evidence / "errors.txt").read_text(encoding="utf-8").strip()
+            or mw_common.scan_build_error_lines(log) or "configured: none" in log.lower()):
+        raise DeployError("ue-toolchain evidence contains errors")
+    return {"evidence_dir": str(evidence), "meta": meta}
+
+
+def _reconcile(config: dict, plan: dict, current: dict, history_id: str | None) -> list[dict]:
+    if current["files"] == plan["files"]:
+        if history_id is None:
+            return current["files"]
+    if history_id is None:
+        raise DeployError("diff drift: source or mirror changed; reconcile requires a successful history baseline")
+    rows = [row for row in _history(config["roots"]["control"])
+            if row.get("id") == history_id and row.get("verdict") == "success" and row.get("roots") == plan["roots"]]
+    if len(rows) != 1:
+        raise DeployError("reconcile baseline is not a successful deployment of these roots")
+    baseline_files = rows[0].get("files")
+    if (not isinstance(baseline_files, list)
+            or any(not isinstance(entry, dict) or not isinstance(entry.get("path"), str)
+                   or "after" not in entry for entry in baseline_files)):
+        raise DeployError("reconcile baseline has an invalid file list")
+    baseline = {entry["path"]: entry["after"] for entry in baseline_files}
+    frozen = {entry["path"]: entry for entry in plan["files"]}
+    if set(frozen) != {entry["path"] for entry in current["files"]}:
+        raise DeployError("diff file-list drift cannot be reconciled; create a new plan")
+    for entry in current["files"]:
+        old = frozen[entry["path"]]
+        if entry["after"] != old["after"]:
+            raise DeployError("source drift cannot be reconciled")
+        if entry["before"] != old["before"] and (entry["path"] not in baseline or baseline[entry["path"]] != entry["before"]):
+            raise DeployError("mirror drift does not match the successful reconcile baseline")
+    return current["files"]
+
+
+def execute_plan(config: dict, plan_id: str, *, reconcile_from: str | None = None,
+                 runner: Runner | None = None, toolchain_runner: Callable | None = None) -> dict:
+    plan = load_plan(config, plan_id)
+    if config["cl"] is None:
+        raise DeployError("execute requires an existing numbered CL; create a CL and re-plan")
+    control = config["roots"]["control"]
+    directory = _under(_state(control), plan_id)
+    run_dir = _under(directory, "run")
+    run_dir.mkdir(exist_ok=False)  # single attempt: preserve previous evidence
+    record = {"id": uuid.uuid4().hex, "plan_id": plan_id, "created_at": datetime.now(timezone.utc).isoformat(),
+              "verdict": "failed", "roots": config["roots"], "cl": config["cl"], "run_dir": str(run_dir),
+              "reconcile_from": reconcile_from, "cl_coverage": 0}
+    lock = _under(_state(control), "execute.lock")
+    locked = False
+    try:
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        locked = True
+        os.close(fd)
+        current = build_diff(config)
+        files = _reconcile(config, plan, current, reconcile_from)
+        record["files"] = files
+        changes = [entry for entry in files if entry["status"] != "identical"]
+        mirror = Path(config["roots"]["mirror"])
+        source = Path(config["roots"]["source"])
+        # Deletion cannot be put in a CL by edit/add/reopen. Require explicit
+        # human ownership first, rather than silently lose untracked files.
+        for entry in changes:
+            if entry["status"] == "removed" and _opened(config, _under(mirror, entry["path"]), runner) not in {"delete", "move/delete"}:
+                raise DeployError("removed files must already be opened for delete in the selected CL")
+        before_dir = _under(directory, "before")
+        before_dir.mkdir(exist_ok=False)
+        for entry in changes:
+            path = _under(mirror, entry["path"])
+            if entry["before"] is not None:
+                backup = _under(before_dir, entry["path"])
+                backup.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(path, backup)
+                if mw_common.sha256_eol_normalized(backup) != entry["before"]:
+                    raise DeployError(f"backup drift: {entry['path']}")
+        for entry in changes:
+            path = _under(mirror, entry["path"])
+            actual = mw_common.sha256_eol_normalized(path) if path.is_file() else None
+            if actual != entry["before"]:
+                raise DeployError(f"mirror changed before write: {entry['path']}")
+            if entry["after"] is None:
+                path.unlink()
+            else:
+                src = _under(source, entry["path"])
+                if mw_common.sha256_eol_normalized(src) != entry["after"]:
+                    raise DeployError(f"source changed before write: {entry['path']}")
+                path.parent.mkdir(parents=True, exist_ok=True)
+                fd, temporary = tempfile.mkstemp(prefix=".ue-deploy-", dir=path.parent)
+                try:
+                    with os.fdopen(fd, "wb") as handle:
+                        handle.write(src.read_bytes())
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    if path.exists() and not path.stat().st_mode & stat.S_IWRITE:
+                        path.chmod(path.stat().st_mode | stat.S_IWRITE)
+                    os.replace(temporary, path)
+                finally:
+                    if os.path.exists(temporary):
+                        os.unlink(temporary)
+            actual = mw_common.sha256_eol_normalized(path) if path.is_file() else None
+            if actual != entry["after"]:
+                raise DeployError(f"readback mismatch: {entry['path']}")
+        for entry in changes:
+            if entry["after"] is None:
+                continue
+            path = str(_under(mirror, entry["path"]))
+            verb = "add" if entry["before"] is None else "edit"
+            run_p4([verb, "-c", config["cl"], path], cwd=config["roots"]["game"], runner=runner)
+            run_p4(["reopen", "-c", config["cl"], path], cwd=config["roots"]["game"], runner=runner)
+        for entry in changes:
+            action = _opened(config, _under(mirror, entry["path"]), runner)
+            expected = {"delete", "move/delete"} if entry["after"] is None else {"add", "edit", "move/add", "integrate", "branch"}
+            if action not in expected:
+                raise DeployError(f"CL coverage missing: {entry['path']}")
+            record["cl_coverage"] += 1
+        verification = verify_with_toolchain(config, run_dir, toolchain_runner=toolchain_runner)
+        # Also detect additions/removals during validation, which --watch only
+        # knows about for the files that existed at command start.
+        final = build_diff(config)
+        expected_after = {entry["path"]: entry["after"] for entry in files if entry["after"] is not None}
+        if ({entry["path"]: entry["after"] for entry in final["files"]} != expected_after
+                or any(entry["status"] != "identical" for entry in final["files"])):
+            raise DeployError("source/mirror tree drift during verification")
+        record.update(verdict="success", toolchain_evidence=verification["evidence_dir"])
+        append_history(control, record)
+        return record
+    except (OSError, ValueError, mw_common.TargetConfigError, KeyboardInterrupt) as exc:
+        message = "deployment interrupted" if isinstance(exc, KeyboardInterrupt) else str(exc)
+        record.update(verdict="failed", error=message)
+        append_history(control, record)
+        raise DeployError(message) from exc
+    finally:
+        if locked:
+            lock.unlink()
+
+
+def cmd_ue_deploy(args: argparse.Namespace) -> int:
+    try:
+        action = args.deploy_action
+        config = load_deploy_config(args.project, cl=args.cl, toolchain=args.toolchain)
+        if action == "history":
+            if args.limit < 0:
+                raise DeployError("--limit must be nonnegative")
+            rows = _history(config["roots"]["control"])
+            rows = rows[-args.limit:] if args.limit else []
+            print(json.dumps(rows, indent=2, ensure_ascii=False) if args.json else
+                  ("\n".join(json.dumps(row, ensure_ascii=False) for row in rows) or "[]"))
+        elif action == "diff":
+            diff = build_diff(config, check_cl=args.cl is not None)
+            print(json.dumps(diff, indent=2, ensure_ascii=False) if args.json else render_diff(diff, stat_only=args.stat), end="\n" if args.json else "")
+        elif action == "plan":
+            plan = make_plan(config)
+            path = _state(config["roots"]["control"]) / plan["id"] / "plan.json"
+            print(json.dumps({"plan_id": plan["id"], "path": str(path), "plan": plan}, indent=2, ensure_ascii=False)
+                  if args.json else f"plan_id={plan['id']}\n{path}")
+        elif action == "execute":
+            if not args.plan:
+                raise DeployError("execute requires --plan <id>")
+            record = execute_plan(config, args.plan, reconcile_from=args.reconcile_from)
+            print(json.dumps(record, indent=2, ensure_ascii=False))
+        else:
+            raise DeployError(f"unknown action: {action}")
+        return 0
+    except (OSError, ValueError, mw_common.TargetConfigError) as exc:
+        print(f"[mw ue-deploy] Error: {exc}", file=sys.stderr)
+        return 1

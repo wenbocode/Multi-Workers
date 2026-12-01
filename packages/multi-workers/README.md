@@ -90,6 +90,7 @@ python mw.py <子命令>
 | `pull-agentictask` / `push-agentictask` | 更新 / 推送 AgenticTask 框架 |
 | `update-env [--apply] [--json] [--fetch]` | 增量自检（UPDATE.md 锚点：bundle/dist/serve/框架传播）；`--apply` 执行安全修复后复查 |
 | `target set/show/clear` | 双工作区配置（见下） |
+| `mw ue-deploy diff\|plan\|history\|execute` | dual 源码与游戏根镜像的实际差异、冻结计划、历史与唯一部署入口；execute 核对 P4 CL 归属并调用 ue-toolchain 验证，永远不要主动提交。见 [部署指南](docs/ue-deploy.md)。 |
 | `ue-toolchain run/targets/hash` | dual 模式 UE 工具链纪律（见下）：执行模板并留证（错误签名双判 + --watch 前后哈希）、发现 UE 构建目标名、EOL 归一化哈希 |
 | `model set/show/clear`、`model set-fallback/clear-fallback` | 派发模型默认值与备用模型链（见下） |
 | `decide run/ask/probe/show/set/report/dp` | 决策服务 + 决策替换（见下「决策服务（mw decide）」与 [docs/decision-substitution.md](../../docs/decision-substitution.md)）：DP-1 派发前分诊的旁路调用、人直接问 timi/jev-latest、传输诊断、配置读写、phase 末决策报告、24 个 dp 的授权表指令 |
@@ -421,6 +422,8 @@ toolchain 模板不只是注入 task.md 的文档——PM 直执时用 `mw ue-to
 - `python mw.py ue-toolchain run <name> --project <dir> [--args="-MaxParallelActions=16"]`（`--args` 值以 `-` 开头时必须用等号形式）—— 控制工作区根执行渲染后的命令，工件落 `<control>/.mw/toolchain-runs/<时间戳>-<name>/`：`cmd.txt`（逐字命令留档）、`run.log`（UTF-8 合并输出，`.log` 扩展名——质检脚本只扫 `*.log`）、`exit.txt`（退出码）、`errors.txt` + `meta.json`（错误签名扫描 `error C` / `LNK` / `error :`——退出码必要但不充分）；`--watch <file>` 前后 EOL 归一化 sha256，证明命令执行期间无人改被编译源码；`--out` 可把 run 目录指到 key evidence 归档。mw 退出码 0 = exit 0 ∧ 错误行 0 ∧ 无漂移；差分验收（基线本来就红的项目）对比两次 run 的 `errors.txt` 集合。
 - `python mw.py ue-toolchain targets --project <dir>` —— 从 `<game>/Source/*.Target.cs` 现查构建目标名（`*Editor` = editor target），勿猜。
 - `python mw.py ue-toolchain hash <file>...` —— EOL 归一化 sha256（引擎仓 `core.autocrlf=input` 会在 checkout/rebase 时把 CRLF 翻成 LF，字节级哈希会假漂移）。
+
+dual 模式的部署统一走 `mw ue-deploy execute`：先用 `diff` 复核实际差异、`plan` 冻结计划，`history` 查记录；execute 验证调用上述 `mw ue-toolchain targets` / `run` 并留证，未配置、错误签名、非零退出码或 `--watch` 漂移均失败，不报就绪。一定要创建 CL、包含所有修改、永远不要主动提交；机器本地部署配置不进 CL。A 方案仅约束规约与任务卡控制区源码写入面，不宣称宿主硬拦游戏根、不自动改写其他项目配置。配置、四子命令及 UE Game 通用/项目级经验见 [ue-deploy.md](docs/ue-deploy.md)，对应的构建、哈希与留证依据见 [dual-toolchain-practice-guide.md](docs/dual-toolchain-practice-guide.md)；pi 窗口使用 `/mw ue-deploy`，execute 需明确 UI 确认。
 
 ## pi 窗口命令
 

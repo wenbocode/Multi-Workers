@@ -50,5 +50,13 @@
 
 项目的构建、测试、代码风格和提交授权沿用已有约定。
 
+## dual 模式部署与提交约定
+
+- dual 模式下所有游戏根部署只经 `mw ue-deploy execute`；先用 `mw ue-deploy diff` 复核实际差异、`plan` 冻结计划，`history` 查留证，再执行 `execute`。控制区是源码权威，游戏根只是部署镜像。
+- 任务卡 `write_face` 写控制区源码，不再直接声明游戏根部署路径。这是 A 方案的规约约束，不表示宿主 write-face 已硬拦游戏根，也不自动改写其他项目的 `target.yml`。
+- 部署验证使用 `mw ue-toolchain targets` 与 `mw ue-toolchain run <name> --out <run dir>` 并留证；未配置、非零退出码、错误签名或 `--watch` 漂移均失败，不报就绪。pi `/mw ue-deploy execute` 必须经明确 UI 确认；取消或超时不启动部署。
+- 一定要创建 CL、包含所有修改、永远不要主动提交。执行前按项目规则创建或复用编号 pending CL，全部产品改动必须纳入 CL；工具只 edit/add/reopen 并核对归属，不自动创建 CL，禁止主动执行 `p4 submit`。
+- 操作与 UE Game 开发经验见 MW checkout 的 `packages/multi-workers/docs/ue-deploy.md`；工具链留证纪律见 `packages/multi-workers/docs/dual-toolchain-practice-guide.md`。机器本地 `.mw/ue-deploy.json` 不进 CL。
+
 <!-- mw:agent-collaboration -->
 <!-- mw:agent-collaboration-version: 3 -->

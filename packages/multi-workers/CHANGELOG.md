@@ -14,6 +14,8 @@
 
 ### Added
 
+- Added `mw ue-deploy diff|plan|history|execute` for dual-workspace deployment: readable source/mirror diffs, frozen plans, deployment history, P4 changelist ownership checks and verification through `mw ue-toolchain`. Added the [deployment guide and UE Game experience summary](docs/ue-deploy.md) and A-plan collaboration rules: all product changes belong to a numbered pending CL; never submit proactively. No host write-face changes or automatic project configuration migration.
+
 - `dp-auto` now takes a minimal PM-authored material (mw-dp-auto-redesign): `question`, `background.{task_goal,current_state,constraints}` and 2–5 `handling_options` whose only required keys are `id`/`label`/`consequence`. `background.tried`/`unknowns` and `description`/`risk`/`conditions` stay legal but optional, `prepared_request_issues()` no longer requires `auto_comparison` (a legacy caller that still supplies one is validated by `decision_model_context.project()`), and `window_excerpt` is a host-derived observation with a 16 KiB field cap that a PM may not author. The eight-entry `decide_book_template.json` was regenerated from the new required/optional field contract. The other seven entries keep the prepared-material contract.
 
 - `mw scope-review --project <dir> --key <key> --approve-card <ref>` refreshes the frozen `sha256` of one already-approved `tasks/<card>.md` (mw-card-freeze-repair-chain): `scope_review.refresh_card` re-checks the goal/plan hashes, requires the existing `verdict=approve` item and changes no other field. A hash-mismatch admission refusal now names that command and the current hash; bad refs, missing cards, stale reviews and missing approvals exit 1 with zero writes.

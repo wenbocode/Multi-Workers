@@ -75,6 +75,7 @@ import {
 	statsMw,
 	stopMw,
 	targetMw,
+	ueDeployMw,
 	updateEnvMw,
 } from "../shared/mw-runner.ts";
 import { readLastProductSectionBody } from "../shared/output-sections.ts";
@@ -4770,6 +4771,81 @@ export async function runMwTargetCommand(
 	);
 }
 
+/** /mw ue-deploy — closed argv forwarding; only execute needs explicit consent. */
+export async function runMwUeDeployCommand(
+	ctx: ExtensionCommandContext,
+	projectDir: string,
+	argsText: string,
+	runner: (projectDir: string, args: string[]) => MwCliResult = ueDeployMw,
+): Promise<void> {
+	const usage =
+		"Usage: /mw ue-deploy diff|plan|history|execute [--cl <CL>] [--toolchain <name>] [--plan <id>] [--reconcile-from <history-id>] [--limit <N>] [--json] — execute requires --plan <id>";
+	const args = splitCommandLine(argsText);
+	const action = args[0] ?? "";
+	if (!["diff", "plan", "history", "execute"].includes(action)) {
+		ctx.ui.notify(usage, "warning");
+		return;
+	}
+	let plan: string | undefined;
+	for (let i = 1; i < args.length; i++) {
+		const flag = args[i] ?? "";
+		if (flag === "--json") continue;
+		if (!["--cl", "--toolchain", "--plan", "--reconcile-from", "--limit"].includes(flag)) {
+			ctx.ui.notify(`${usage}\nUnexpected argument: ${flag}`, "warning");
+			return;
+		}
+		const value = args[i + 1];
+		if (value === undefined || value.trim() === "" || value.startsWith("--")) {
+			ctx.ui.notify(`${usage}\n${flag} needs a non-empty value`, "warning");
+			return;
+		}
+		if (flag === "--plan") plan = value;
+		i++;
+	}
+	if (action === "execute") {
+		if (plan === undefined) {
+			ctx.ui.notify(usage, "warning");
+			return;
+		}
+		if (!ctx.hasUI) {
+			ctx.ui.notify("mw ue-deploy execute: 需要交互 UI 明确确认；当前无 UI，未执行部署", "warning");
+			return;
+		}
+		let confirmed: unknown;
+		try {
+			confirmed = await ctx.ui.confirm(
+				"/mw ue-deploy execute",
+				`确认执行部署？\nControl root: ${projectDir}\nPlan id: ${plan}\n会部署到游戏根、验证、加入 CL、不提交；需要你本人明确确认。`,
+				{ timeout: 60_000 },
+			);
+		} catch (error) {
+			ctx.ui.notify(
+				`mw ue-deploy execute: 确认对话框异常: ${error instanceof Error ? error.message : String(error)}；未执行部署`,
+				"error",
+			);
+			return;
+		}
+		if (confirmed !== true) {
+			ctx.ui.notify("mw ue-deploy execute: 未获得明确确认（取消/超时/未返回 true），未执行部署", "warning");
+			return;
+		}
+	}
+	let result: MwCliResult;
+	try {
+		result = runner(projectDir, args);
+	} catch (error) {
+		ctx.ui.notify(
+			`mw ue-deploy ${action} failed: ${error instanceof Error ? error.message : String(error)}`,
+			"error",
+		);
+		return;
+	}
+	ctx.ui.notify(
+		result.ok ? result.output : `mw ue-deploy ${action} failed (non-zero exit or CLI error): ${result.error}`,
+		result.ok ? "info" : "error",
+	);
+}
+
 /** Parsed /mw partition set flags. `roots` keeps the raw NAME=DIR values in
  * command-line order (repeatable flag — order is forwarded verbatim). */
 export interface PartitionSetFlags {
@@ -4958,7 +5034,7 @@ export async function runMwModelCommand(
 /** /mw command description (exported so the registration test can assert the
  * RAG branch stays documented — VC-311). */
 export const MW_COMMAND_DESCRIPTION =
-	"Control mw: context / concurrency / proxy / build / init / start / stop / restart / status / version / runtime / doctor / update / target / partition / ue-continue-develop-frame install / model / thinking / decide / rag / stats / pm-state compact / run-detached / ack / trim [task] / replan [task] / issue (report|retry|status|update|reply|bind), dev inbox [id]";
+	"Control mw: context / concurrency / proxy / build / init / start / stop / restart / status / version / runtime / doctor / update / target / ue-deploy / partition / ue-continue-develop-frame install / model / thinking / decide / rag / stats / pm-state compact / run-detached / ack / trim [task] / replan [task] / issue (report|retry|status|update|reply|bind), dev inbox [id]";
 
 const loadedExtension = (() => {
 	try {
@@ -6610,6 +6686,11 @@ export function registerMwCommands(
 				return;
 			}
 
+			if (sub === "ue-deploy") {
+				await runMwUeDeployCommand(ctx, projectDir, trimmed.slice(sub.length).trim());
+				return;
+			}
+
 			if (sub === "ue-continue-develop-frame") {
 				// Thin wrapper: mw.py owns the dual/plugin/target/spec checks. Exit code 3 means
 				// "frame installed, module spec not generated yet" — that turn goes to the PM
@@ -6763,7 +6844,7 @@ export function registerMwCommands(
 			}
 
 			ctx.ui.notify(
-				"Usage: /mw version | build|init|start|stop|status|doctor [fix] | update [--apply] | target show|set|clear|on|off | partition show|set|clear|on|off | ue-continue-develop-frame install | model show|set|clear|set-fallback|clear-fallback | thinking show|set <default|role> <level>|clear <default|role|all> | decide show|sign [--allow-empty] [--key <k>] | decide dp list|show <id>|export | decide monitor | decide on|off|probe | decide dp on|off <id> | rag <sub> | stats [--since <window>] [--key <k>] [--type <t>] [--model <m>] [--source worker|pm] [--json] | pm-state compact --key <k> --summary <file> [--apply <sha256>] | run-detached [--cwd <dir>] [--run-dir <dir>] [--timeout-min <n>] [--heartbeat-s <n>] -- <cmd...> | ack <task-key>|all | issue report|retry|status|update|reply|bind | issue inbox [id] (dev-only read)",
+				"Usage: /mw version | build|init|start|stop|status|doctor [fix] | update [--apply] | target show|set|clear|on|off | ue-deploy diff|plan|history|execute [flags] (execute requires --plan <id> + confirmation) | partition show|set|clear|on|off | ue-continue-develop-frame install | model show|set|clear|set-fallback|clear-fallback | thinking show|set <default|role> <level>|clear <default|role|all> | decide show|sign [--allow-empty] [--key <k>] | decide dp list|show <id>|export | decide monitor | decide on|off|probe | decide dp on|off <id> | rag <sub> | stats [--since <window>] [--key <k>] [--type <t>] [--model <m>] [--source worker|pm] [--json] | pm-state compact --key <k> --summary <file> [--apply <sha256>] | run-detached [--cwd <dir>] [--run-dir <dir>] [--timeout-min <n>] [--heartbeat-s <n>] -- <cmd...> | ack <task-key>|all | issue report|retry|status|update|reply|bind | issue inbox [id] (dev-only read)",
 				"warning",
 			);
 		},

@@ -564,6 +564,11 @@ export function targetMw(projectDir: string, args: string[]): MwCliResult {
 	return runMwCli("target", projectDir, args);
 }
 
+/** `mw.py ue-deploy <args...>` — execute may include bounded toolchain validation. */
+export function ueDeployMw(projectDir: string, args: string[]): MwCliResult {
+	return runMwCli("ue-deploy", projectDir, args, args[0] === "execute" ? 20 * 60_000 : 30_000);
+}
+
 export function pmStateMw(projectDir: string, args: string[], summary?: string): MwCliResult {
 	// The general MW pointer may follow a release that predates this command.
 	let compactor: string | undefined;

@@ -470,6 +470,8 @@ check("self-proof VC-014 == 0 (no synthetic input)", vc14 == 0, "count=%d" % vc1
 6. 协作 = 派发五要素 + worker 不跑构建 + PM 不采信自述 + 首跑 FAIL 先自查 + ack 即时登记 + 写者唯一性（§6）。
 7. 失败处置三终态 playbook + `_superseded/` 封存（§7）。
 
+**dual 部署入口（A 方案规约）**：控制区源码到游戏根镜像的部署与验证统一走 `mw ue-deploy execute`；先用 `diff` 复核实际差异、`plan` 冻结计划，`history` 查询历史。execute 的验证链调用本指南 §2 的 `mw ue-toolchain targets` / `run`，沿用 §4.2 留证与 §5.5 EOL 归一化哈希；未配置、错误签名、非零退出码或 `--watch` 漂移均失败，不报就绪。一定要创建 CL、包含所有修改、永远不要主动提交；此处是规约约束，不代表宿主已硬拦游戏根或会自动改其他项目配置。配置、四子命令与 UE Game 通用/项目级经验见 [ue-deploy.md](ue-deploy.md)，§9.A 项目特定内容仍由各项目确认。
+
 **C. 开工 checklist（照序执行）：**
 
 1. 确认 dual 工作区三根路径 + deny globs（`target.yml` 等价物）。

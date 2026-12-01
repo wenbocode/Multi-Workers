@@ -71,6 +71,7 @@ import pm_state
 import rag_templates
 import replan_tasks
 import thinking_config
+import ue_deploy
 import usage
 import worktree_cmd
 from mw_common import (
@@ -8920,6 +8921,11 @@ def cmd_toolchain(args: argparse.Namespace) -> int:
     return _toolchain_hash(args)
 
 
+def cmd_ue_deploy(args: argparse.Namespace) -> int:
+    """Forward dual deployment to its isolated implementation."""
+    return ue_deploy.cmd_ue_deploy(args)
+
+
 # ── Subcommand: rag (RAG server config + skill sync, mw-rag-integration) ────
 #
 # Verbs (D-010): list / probe / sync (`audit` is added by T-10). `sync` is the
@@ -16131,6 +16137,17 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                            help="Control workspace for the registry (default: this repo root)")
     wt_list_p.add_argument("--json", action="store_true", help="Emit the merged view as JSON")
 
+    deploy_p = sub.add_parser("ue-deploy", help="Review, freeze and execute a dual-workspace deployment")
+    deploy_p.add_argument("deploy_action", choices=("diff", "plan", "history", "execute"))
+    deploy_p.add_argument("--project", required=True, help="Control workspace directory")
+    deploy_p.add_argument("--cl", default=None, help="Existing numbered P4 changelist")
+    deploy_p.add_argument("--toolchain", default=None, help="Configured toolchain command (frozen in plan)")
+    deploy_p.add_argument("--plan", default=None, help="Frozen deployment plan id")
+    deploy_p.add_argument("--reconcile-from", default=None, help="Successful deployment history id")
+    deploy_p.add_argument("--limit", type=int, default=20, help="History row limit")
+    deploy_p.add_argument("--stat", action="store_true", help="Only render the diff stat")
+    deploy_p.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
     toolchain_p = sub.add_parser(
         "ue-toolchain",
         help="Dual-mode UE toolchain discipline (practice guide; UE game dev: game repo + "
@@ -16687,6 +16704,7 @@ if __name__ == "__main__":
         "bootstrap": cmd_bootstrap,
         "update-env": cmd_update_env,
         "ue-toolchain": cmd_toolchain,
+        "ue-deploy": cmd_ue_deploy,
         "worktree": cmd_worktree,
         "rag": cmd_rag,
         "scope-review": cmd_scope_review,
