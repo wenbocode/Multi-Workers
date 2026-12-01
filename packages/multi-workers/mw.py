@@ -569,6 +569,9 @@ def cmd_start(args: argparse.Namespace) -> int:
     if args.deepseek_port:
         cmd.append(f"--deepseek-port={args.deepseek_port}")
 
+    env = dict(os.environ)
+    env.setdefault("PYTHONUTF8", "1")
+
     if sys.platform == "win32":
         # Design M1 (evidence/research/design-win32-console-semantics-20261015.md):
         # with a console-less parent, CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
@@ -588,6 +591,7 @@ def cmd_start(args: argparse.Namespace) -> int:
                 cmd,
                 creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW,
                 close_fds=True,
+                env=env,
                 stdout=serve_log_fh,
                 stderr=serve_log_fh,
             )
@@ -600,6 +604,7 @@ def cmd_start(args: argparse.Namespace) -> int:
             cmd,
             start_new_session=True,
             close_fds=True,
+            env=env,
         )
 
     print(f"[mw start] background PID: {proc.pid}")
@@ -12702,6 +12707,8 @@ def _git_short_commit(repo: pathlib.Path) -> str:
         return subprocess.check_output(
             ["git", "-C", str(repo), "rev-parse", "--short", "HEAD"],
             text=True,
+            encoding="utf-8",
+            errors="replace",
             stderr=subprocess.DEVNULL,
         ).strip() or "unknown"
     except Exception:
@@ -12746,7 +12753,12 @@ def _git(
     if cwd is not None:
         cmd += ["-C", str(cwd)]
     cmd += args
-    kwargs: dict = {"capture_output": True, "text": True}
+    kwargs: dict = {
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+    }
     if timeout is not None:
         kwargs["timeout"] = timeout
     if sys.platform == "win32":
@@ -13053,6 +13065,8 @@ def _build_bundle(out: pathlib.Path | None = None) -> tuple[bool, str]:
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     if result.returncode != 0:
         return False, (result.stderr or result.stdout or "esbuild build failed").strip()
@@ -13195,7 +13209,7 @@ def _git_dirty_paths(repo: pathlib.Path, paths: list[str]) -> list[str] | None:
     if not (repo / ".git").exists():
         return None
     r = _git(["status", "--porcelain", "--untracked-files=all", "--", *paths], cwd=repo)
-    if r.returncode != 0:
+    if r.returncode != 0 or r.stdout is None:
         return None
     return [ln for ln in r.stdout.splitlines() if ln.strip()]
 
@@ -13289,7 +13303,7 @@ def _install_framework(
         "--codex-scope",
         codex_scope,
     ]
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if result.returncode != 0:
         return False, (result.stderr or result.stdout or "install.py failed").strip()
     return True, f"framework installed from {source}"
@@ -13369,6 +13383,7 @@ def _install_project_agent_guide(project_dir: pathlib.Path) -> tuple[pathlib.Pat
     replaced with the current template, "kept" when the section carries
     project edits (or cannot be re-encoded byte-for-byte) and was left alone."""
     template = (_SCRIPT_DIR / "templates" / "AGENTS.md").read_text(encoding="utf-8")
+    mw_lite_template = (_SCRIPT_DIR / "templates" / "mw_lite.md").read_text(encoding="utf-8")
     codex_template = (_SCRIPT_DIR / "templates" / "codex_doc.md").read_text(encoding="utf-8")
     guide = project_dir / "AGENTS.md"
     uppercase = project_dir / "AGENTS.MD"
@@ -13378,6 +13393,12 @@ def _install_project_agent_guide(project_dir: pathlib.Path) -> tuple[pathlib.Pat
     lock = project_dir / ".mw" / "init-agents.lock"
     mw_common.acquire_lock(lock, deadline_s=5)
     try:
+        mw_lite_dst = project_dir / ".agenticdoc" / "templates" / "mw_lite.md"
+        if not mw_lite_dst.resolve().is_relative_to(project_dir):
+            raise ValueError(f"MW Lite template points outside the project: {mw_lite_dst}")
+        if not mw_lite_dst.exists():
+            mw_lite_dst.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_write_yml(mw_lite_dst, mw_lite_template)
         codex_dst = project_dir / ".agenticdoc" / "templates" / "codex_doc.md"
         if not codex_dst.resolve().is_relative_to(project_dir):
             raise ValueError(f"Codex template points outside the project: {codex_dst}")
@@ -13709,7 +13730,7 @@ def _run_capture(cmd: list[str], *, timeout: float = 60.0) -> str | None:
     """Short child with captured stdout (version probes). None = failed."""
     try:
         result = subprocess.run(  # noqa: S603 - resolved paths, list args, no shell
-            cmd, capture_output=True, text=True, encoding="utf-8", timeout=timeout,
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -14219,7 +14240,7 @@ def _git_dirty_counts(repo: pathlib.Path) -> tuple[int, int] | None:
     that one reports (0, 0) on failure, which is fine for its callers but
     wrong for identity — "unknown" must not read as "clean"."""
     r = _git(["status", "--porcelain"], cwd=pathlib.Path(repo), timeout=_GIT_TIMEOUT_SEC)
-    if r is None or r.returncode != 0:
+    if r is None or r.returncode != 0 or r.stdout is None:
         return None
     lines = [ln for ln in r.stdout.splitlines() if ln.strip()]
     tracked = sum(1 for ln in lines if not ln.startswith("??"))
@@ -14617,7 +14638,7 @@ def _git_dirty(repo: pathlib.Path) -> tuple[int, int]:
     Tracked changes are real uncommitted state installs would propagate;
     untracked strays are only reported, never flagged."""
     r = _git(["status", "--porcelain"], cwd=repo)
-    if r.returncode != 0:
+    if r.returncode != 0 or r.stdout is None:
         return (0, 0)
     lines = [ln for ln in r.stdout.splitlines() if ln.strip()]
     tracked = sum(1 for ln in lines if not ln.startswith("??"))

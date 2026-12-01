@@ -414,6 +414,76 @@ def test_git_dirty_counts_none_when_git_fails(
     assert mw._git_dirty_counts(tmp_path) is None
 
 
+def test_git_dirty_counts_none_when_stdout_is_none(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        mw, "_git",
+        lambda *a, **k: subprocess.CompletedProcess(["git"], 0, None, ""),
+    )
+    assert mw._git_dirty_counts(tmp_path) is None
+
+
+def test_git_dirty_counts_utf8_filename_without_utf8_mode(tmp_path: pathlib.Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "core.quotepath", "false"],
+        check=True,
+        capture_output=True,
+    )
+    # "副本" UTF-8 bytes contain 0xaf which fails GBK decoding on Windows if
+    # subprocess.run(..., text=True) omits encoding="utf-8".
+    (repo / "retrospective - 副本.md").write_text("hi\n", encoding="utf-8")
+
+    env = {k: v for k, v in os.environ.items() if k.upper() != "PYTHONUTF8"}
+    probe = (
+        "import json, pathlib, sys; "
+        f"sys.path.insert(0, {str(_MW_PY.parent)!r}); "
+        "import mw; "
+        f"print(json.dumps(list(mw._git_dirty_counts(pathlib.Path({str(repo)!r})))))"
+    )
+    res = subprocess.run(
+        [sys.executable, "-X", "utf8=0", "-c", probe],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert res.returncode == 0, f"stderr={res.stderr!r} stdout={res.stdout!r}"
+    assert json.loads(res.stdout.strip()) == [0, 1]
+
+
+def test_cmd_start_sets_pythonutf8_env(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: dict = {}
+
+    class _FakeProc:
+        pid = 12345
+
+    def _spy_popen(cmd, **kwargs):
+        seen["cmd"] = cmd
+        seen["env"] = kwargs.get("env")
+        return _FakeProc()
+
+    monkeypatch.delenv("PYTHONUTF8", raising=False)
+    monkeypatch.setattr(subprocess, "Popen", _spy_popen)
+    ns = argparse.Namespace(
+        project=str(tmp_path),
+        pi_port=7001,
+        claude_port=7003,
+        deepseek_port=None,
+        poll_interval=5,
+        max_workers=None,
+        providers=None,
+    )
+    assert mw.cmd_start(ns) == 0
+    assert seen["env"]["PYTHONUTF8"] == "1"
+
+
 # ── double-channel alarm + rate limit ────────────────────────────────────────
 
 class TestDriftAlarm:
