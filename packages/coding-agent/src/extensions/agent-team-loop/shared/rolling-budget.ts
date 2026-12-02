@@ -250,8 +250,7 @@ export function readRollingBudget(
 		if (header === null) return null;
 	}
 
-	const retainedCount = planText === null ? 0 : extractRetainedTaskIds(planText).length;
-	const tasksUsed = Math.max(countTaskCards(keyDir), retainedCount);
+	const tasksUsed = countTaskCards(keyDir);
 	const tasksMax = header.maxTasks;
 	const tasksLeft = Math.max(0, tasksMax - tasksUsed);
 

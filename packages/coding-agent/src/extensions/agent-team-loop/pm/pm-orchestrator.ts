@@ -46,7 +46,7 @@ import { agenticdocRoot as resolveAgenticdocRoot, SCRATCH_WORKERS_KEY } from "..
 import { dispatchDocGaps, readPhaseDocs } from "../shared/phase-docs.ts";
 import { syncPmStateClaimId } from "../shared/pm-state-claim.ts";
 import { registerPmStateGuard } from "../shared/pm-state-guard.ts";
-import { readRollingBudget } from "../shared/rolling-budget.ts";
+import { type RollingBudgetSnapshot, readRollingBudget } from "../shared/rolling-budget.ts";
 import { registerRunDetachedTool } from "../shared/run-detached.ts";
 import {
 	evaluateRunIdentity,
@@ -90,7 +90,7 @@ import { PM_GATE_ROUTING_RULE } from "./gate-route.ts";
 import { isGoalEstablished, readGoal } from "./goal-reader.ts";
 import type { CurrentOfferCertificateScope, SubmitDecisionHostHandle, SubmitOfferMetadata } from "./host-submit.ts";
 import { runOfflineSignoff } from "./offline-signoff.ts";
-import { formatRollingProtocolPrompt, ROLLING_PROTOCOL_MARKER, registerRollingGuard } from "./rolling-guard.ts";
+import { formatRollingPlanSection, ROLLING_PLAN_PROTOCOL_MARKER, registerRollingGuard } from "./rolling-guard.ts";
 import {
 	type ProductionRuntimeHost,
 	parseHead,
@@ -2443,9 +2443,60 @@ export function startWorkerPollLoop(
 	}, pollIntervalMs);
 }
 
-/** Build the PM turn system prompt: rolling keys get ROLLING_PROTOCOL (suppressing
- * PARALLEL_PROTOCOL so parallel batching rules do not fight one-task-at-a-time
- * execution); upfront/unbound keys keep the original PARALLEL_PROTOCOL. */
+/** Marker opening the upfront/parallel plan protocol block, and the idempotency
+ * guard: a handler that already sees it in the chained system prompt must not
+ * append it a second time (two loaded bundle copies would otherwise duplicate
+ * the text on every run). */
+export const PARALLEL_PLAN_PROTOCOL_MARKER = "[mw] 并行优先协议";
+
+export const GOAL_REANCHOR_ENTRY_TYPE = "agent-team-loop:goal-reanchor";
+
+/** Mode-independent PM discipline shared by both PARALLEL_PLAN_PROTOCOL and
+ * ROLLING_PLAN_PROTOCOL (vertical slice, spec_goal, pruning, FLOW table). */
+const PM_COMMON_PROTOCOL_BEFORE_PLAN = [
+	"一个 key 交付一个竖切。先定一条能在目标环境走通的用户路径，再在一页 spec 写可独立验收的结果、下游实际依赖的接口或产物和不超过 5 条 AC，然后写卡。预计超过 10 张卡就在 spec 阶段拆 key，并明确各自验收归属。",
+	`在 spec.md 的 §0 写 ### spec_goal，replan 沿用已确认的目标和 AC。${SPEC_GOAL_GUIDANCE}`,
+	GOAL_PRUNING_PROTOCOL,
+	"先执行最小验证，按观察结果推进。可直接读代码回答的问题由 PM 查证。确需独立调研时用 type: research，每卡写一份独立证据。用户仅要求讨论时按讨论范围回答，缺少授权时说明具体待决事项。",
+	"在 design.md 的 Function Flow 写“### 必要功能路径”表，列 | FLOW-001 | 真实入口或触发 | 可观察结果 | 逗号分隔的 VC |，覆盖必要的正常和失败路径。",
+];
+
+const PM_COMMON_PROTOCOL_CARD_RULE =
+	"每张卡声明 type，写明首个可验证结果、取得它的命令或操作、可观察结果和命令退出码，并至少经真实入口调用一次；脚本或测试能触达就不拉真机，重型真机留证只在竖切收口做一次。中间 coding 卡只验编译通过、最小正例和必要的破坏性负例（中途取消、目标失效、底层不可用时不得报就绪），防伪留证走宿主工具，非 spec_goal 产品禁止要求自写证据一致性对账脚本。PM 先复核实际 diff，改动涉及异步、取消、绑定或失败态路径时另派独立评审。write_face 覆盖所有编辑目标。research/review 卡的 timeout 至少 30 分钟。修改与自验放在同一卡，图片或截图任务用 type: vision。";
+
+const PM_COMMON_PROTOCOL_TAIL = [
+	"只读任务有可核验的进展时，PM 可用 extend_worker_deadline 为本次运行续期一次。",
+	"正常接续 key、worker 成功或继续派发现有任务时沿用现有计划，不例行调用 replan_tasks。剩余计划确需变更时 inspect 具体任务，证据未变就复用 issue/snapshot。后继卡走原派发入口。",
+	PM_GATE_ROUTING_RULE,
+];
+
+/** Upfront full-plan + parallel batch dispatch protocol (mutually exclusive with
+ * ROLLING_PLAN_PROTOCOL). A static suffix keeps the PM prompt prefix cacheable. */
+export const PARALLEL_PLAN_PROTOCOL = [
+	`${PARALLEL_PLAN_PROTOCOL_MARKER}（PM 常驻规则）`,
+	...PM_COMMON_PROTOCOL_BEFORE_PLAN,
+	"在 plan.md 用“## 计划裁剪”说明取舍。用“## 保留任务”表列 | T-001-slug | 产出 |。用“## 闭环覆盖”表为每条 AC 和 FLOW 列 | AC-001 或 FLOW-001 | 逗号分隔的任务 ID 或 existing: evidence/文件 | 逗号分隔的 VC |。复用能力时先实测并保存证据。按 MW docs/plan-closure.md 写 scope-review.json。通过 PLAN → TASKS 门禁后按保留任务拆卡。",
+	PM_COMMON_PROTOCOL_CARD_RULE,
+	"按文件与模块划分写入边界。同一文件同一时刻只允许一个 worker。检查依赖、写入冲突和槽位，在同一轮派出所有同时就绪的卡，收到终态后续派下一批。",
+	...PM_COMMON_PROTOCOL_TAIL,
+].join("\n");
+
+/** Rolling single-task protocol (mutually exclusive with PARALLEL_PLAN_PROTOCOL):
+ * preserves all common PM rules while replacing upfront full-plan & parallel
+ * batch dispatch with one-task-at-a-time rolling rules and live budget. */
+export function buildRollingPlanProtocol(budget: RollingBudgetSnapshot): string {
+	return [
+		`${ROLLING_PLAN_PROTOCOL_MARKER}（PM 常驻规则）`,
+		...PM_COMMON_PROTOCOL_BEFORE_PLAN,
+		formatRollingPlanSection(budget),
+		PM_COMMON_PROTOCOL_CARD_RULE,
+		...PM_COMMON_PROTOCOL_TAIL,
+	].join("\n");
+}
+
+/** Build the PM turn system prompt: rolling keys get ROLLING_PLAN_PROTOCOL and
+ * upfront/unbound keys get PARALLEL_PLAN_PROTOCOL — strictly mutually exclusive,
+ * while both share the common PM discipline. */
 export function buildPmRolePrompt(
 	base: string,
 	agenticdocRoot: string,
@@ -2455,40 +2506,15 @@ export function buildPmRolePrompt(
 	const rollingBudget = key ? readRollingBudget(agenticdocRoot, key, nowMs) : null;
 	let withRole = base;
 	if (rollingBudget !== null) {
-		if (!base.includes(ROLLING_PROTOCOL_MARKER)) {
-			const block = formatRollingProtocolPrompt(rollingBudget);
+		if (!base.includes(ROLLING_PLAN_PROTOCOL_MARKER)) {
+			const block = buildRollingPlanProtocol(rollingBudget);
 			withRole = base ? `${base}\n\n${block}` : block;
 		}
-	} else if (!base.includes(PARALLEL_PROTOCOL_MARKER)) {
-		withRole = base ? `${base}\n\n${PARALLEL_PROTOCOL}` : PARALLEL_PROTOCOL;
+	} else if (!base.includes(PARALLEL_PLAN_PROTOCOL_MARKER)) {
+		withRole = base ? `${base}\n\n${PARALLEL_PLAN_PROTOCOL}` : PARALLEL_PLAN_PROTOCOL;
 	}
 	return appendKeyGoal(withRole, agenticdocRoot, key);
 }
-
-/** Marker opening the injected parallel-protocol block, and the idempotency
- * guard: a handler that already sees it in the chained system prompt must not
- * append it a second time (two loaded bundle copies would otherwise duplicate
- * the text on every run). */
-export const PARALLEL_PROTOCOL_MARKER = "[mw] 并行优先协议";
-
-export const GOAL_REANCHOR_ENTRY_TYPE = "agent-team-loop:goal-reanchor";
-
-/** A static suffix keeps the PM prompt prefix cacheable. before_agent_start
- * keeps it out of session history, and worker mode never registers this hook. */
-export const PARALLEL_PROTOCOL = [
-	`${PARALLEL_PROTOCOL_MARKER}（PM 常驻规则）`,
-	"一个 key 交付一个竖切。先定一条能在目标环境走通的用户路径，再在一页 spec 写可独立验收的结果、下游实际依赖的接口或产物和不超过 5 条 AC，然后写卡。预计超过 10 张卡就在 spec 阶段拆 key，并明确各自验收归属。",
-	`在 spec.md 的 §0 写 ### spec_goal，replan 沿用已确认的目标和 AC。${SPEC_GOAL_GUIDANCE}`,
-	GOAL_PRUNING_PROTOCOL,
-	"先执行最小验证，按观察结果推进。可直接读代码回答的问题由 PM 查证。确需独立调研时用 type: research，每卡写一份独立证据。用户仅要求讨论时按讨论范围回答，缺少授权时说明具体待决事项。",
-	"在 design.md 的 Function Flow 写“### 必要功能路径”表，列 | FLOW-001 | 真实入口或触发 | 可观察结果 | 逗号分隔的 VC |，覆盖必要的正常和失败路径。",
-	"在 plan.md 用“## 计划裁剪”说明取舍。用“## 保留任务”表列 | T-001-slug | 产出 |。用“## 闭环覆盖”表为每条 AC 和 FLOW 列 | AC-001 或 FLOW-001 | 逗号分隔的任务 ID 或 existing: evidence/文件 | 逗号分隔的 VC |。复用能力时先实测并保存证据。按 MW docs/plan-closure.md 写 scope-review.json。通过 PLAN → TASKS 门禁后按保留任务拆卡。",
-	"每张卡声明 type，写明首个可验证结果、取得它的命令或操作、可观察结果和命令退出码，并至少经真实入口调用一次；脚本或测试能触达就不拉真机，重型真机留证只在竖切收口做一次。中间 coding 卡只验编译通过、最小正例和必要的破坏性负例（中途取消、目标失效、底层不可用时不得报就绪），防伪留证走宿主工具，非 spec_goal 产品禁止要求自写证据一致性对账脚本。PM 先复核实际 diff，改动涉及异步、取消、绑定或失败态路径时另派独立评审。write_face 覆盖所有编辑目标。research/review 卡的 timeout 至少 30 分钟。修改与自验放在同一卡，图片或截图任务用 type: vision。",
-	"按文件与模块划分写入边界。同一文件同一时刻只允许一个 worker。检查依赖、写入冲突和槽位，在同一轮派出所有同时就绪的卡，收到终态后续派下一批。",
-	"只读任务有可核验的进展时，PM 可用 extend_worker_deadline 为本次运行续期一次。",
-	"正常接续 key、worker 成功或继续派发现有任务时沿用现有计划，不例行调用 replan_tasks。剩余计划确需变更时 inspect 具体任务，证据未变就复用 issue/snapshot。后继卡走原派发入口。",
-	PM_GATE_ROUTING_RULE,
-].join("\n");
 
 const STEER_NEXT = {
 	narrow: "Continue the original deliverables within the prepared main-line scope.",

@@ -6,7 +6,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { emitSessionShutdownEvent } from "../../src/core/extensions/runner.ts";
 import {
 	GOAL_REANCHOR_ENTRY_TYPE,
-	PARALLEL_PROTOCOL,
+	PARALLEL_PLAN_PROTOCOL,
 	pmActivate,
 } from "../../src/extensions/agent-team-loop/pm/pm-orchestrator.ts";
 import { registerReplanTool } from "../../src/extensions/agent-team-loop/pm/replan.ts";
@@ -161,7 +161,7 @@ it("sends one stable PM goal through tool continuations, compaction, and watch r
 		expect(requests).toEqual([previous, previous]);
 		const current = await capturePrompt(harness);
 		expect(current.split(marker)).toHaveLength(2);
-		expect(current).toContain(PARALLEL_PROTOCOL);
+		expect(current).toContain(PARALLEL_PLAN_PROTOCOL);
 		expect(current).toMatch(key === "alpha" ? /Deliver Alpha/ : /Deliver Beta/);
 		expect(current).not.toContain(key === "alpha" ? goalB : goalA);
 		if (key === "alpha") {
@@ -190,7 +190,7 @@ it("sends one stable PM goal through tool continuations, compaction, and watch r
 	await restarted.session.bindExtensions({});
 	const restored = await capturePrompt(restarted);
 	// The harness gives each session its own cwd in the base system prompt.
-	expect(restored.split(PARALLEL_PROTOCOL)[1]).toBe(beforeRestart.split(PARALLEL_PROTOCOL)[1]);
+	expect(restored.split(PARALLEL_PLAN_PROTOCOL)[1]).toBe(beforeRestart.split(PARALLEL_PLAN_PROTOCOL)[1]);
 	expect(restored).toContain(goalB);
 	expect(restored).not.toContain(goalA);
 
@@ -199,7 +199,7 @@ it("sends one stable PM goal through tool continuations, compaction, and watch r
 	if (!row) throw new Error("PM did not claim beta");
 	await index.upsert({ ...row, status: "idle", claimId: "—" });
 	const afterRelease = await capturePrompt(restarted);
-	expect(afterRelease).toContain(PARALLEL_PROTOCOL);
+	expect(afterRelease).toContain(PARALLEL_PLAN_PROTOCOL);
 	expect(afterRelease).not.toContain(marker);
 });
 
@@ -274,10 +274,10 @@ it("binds a Worker and its continuation to their owning lite key and preserves t
 	expect(requests[3]).toBe(requests[2]);
 });
 
-it("includes anti-divergence and pruning discipline in PARALLEL_PROTOCOL and tail re-anchors without busting system prompt cache", async () => {
-	expect(PARALLEL_PROTOCOL).toContain(GOAL_PRUNING_PROTOCOL);
-	expect(PARALLEL_PROTOCOL).toContain("禁止过程发散");
-	expect(PARALLEL_PROTOCOL).toContain("是不是就不能正确跑通");
+it("includes anti-divergence and pruning discipline in PARALLEL_PLAN_PROTOCOL and tail re-anchors without busting system prompt cache", async () => {
+	expect(PARALLEL_PLAN_PROTOCOL).toContain(GOAL_PRUNING_PROTOCOL);
+	expect(PARALLEL_PLAN_PROTOCOL).toContain("禁止过程发散");
+	expect(PARALLEL_PLAN_PROTOCOL).toContain("是不是就不能正确跑通");
 
 	const root = project();
 	const docRoot = path.join(root, ".agenticdoc");

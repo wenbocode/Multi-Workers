@@ -4,7 +4,10 @@ import * as path from "node:path";
 import { Check } from "typebox/value";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ExtensionAPI, ToolDefinition } from "../../src/core/extensions/types.ts";
-import { PARALLEL_PROTOCOL, startWorkerPollLoop } from "../../src/extensions/agent-team-loop/pm/pm-orchestrator.ts";
+import {
+	PARALLEL_PLAN_PROTOCOL,
+	startWorkerPollLoop,
+} from "../../src/extensions/agent-team-loop/pm/pm-orchestrator.ts";
 import { registerReplanTool } from "../../src/extensions/agent-team-loop/pm/replan.ts";
 import { AckStore } from "../../src/extensions/agent-team-loop/shared/ack-store.ts";
 import { IndexStore } from "../../src/extensions/agent-team-loop/shared/index-store.ts";
@@ -125,8 +128,8 @@ describe("replan context and triggers", () => {
 	);
 
 	it("does not prescribe inventory inspection on ordinary resume", () => {
-		expect(PARALLEL_PROTOCOL).toContain("正常接续 key、worker 成功或继续派发现有任务");
-		expect(PARALLEL_PROTOCOL).toContain("不例行调用 replan_tasks");
-		expect(PARALLEL_PROTOCOL).not.toContain("接续 key 时用 replan_tasks inspect");
+		expect(PARALLEL_PLAN_PROTOCOL).toContain("正常接续 key、worker 成功或继续派发现有任务");
+		expect(PARALLEL_PLAN_PROTOCOL).toContain("不例行调用 replan_tasks");
+		expect(PARALLEL_PLAN_PROTOCOL).not.toContain("接续 key 时用 replan_tasks inspect");
 	});
 });

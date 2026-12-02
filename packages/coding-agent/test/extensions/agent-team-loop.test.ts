@@ -40,8 +40,8 @@ import {
 	evidenceReviewNotice,
 	keyFromDocWrite,
 	nudgeGoalUnestablished,
-	PARALLEL_PROTOCOL,
-	PARALLEL_PROTOCOL_MARKER,
+	PARALLEL_PLAN_PROTOCOL,
+	PARALLEL_PLAN_PROTOCOL_MARKER,
 	pmActivate,
 	restoreWatch,
 	startWorkerPollLoop,
@@ -4933,13 +4933,13 @@ describe("pmActivate parallel protocol (mw-parallel-protocol)", () => {
 			// AC-001: append-only — the existing system prompt stays the prefix.
 			const first = (await hooks[0]({ systemPrompt: "BASE" })) as { systemPrompt?: string } | undefined;
 			expect(first?.systemPrompt?.startsWith("BASE\n\n")).toBe(true);
-			expect(first?.systemPrompt?.endsWith(PARALLEL_PROTOCOL)).toBe(true);
+			expect(first?.systemPrompt?.endsWith(PARALLEL_PLAN_PROTOCOL)).toBe(true);
 			expect(first?.systemPrompt).toContain("先执行最小验证，按观察结果推进");
 			expect(first?.systemPrompt).toContain("PLAN → TASKS 门禁后按保留任务拆卡");
 
 			// The injected default fits one page and prompts an end-to-end path.
-			expect(first?.systemPrompt).toContain(PARALLEL_PROTOCOL_MARKER);
-			expect(PARALLEL_PROTOCOL.length).toBeLessThanOrEqual(2500);
+			expect(first?.systemPrompt).toContain(PARALLEL_PLAN_PROTOCOL_MARKER);
+			expect(PARALLEL_PLAN_PROTOCOL.length).toBeLessThanOrEqual(2500);
 			expect(first?.systemPrompt).toContain("先定一条能在目标环境走通的用户路径");
 			expect(first?.systemPrompt).toContain("不超过 5 条 AC");
 			expect(first?.systemPrompt).toContain("确需独立调研时用 type: research");
@@ -4960,7 +4960,7 @@ describe("pmActivate parallel protocol (mw-parallel-protocol)", () => {
 
 			// AC-004: missing/empty base prompt neither throws nor loses the block.
 			const fromEmpty = (await hooks[0]({})) as { systemPrompt?: string } | undefined;
-			expect(fromEmpty?.systemPrompt).toBe(PARALLEL_PROTOCOL);
+			expect(fromEmpty?.systemPrompt).toBe(PARALLEL_PLAN_PROTOCOL);
 		} finally {
 			vi.useRealTimers();
 			process.chdir(cwd);
@@ -4982,7 +4982,7 @@ describe("pmActivate parallel protocol (mw-parallel-protocol)", () => {
 			expect(hooks.length).toBeGreaterThan(0); // worker registers its own per-run hooks
 			for (const hook of hooks) {
 				const out = (await hook({ systemPrompt: "BASE" })) as { systemPrompt?: string } | undefined;
-				expect(out?.systemPrompt ?? "").not.toContain(PARALLEL_PROTOCOL_MARKER);
+				expect(out?.systemPrompt ?? "").not.toContain(PARALLEL_PLAN_PROTOCOL_MARKER);
 			}
 		} finally {
 			delete process.env.PI_WORKER_TASK;

@@ -18,8 +18,9 @@ import {
 } from "../shared/rolling-budget.ts";
 import { readTaskHeaderScalar } from "../shared/task-frontmatter.ts";
 import { type WorkerEntry, type WorkerStore, workerOwnerKey } from "../shared/worker-store.ts";
+import { bashWriteTargets } from "../shared/write-journal.ts";
 
-export const ROLLING_PROTOCOL_MARKER = "[mw] 渐进式规划协议（Rolling Plan）";
+export const ROLLING_PLAN_PROTOCOL_MARKER = "[mw] 渐进式规划协议（Rolling Plan）";
 
 const CARD_DONE_PATTERNS = [
 	/^\s*[-*>]?\s*(?:status|状态)\s*[:：]\s*`?(?:done|已完成|完成)`?\s*$/im,
@@ -218,22 +219,21 @@ function timeExceededMessage(budget: RollingBudgetSnapshot): string | null {
 	return null;
 }
 
-export function formatRollingProtocolPrompt(budget: RollingBudgetSnapshot): string {
+export function formatRollingPlanSection(budget: RollingBudgetSnapshot): string {
 	const statusLine = formatRollingBudgetLine(budget, { includeKey: true });
 	const lines = [
-		`${ROLLING_PROTOCOL_MARKER}（PM 硬约束，替代并行拆卡协议）`,
-		`- 当前预算快照：${statusLine}`,
-		"- 铁律 1（每次只规划 1 张卡）：`plan.md`「保留任务」中只能保留最多 1 个未完成任务，且 `tasks/` 中同时只能存在 1 张未完成任务卡；试图一次拆多张卡会被工具层直接阻断。",
-		"- 铁律 2（单任务串行）：禁止并行 `dispatch_worker`；必须等当前卡完成并验收后再执行 Plan-Next。",
-		`- 铁律 3（Plan-Next 配额感知）：当前剩余可派次数 left=${budget.tasksLeft}。` +
+		`- 当前渐进规划预算：${statusLine}`,
+		"- 渐进拆卡铁律（替代一次全量拆卡）：`plan.md` 写「## 计划裁剪」与「## 保留任务」，但「保留任务」中只能保留最多 1 个未完成任务，且 `tasks/` 中同时只能存在 1 张未完成任务卡；试图一次拆多张卡会被工具层直接阻断。全量 AC/FLOW「## 闭环覆盖」后移到 `execute → verify` 门禁验收。",
+		"- 单任务串行铁律（替代同轮并行派发）：禁止并行 `dispatch_worker`；必须等当前卡完成并验收后再执行 Plan-Next。",
+		`- Plan-Next 配额感知：当前剩余可派次数 left=${budget.tasksLeft}。` +
 			(budget.tasksLeft <= 0
 				? "配额已用尽，禁止规划新卡；若 AC/FLOW 已全覆盖则转 verify，否则立刻停机升级人工。"
 				: budget.tasksLeft === 1
 					? "这是最后 1 张卡机会，必须收口剩余必达 AC/FLOW 或直接报 BLOCKED 建议拆 key/增额，禁止再拆半截铺垫卡。"
 					: "按「解除阻塞/修红 > 关键路径骨架 > 高风险验证 > 剩余 AC」选唯一最紧急最重要的任务。"),
 		budget.planNext === "manual"
-			? "- 铁律 4（manual 人工确认）：新建任务卡会触发弹窗确认，务必先向用户说明新卡目标、优先级理由与剩余配额。"
-			: "- 铁律 4（auto 自主推进）：按三态输出（NEXT_TASK / READY_FOR_VERIFY / BLOCKED）自动推进，直至全量闭环进 verify、遇阻/无进展熔断、或达到任务数/时长上限。",
+			? "- manual 人工确认：新建任务卡会触发弹窗确认，务必先向用户说明新卡目标、优先级理由与剩余配额。"
+			: "- auto 自主推进：按三态输出（NEXT_TASK / READY_FOR_VERIFY / BLOCKED）自动推进，直至全量闭环进 verify、遇阻/无进展熔断、或达到任务数/时长上限。",
 	];
 	return lines.join("\n");
 }
@@ -300,16 +300,10 @@ export async function evaluateRollingToolCall(
 				const edits: Array<{ oldText: string; newText: string }> = [];
 				if (Array.isArray(rawInput.edits)) {
 					for (const item of rawInput.edits) {
-						if (
-							typeof item === "object" &&
-							item !== null &&
-							typeof (item as Record<string, unknown>).oldText === "string" &&
-							typeof (item as Record<string, unknown>).newText === "string"
-						) {
-							edits.push({
-								oldText: (item as Record<string, unknown>).oldText as string,
-								newText: (item as Record<string, unknown>).newText as string,
-							});
+						if (typeof item !== "object" || item === null) continue;
+						const rec = item as Record<string, unknown>;
+						if (typeof rec.oldText === "string" && typeof rec.newText === "string") {
+							edits.push({ oldText: rec.oldText, newText: rec.newText });
 						}
 					}
 				} else if (typeof rawInput.oldText === "string" && typeof rawInput.newText === "string") {
@@ -362,7 +356,7 @@ export async function evaluateRollingToolCall(
 			if (unfinished.length > 0) {
 				return {
 					block: true,
-					reason: `rolling 模式硬拦截：当前仍有未完成任务卡（${unfinished.join(", ")}），每次只允许规划 1 张未完成任务卡；请先完成并验收当前卡再执行 Plan-Next。`,
+					reason: `rolling 模式硬拦截：当前仍有未完成任务卡（${unfinished.join(", ")}），每次只允许规划 1 张未完成任务卡；请先完成并验收当前卡再执行 Plan-Next（若当前卡失败需修订请原地编辑该卡，或执行 /mw plan upfront 退出 rolling 模式）。`,
 				};
 			}
 
@@ -393,6 +387,31 @@ export async function evaluateRollingToolCall(
 				}
 			}
 			return undefined;
+		}
+		return undefined;
+	}
+
+	if (tool === "bash" && typeof event.input.command === "string") {
+		const targets = bashWriteTargets(event.input.command);
+		for (const rawTarget of targets.resolved) {
+			const target = resolveKeyTarget(deps.projectDir, deps.agenticdocRoot, rawTarget);
+			if (!target) continue;
+			const relLower = target.relInsideKey.toLowerCase();
+			if (relLower === PLAN_MODE_FILENAME) {
+				return {
+					block: true,
+					reason: `${PLAN_MODE_FILENAME} 由 /mw plan 命令独占管理，禁止通过 bash 修改。`,
+				};
+			}
+			if (relLower === "plan.md" || /^tasks\/[^/]+\.md$/i.test(target.relInsideKey)) {
+				const budget = readRollingBudget(deps.agenticdocRoot, target.key, now);
+				if (budget !== null) {
+					return {
+						block: true,
+						reason: `rolling 模式硬拦截：禁止通过 bash 写入 ${target.relInsideKey}，请使用 write/edit 工具以接受 rolling 门禁校验。`,
+					};
+				}
+			}
 		}
 		return undefined;
 	}

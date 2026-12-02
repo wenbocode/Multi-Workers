@@ -31,7 +31,7 @@ import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { VERSION } from "../../src/config.ts";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "../../src/core/extensions/types.ts";
-import { PARALLEL_PROTOCOL } from "../../src/extensions/agent-team-loop/pm/pm-orchestrator.ts";
+import { PARALLEL_PLAN_PROTOCOL } from "../../src/extensions/agent-team-loop/pm/pm-orchestrator.ts";
 import {
 	applyCardSeedSections,
 	CARD_SEED_DISCLAIMER,
@@ -300,9 +300,9 @@ describe("dispatch card injection (G-2)", () => {
 	});
 
 	it("puts key dependencies and the first verification step in the PM planning instructions", () => {
-		expect(PARALLEL_PROTOCOL).toContain("可独立验收的结果");
-		expect(PARALLEL_PROTOCOL).toContain("下游实际依赖的接口或产物");
-		expect(PARALLEL_PROTOCOL).toContain("首个可验证结果、取得它的命令或操作");
+		expect(PARALLEL_PLAN_PROTOCOL).toContain("可独立验收的结果");
+		expect(PARALLEL_PLAN_PROTOCOL).toContain("下游实际依赖的接口或产物");
+		expect(PARALLEL_PLAN_PROTOCOL).toContain("首个可验证结果、取得它的命令或操作");
 	});
 
 	it.each([
