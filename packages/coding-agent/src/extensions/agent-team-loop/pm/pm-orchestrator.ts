@@ -46,6 +46,7 @@ import { agenticdocRoot as resolveAgenticdocRoot, SCRATCH_WORKERS_KEY } from "..
 import { dispatchDocGaps, readPhaseDocs } from "../shared/phase-docs.ts";
 import { syncPmStateClaimId } from "../shared/pm-state-claim.ts";
 import { registerPmStateGuard } from "../shared/pm-state-guard.ts";
+import { readRollingBudget } from "../shared/rolling-budget.ts";
 import { registerRunDetachedTool } from "../shared/run-detached.ts";
 import {
 	evaluateRunIdentity,
@@ -89,6 +90,7 @@ import { PM_GATE_ROUTING_RULE } from "./gate-route.ts";
 import { isGoalEstablished, readGoal } from "./goal-reader.ts";
 import type { CurrentOfferCertificateScope, SubmitDecisionHostHandle, SubmitOfferMetadata } from "./host-submit.ts";
 import { runOfflineSignoff } from "./offline-signoff.ts";
+import { formatRollingProtocolPrompt, ROLLING_PROTOCOL_MARKER, registerRollingGuard } from "./rolling-guard.ts";
 import {
 	type ProductionRuntimeHost,
 	parseHead,
@@ -2441,6 +2443,28 @@ export function startWorkerPollLoop(
 	}, pollIntervalMs);
 }
 
+/** Build the PM turn system prompt: rolling keys get ROLLING_PROTOCOL (suppressing
+ * PARALLEL_PROTOCOL so parallel batching rules do not fight one-task-at-a-time
+ * execution); upfront/unbound keys keep the original PARALLEL_PROTOCOL. */
+export function buildPmRolePrompt(
+	base: string,
+	agenticdocRoot: string,
+	key: string | undefined,
+	nowMs?: number,
+): string {
+	const rollingBudget = key ? readRollingBudget(agenticdocRoot, key, nowMs) : null;
+	let withRole = base;
+	if (rollingBudget !== null) {
+		if (!base.includes(ROLLING_PROTOCOL_MARKER)) {
+			const block = formatRollingProtocolPrompt(rollingBudget);
+			withRole = base ? `${base}\n\n${block}` : block;
+		}
+	} else if (!base.includes(PARALLEL_PROTOCOL_MARKER)) {
+		withRole = base ? `${base}\n\n${PARALLEL_PROTOCOL}` : PARALLEL_PROTOCOL;
+	}
+	return appendKeyGoal(withRole, agenticdocRoot, key);
+}
+
 /** Marker opening the injected parallel-protocol block, and the idempotency
  * guard: a handler that already sees it in the chained system prompt must not
  * append it a second time (two loaded bundle copies would otherwise duplicate
@@ -3531,23 +3555,26 @@ export function pmActivate(
 	// hand-set to EXECUTE while _index.parallel stayed at SPEC), so the edit is
 	// blocked at the tool layer and the agent is pointed at the script.
 	registerPmStateGuard(pi, projectDir, agenticdocRoot);
+	registerRollingGuard(pi, {
+		projectDir,
+		agenticdocRoot,
+		workerStore,
+		getWatchKey: () => watch.key,
+	});
 
 	let pendingCompactReanchor = false;
 	pi.on("session_compact", () => {
 		pendingCompactReanchor = true;
 	});
 
-	// Parallel-first protocol (mw-parallel-protocol): append the constant block
-	// to this run's system prompt. Appending (never replacing) preserves what
+	// Parallel-first protocol (mw-parallel-protocol) vs Rolling protocol:
+	// rolling keys inject ROLLING_PROTOCOL (suppressing PARALLEL_PROTOCOL);
+	// upfront/unbound keys keep PARALLEL_PROTOCOL. Appending preserves what
 	// other extensions chained in before us.
 	pi.on("before_agent_start", (event) => {
 		const base = typeof event.systemPrompt === "string" ? event.systemPrompt : "";
-		let withRole = base;
-		if (!base.includes(PARALLEL_PROTOCOL_MARKER)) {
-			withRole = base ? `${base}\n\n${PARALLEL_PROTOCOL}` : PARALLEL_PROTOCOL;
-		}
 		const key = watch.key ? claimedPmKey(projectDir, watch.key) : undefined;
-		const systemPrompt = appendKeyGoal(withRole, agenticdocRoot, key);
+		const systemPrompt = buildPmRolePrompt(base, agenticdocRoot, key);
 		let message: { customType: string; content: string; display: boolean } | undefined;
 		if (pendingCompactReanchor) {
 			pendingCompactReanchor = false;

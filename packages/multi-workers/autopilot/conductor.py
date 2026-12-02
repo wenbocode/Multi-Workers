@@ -1803,7 +1803,19 @@ _ROLLING_PLAN_MODE_RE = re.compile(
 
 
 def _is_rolling_plan_key(key_dir: pathlib.Path) -> bool:
-    """True when key_dir/plan.md declares plan_mode: rolling before its first H2+ heading."""
+    """True when key_dir declares plan_mode: rolling (plan-mode.json first, fallback plan.md header)."""
+    cfg_path = key_dir / "plan-mode.json"
+    if cfg_path.is_file():
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8-sig", errors="replace"))
+        except (OSError, ValueError):
+            data = None
+        if isinstance(data, dict) and isinstance(data.get("plan_mode"), str):
+            mode = data["plan_mode"].strip().lower()
+            if mode == "rolling":
+                return True
+            if mode == "upfront":
+                return False
     plan_path = key_dir / "plan.md"
     if not plan_path.is_file():
         return False

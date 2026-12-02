@@ -3,6 +3,18 @@ import * as path from "node:path";
 import type { IndexStore } from "./index-store.ts";
 
 export type RollingPlanNext = "manual" | "auto";
+export type PlanModeValue = "upfront" | "rolling";
+
+export const PLAN_MODE_FILENAME = "plan-mode.json";
+
+export interface PlanModeConfigRecord {
+	plan_mode: PlanModeValue;
+	plan_next: RollingPlanNext | null;
+	rolling_max_tasks: number | null;
+	rolling_max_duration_min: number | null;
+	rolling_started_at?: string | null;
+	updated_at: string;
+}
 
 export interface RollingBudgetSnapshot {
 	key: string;
@@ -28,7 +40,7 @@ const HEADING_RE = /^#{1,6}\s+(.+?)\s*#*\s*$/;
 const SUBTITLE_RE = /\s*[（(][^）)]*[）)]\s*$/;
 
 interface ParsedRollingHeader {
-	planMode: string;
+	planMode: PlanModeValue;
 	planNext: RollingPlanNext;
 	maxTasks: number;
 	maxDurationMin: number | null;
@@ -37,6 +49,65 @@ interface ParsedRollingHeader {
 
 function stripHtmlComments(text: string): string {
 	return text.replace(/<!--[\s\S]*?(?:-->|$)/g, "");
+}
+
+function parsePositiveIntValue(val: unknown): number | null {
+	if (typeof val === "number") {
+		return Number.isInteger(val) && val >= 1 ? val : null;
+	}
+	if (typeof val === "string") {
+		const trimmed = val.trim();
+		const parsed = Number.parseInt(trimmed, 10);
+		return Number.isInteger(parsed) && parsed >= 1 && String(parsed) === trimmed ? parsed : null;
+	}
+	return null;
+}
+
+export function planModeConfigPath(agenticdocRoot: string, key: string): string {
+	return path.join(agenticdocRoot, key, PLAN_MODE_FILENAME);
+}
+
+/** Read authoritative plan-mode.json when present; returns null when file is absent or unreadable. */
+export function readPlanModeJson(agenticdocRoot: string, key: string): ParsedRollingHeader | null {
+	const file = planModeConfigPath(agenticdocRoot, key);
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+	} catch {
+		return null;
+	}
+	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+		return null;
+	}
+	const rec = parsed as Record<string, unknown>;
+	const rawMode = typeof rec.plan_mode === "string" ? rec.plan_mode.trim().toLowerCase() : "";
+	if (rawMode === "upfront") {
+		return {
+			planMode: "upfront",
+			planNext: "manual",
+			maxTasks: DEFAULT_ROLLING_MAX_TASKS,
+			maxDurationMin: null,
+			startedAt: null,
+		};
+	}
+	if (rawMode !== "rolling") {
+		return null;
+	}
+	const rawNext = typeof rec.plan_next === "string" ? rec.plan_next.trim().toLowerCase() : "manual";
+	const planNext: RollingPlanNext = rawNext === "auto" ? "auto" : "manual";
+	const maxTasks = parsePositiveIntValue(rec.rolling_max_tasks) ?? DEFAULT_ROLLING_MAX_TASKS;
+	const maxDurationMin = planNext === "auto" ? parsePositiveIntValue(rec.rolling_max_duration_min) : null;
+	const startedAt =
+		typeof rec.rolling_started_at === "string" && rec.rolling_started_at.trim()
+			? rec.rolling_started_at.trim()
+			: null;
+	return {
+		planMode: "rolling",
+		planNext,
+		maxTasks,
+		maxDurationMin,
+		startedAt,
+	};
 }
 
 function parseRollingHeader(planText: string): ParsedRollingHeader | null {
@@ -73,29 +144,11 @@ function parseRollingHeader(planText: string): ParsedRollingHeader | null {
 
 	const nextRaw = (raw.get("plan_next") ?? "manual").toLowerCase();
 	const planNext: RollingPlanNext = nextRaw === "auto" ? "auto" : "manual";
-
-	let maxTasks = DEFAULT_ROLLING_MAX_TASKS;
-	const maxTasksRaw = raw.get("rolling_max_tasks");
-	if (maxTasksRaw !== undefined) {
-		const parsed = Number.parseInt(maxTasksRaw, 10);
-		if (Number.isInteger(parsed) && parsed >= 1 && String(parsed) === maxTasksRaw.trim()) {
-			maxTasks = parsed;
-		}
-	}
-
-	let maxDurationMin: number | null = null;
-	if (planNext === "auto") {
-		const durRaw = raw.get("rolling_max_duration_min");
-		if (durRaw !== undefined) {
-			const parsed = Number.parseInt(durRaw, 10);
-			if (Number.isInteger(parsed) && parsed >= 1 && String(parsed) === durRaw.trim()) {
-				maxDurationMin = parsed;
-			}
-		}
-	}
+	const maxTasks = parsePositiveIntValue(raw.get("rolling_max_tasks")) ?? DEFAULT_ROLLING_MAX_TASKS;
+	const maxDurationMin = planNext === "auto" ? parsePositiveIntValue(raw.get("rolling_max_duration_min")) : null;
 
 	return {
-		planMode: mode,
+		planMode: "rolling",
 		planNext,
 		maxTasks,
 		maxDurationMin,
@@ -103,11 +156,12 @@ function parseRollingHeader(planText: string): ParsedRollingHeader | null {
 	};
 }
 
-function countRetainedTasks(planText: string): number {
+export function extractRetainedTaskIds(planText: string): string[] {
 	const cleaned = stripHtmlComments(planText);
 	let fence = "";
 	let inRetained = false;
 	const seen = new Set<string>();
+	const ordered: string[] = [];
 	for (const line of cleaned.split(/\r?\n/)) {
 		const marker = FENCE_RE.exec(line);
 		if (fence !== "") {
@@ -134,11 +188,12 @@ function countRetainedTasks(planText: string): number {
 			.replace(/\|$/, "")
 			.split("|")
 			.map((c) => c.trim().replace(/^`|`$/g, "").trim());
-		if (cells.length >= 2 && TASK_ID_RE.test(cells[0]) && cells[1].length > 0) {
+		if (cells.length >= 2 && TASK_ID_RE.test(cells[0]) && cells[1].length > 0 && !seen.has(cells[0])) {
 			seen.add(cells[0]);
+			ordered.push(cells[0]);
 		}
 	}
-	return seen.size;
+	return ordered;
 }
 
 function countTaskCards(keyDir: string): number {
@@ -168,7 +223,8 @@ function readRollingStartedMs(keyDir: string, fallback: string | null): number |
 }
 
 /** Pure read-only derivation of one key's rolling budget snapshot.
- * Returns null when the key is upfront (or has no plan.md). */
+ * Checks plan-mode.json first (immune to plan.md rewrites), falling back to plan.md header.
+ * Returns null when the key is upfront (or has neither config). */
 export function readRollingBudget(
 	agenticdocRoot: string,
 	key: string,
@@ -176,19 +232,26 @@ export function readRollingBudget(
 ): RollingBudgetSnapshot | null {
 	const keyDir = path.join(agenticdocRoot, key);
 	const planPath = path.join(keyDir, "plan.md");
-	let planText: string;
+	let planText: string | null = null;
 	try {
 		planText = fs.readFileSync(planPath, "utf8");
 	} catch {
-		return null;
+		planText = null;
 	}
 
-	const header = parseRollingHeader(planText);
-	if (header === null) {
-		return null;
+	const jsonCfg = readPlanModeJson(agenticdocRoot, key);
+	let header: ParsedRollingHeader | null;
+	if (jsonCfg !== null) {
+		if (jsonCfg.planMode !== "rolling") return null;
+		header = jsonCfg;
+	} else {
+		if (planText === null) return null;
+		header = parseRollingHeader(planText);
+		if (header === null) return null;
 	}
 
-	const tasksUsed = Math.max(countTaskCards(keyDir), countRetainedTasks(planText));
+	const retainedCount = planText === null ? 0 : extractRetainedTaskIds(planText).length;
+	const tasksUsed = Math.max(countTaskCards(keyDir), retainedCount);
 	const tasksMax = header.maxTasks;
 	const tasksLeft = Math.max(0, tasksMax - tasksUsed);
 

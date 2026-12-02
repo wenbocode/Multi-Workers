@@ -3,7 +3,14 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ExtensionCommandContext } from "../../../core/extensions/types.ts";
 import { type IndexStore, keyNameRefusal } from "../shared/index-store.ts";
-import { formatRollingBudgetLine, type RollingPlanNext, readRollingBudget } from "../shared/rolling-budget.ts";
+import {
+	formatRollingBudgetLine,
+	type PlanModeConfigRecord,
+	planModeConfigPath,
+	type RollingPlanNext,
+	readPlanModeJson,
+	readRollingBudget,
+} from "../shared/rolling-budget.ts";
 
 export const PLAN_MODE_USAGE =
 	"Usage: /mw plan [show] | /mw plan rolling [--next manual|auto] [--max-tasks <N>] [--max-min <M>] | /mw plan upfront";
@@ -104,8 +111,9 @@ export interface PlanModeApplyResult {
 	planNext: RollingPlanNext | null;
 	maxTasks: number | null;
 	maxDurationMin: number | null;
+	configPath: string;
 	planPath: string;
-	created: boolean;
+	planUpdated: boolean;
 }
 
 function splitPlanHeaderAndBody(text: string): { headerLines: string[]; bodyLines: string[]; eol: string } {
@@ -159,9 +167,11 @@ export function applyPlanModeToPlanFile(
 	cmd: Exclude<ParsedPlanModeCommand, { ok: false } | { ok: true; action: "show" }>,
 ): PlanModeApplyResult {
 	const keyDir = path.join(agenticdocRoot, key);
+	const configFile = planModeConfigPath(agenticdocRoot, key);
 	const planPath = path.join(keyDir, "plan.md");
 	const existingText = fs.existsSync(planPath) ? fs.readFileSync(planPath, "utf8") : null;
 	const existingBudget = readRollingBudget(agenticdocRoot, key);
+	const existingJson = readPlanModeJson(agenticdocRoot, key);
 
 	if (cmd.action === "rolling") {
 		const effectiveNext: RollingPlanNext = cmd.planNext ?? existingBudget?.planNext ?? "manual";
@@ -172,26 +182,65 @@ export function applyPlanModeToPlanFile(
 		const effectiveMaxDur =
 			effectiveNext === "auto" ? (cmd.maxDurationMin ?? existingBudget?.durationMaxMin ?? null) : null;
 
-		const metaLines = [
-			"> plan_mode: rolling",
-			`> plan_next: ${effectiveNext}`,
-			`> rolling_max_tasks: ${effectiveMaxTasks}`,
-			...(effectiveMaxDur !== null ? [`> rolling_max_duration_min: ${effectiveMaxDur}`] : []),
-		];
+		const record: PlanModeConfigRecord = {
+			plan_mode: "rolling",
+			plan_next: effectiveNext,
+			rolling_max_tasks: effectiveMaxTasks,
+			rolling_max_duration_min: effectiveMaxDur,
+			...(effectiveNext === "auto" && existingJson?.startedAt ? { rolling_started_at: existingJson.startedAt } : {}),
+			updated_at: new Date().toISOString(),
+		};
+		writeAtomic(configFile, `${JSON.stringify(record, null, 2)}\n`);
 
-		if (existingText === null) {
-			const fresh = [`# Plan: ${key}`, "", ...metaLines, ""].join("\n");
-			writeAtomic(planPath, fresh);
-			return {
-				planMode: "rolling",
-				planNext: effectiveNext,
-				maxTasks: effectiveMaxTasks,
-				maxDurationMin: effectiveMaxDur,
-				planPath,
-				created: true,
-			};
+		let planUpdated = false;
+		if (existingText !== null) {
+			const metaLines = [
+				"> plan_mode: rolling",
+				`> plan_next: ${effectiveNext}`,
+				`> rolling_max_tasks: ${effectiveMaxTasks}`,
+				...(effectiveMaxDur !== null ? [`> rolling_max_duration_min: ${effectiveMaxDur}`] : []),
+			];
+			const { headerLines, bodyLines, eol } = splitPlanHeaderAndBody(existingText);
+			const keptHeader = headerLines.filter((line) => !PLAN_HEADER_LINE_RE.test(line));
+			while (keptHeader.length > 0 && keptHeader[keptHeader.length - 1].trim() === "") {
+				keptHeader.pop();
+			}
+			const h1Idx = keptHeader.findIndex((line) => H1_RE.test(line));
+			let rebuiltHeader: string[];
+			if (h1Idx >= 0) {
+				const before = keptHeader.slice(0, h1Idx + 1);
+				const after = keptHeader.slice(h1Idx + 1);
+				while (after.length > 0 && after[0].trim() === "") after.shift();
+				rebuiltHeader = [...before, "", ...metaLines, ...(after.length > 0 ? ["", ...after] : [])];
+			} else {
+				rebuiltHeader = [...metaLines, ...(keptHeader.length > 0 ? ["", ...keptHeader] : [])];
+			}
+			const combined = bodyLines.length > 0 ? [...rebuiltHeader, "", ...bodyLines] : [...rebuiltHeader, ""];
+			writeAtomic(planPath, combined.join(eol));
+			planUpdated = true;
 		}
+		return {
+			planMode: "rolling",
+			planNext: effectiveNext,
+			maxTasks: effectiveMaxTasks,
+			maxDurationMin: effectiveMaxDur,
+			configPath: configFile,
+			planPath,
+			planUpdated,
+		};
+	}
 
+	const record: PlanModeConfigRecord = {
+		plan_mode: "upfront",
+		plan_next: null,
+		rolling_max_tasks: null,
+		rolling_max_duration_min: null,
+		updated_at: new Date().toISOString(),
+	};
+	writeAtomic(configFile, `${JSON.stringify(record, null, 2)}\n`);
+
+	let planUpdated = false;
+	if (existingText !== null) {
 		const { headerLines, bodyLines, eol } = splitPlanHeaderAndBody(existingText);
 		const keptHeader = headerLines.filter((line) => !PLAN_HEADER_LINE_RE.test(line));
 		while (keptHeader.length > 0 && keptHeader[keptHeader.length - 1].trim() === "") {
@@ -203,60 +252,22 @@ export function applyPlanModeToPlanFile(
 			const before = keptHeader.slice(0, h1Idx + 1);
 			const after = keptHeader.slice(h1Idx + 1);
 			while (after.length > 0 && after[0].trim() === "") after.shift();
-			rebuiltHeader = [...before, "", ...metaLines, ...(after.length > 0 ? ["", ...after] : [])];
+			rebuiltHeader = [...before, "", "> plan_mode: upfront", ...(after.length > 0 ? ["", ...after] : [])];
 		} else {
-			rebuiltHeader = [...metaLines, ...(keptHeader.length > 0 ? ["", ...keptHeader] : [])];
+			rebuiltHeader = ["> plan_mode: upfront", ...(keptHeader.length > 0 ? ["", ...keptHeader] : [])];
 		}
 		const combined = bodyLines.length > 0 ? [...rebuiltHeader, "", ...bodyLines] : [...rebuiltHeader, ""];
 		writeAtomic(planPath, combined.join(eol));
-		return {
-			planMode: "rolling",
-			planNext: effectiveNext,
-			maxTasks: effectiveMaxTasks,
-			maxDurationMin: effectiveMaxDur,
-			planPath,
-			created: false,
-		};
+		planUpdated = true;
 	}
-
-	// upfront: remove rolling-only headers and set plan_mode: upfront (or keep clean)
-	if (existingText === null) {
-		const fresh = [`# Plan: ${key}`, "", "> plan_mode: upfront", ""].join("\n");
-		writeAtomic(planPath, fresh);
-		return {
-			planMode: "upfront",
-			planNext: null,
-			maxTasks: null,
-			maxDurationMin: null,
-			planPath,
-			created: true,
-		};
-	}
-
-	const { headerLines, bodyLines, eol } = splitPlanHeaderAndBody(existingText);
-	const keptHeader = headerLines.filter((line) => !PLAN_HEADER_LINE_RE.test(line));
-	while (keptHeader.length > 0 && keptHeader[keptHeader.length - 1].trim() === "") {
-		keptHeader.pop();
-	}
-	const h1Idx = keptHeader.findIndex((line) => H1_RE.test(line));
-	let rebuiltHeader: string[];
-	if (h1Idx >= 0) {
-		const before = keptHeader.slice(0, h1Idx + 1);
-		const after = keptHeader.slice(h1Idx + 1);
-		while (after.length > 0 && after[0].trim() === "") after.shift();
-		rebuiltHeader = [...before, "", "> plan_mode: upfront", ...(after.length > 0 ? ["", ...after] : [])];
-	} else {
-		rebuiltHeader = ["> plan_mode: upfront", ...(keptHeader.length > 0 ? ["", ...keptHeader] : [])];
-	}
-	const combined = bodyLines.length > 0 ? [...rebuiltHeader, "", ...bodyLines] : [...rebuiltHeader, ""];
-	writeAtomic(planPath, combined.join(eol));
 	return {
 		planMode: "upfront",
 		planNext: null,
 		maxTasks: null,
 		maxDurationMin: null,
+		configPath: configFile,
 		planPath,
-		created: false,
+		planUpdated,
 	};
 }
 
@@ -338,13 +349,13 @@ export function runPlanModeCommand(
 		const applied = applyPlanModeToPlanFile(agenticdocRoot, key, parsed);
 		onUpdated?.(key);
 		if (applied.planMode === "upfront") {
-			ctx.ui.notify(`[${key}] plan_mode -> upfront (${applied.planPath})`, "info");
+			ctx.ui.notify(`[${key}] plan_mode -> upfront (${applied.configPath})`, "info");
 		} else {
 			const budget = readRollingBudget(agenticdocRoot, key);
 			const summary = budget
 				? formatRollingBudgetLine(budget, { includeKey: true })
 				: `[${key}] rolling(${applied.planNext}) tasks 0/${applied.maxTasks}`;
-			ctx.ui.notify(`${summary}\nupdated: ${applied.planPath}`, "info");
+			ctx.ui.notify(`${summary}\nupdated: ${applied.configPath}`, "info");
 		}
 		return true;
 	} catch (err) {

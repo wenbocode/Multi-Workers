@@ -277,3 +277,38 @@ def test_autopilot_conductor_stalls_rolling_key_mutually_exclusive(tmp_path, mon
     assert len(stalled_calls) == 1
     assert stalled_calls[0]["key"] == "sample"
     assert stalled_calls[0]["reason_code"] == "rolling-plan-unsupported"
+
+
+def test_plan_mode_json_overrides_plain_plan_md_for_gates_and_conductor(tmp_path, monkeypatch):
+    # plan.md has NO rolling header (e.g. rewritten by PM), only plan-mode.json declares rolling
+    plain_partial_plan = """# Plan: sample
+
+## 计划裁剪
+
+- 首轮仅规划最紧急最重要的 T-01-core，后续按实际执行结果与验收证据渐进补充下一张任务卡。本文件不包含 plan_mode 头部，用来验证 plan-mode.json 独立持久化优先于 plan.md 头部且不会被 PM 整文件重写覆盖。
+
+## 保留任务
+
+| 任务 | 产出 |
+| --- | --- |
+| T-01-core | 打通核心能力与最小验证，输出可观察结果并留存完整验收证据 |
+"""
+    key_dir = _make_key(tmp_path, plain_partial_plan)
+    (key_dir / "plan-mode.json").write_text(
+        '{"plan_mode": "rolling", "plan_next": "auto", "rolling_max_tasks": 4, "rolling_max_duration_min": 60}\n',
+        encoding="utf-8",
+    )
+
+    cfg, errs = plan_closure.plan_config_of(key_dir)
+    assert errs == []
+    assert cfg["plan_mode"] == "rolling"
+    assert cfg["plan_next"] == "auto"
+    assert cfg["rolling_max_tasks"] == 4
+    assert cfg["rolling_max_duration_min"] == 60
+
+    ok_tasks, fails_tasks = advance_phase.check_gate(key_dir, "tasks")
+    assert ok_tasks, fails_tasks
+    ok_verify, fails_verify = advance_phase.check_gate(key_dir, "verify")
+    assert not ok_verify
+    assert any("闭环覆盖缺少" in m for m in fails_verify)
+    assert conductor._is_rolling_plan_key(key_dir) is True

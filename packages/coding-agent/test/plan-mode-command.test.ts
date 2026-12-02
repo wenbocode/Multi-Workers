@@ -61,7 +61,7 @@ describe("parsePlanModeArgs", () => {
 });
 
 describe("applyPlanModeToPlanFile and runPlanModeCommand", () => {
-	it("creates and updates plan.md while preserving body sections", () => {
+	it("persists plan-mode.json without creating premature plan.md, and syncs existing plan.md preserving body", () => {
 		const root = makeRoot();
 		const res1 = applyPlanModeToPlanFile(root, "demo", {
 			ok: true,
@@ -70,12 +70,20 @@ describe("applyPlanModeToPlanFile and runPlanModeCommand", () => {
 			maxTasks: 8,
 			maxDurationMin: 90,
 		});
-		expect(res1.created).toBe(true);
+		expect(res1.planUpdated).toBe(false);
 		const planPath = path.join(root, "demo", "plan.md");
-		fs.appendFileSync(planPath, "\n## 计划裁剪\n\n- 保留首卡\n\n## 保留任务\n\n| T-01-a | 产出 |\n", "utf8");
+		expect(fs.existsSync(planPath)).toBe(false);
+		expect(fs.existsSync(res1.configPath)).toBe(true);
 
-		// Update max-tasks while preserving body and auto/duration
-		applyPlanModeToPlanFile(root, "demo", { ok: true, action: "rolling", maxTasks: 5 });
+		// Once PM creates plan.md without rolling headers, plan-mode.json still stays authoritative
+		// and subsequent /mw plan updates sync the existing plan.md header while preserving body.
+		fs.writeFileSync(
+			planPath,
+			"# Plan: demo\n\n## 计划裁剪\n\n- 保留首卡\n\n## 保留任务\n\n| T-01-a | 产出 |\n",
+			"utf8",
+		);
+		const res2 = applyPlanModeToPlanFile(root, "demo", { ok: true, action: "rolling", maxTasks: 5 });
+		expect(res2.planUpdated).toBe(true);
 		const text2 = fs.readFileSync(planPath, "utf8");
 		expect(text2).toContain("> plan_mode: rolling");
 		expect(text2).toContain("> plan_next: auto");
@@ -84,7 +92,7 @@ describe("applyPlanModeToPlanFile and runPlanModeCommand", () => {
 		expect(text2).toContain("## 计划裁剪");
 		expect(text2).toContain("| T-01-a | 产出 |");
 
-		// Switch back to upfront: strips rolling-only headers, preserves body
+		// Switch back to upfront: updates plan-mode.json and strips rolling-only headers, preserves body
 		applyPlanModeToPlanFile(root, "demo", { ok: true, action: "upfront" });
 		const text3 = fs.readFileSync(planPath, "utf8");
 		expect(text3).toContain("> plan_mode: upfront");
