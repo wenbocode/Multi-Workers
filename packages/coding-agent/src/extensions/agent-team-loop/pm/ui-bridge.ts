@@ -84,6 +84,7 @@ import { SCRATCH_WORKERS_KEY, workerTaskDir } from "../shared/paths.ts";
 import { DOC_GATE_HINT, dispatchDocGaps, formatDocsBadge, readPhaseDocs } from "../shared/phase-docs.ts";
 import { type PmStateClaimSyncResult, syncPmStateClaimId } from "../shared/pm-state-claim.ts";
 import { PHASE_ORDER, phaseAuditWarnings } from "../shared/pm-state-guard.ts";
+import { formatRollingBudgetLine, readRollingBudget } from "../shared/rolling-budget.ts";
 import { type RunDetachedOptions, type RunDetachedResult, runDetachedMw } from "../shared/run-detached.ts";
 import { readRunProgress } from "../shared/run-progress.ts";
 import { readRunState } from "../shared/run-store.ts";
@@ -1369,9 +1370,18 @@ export function renderWatchLines(
 	const header = `[mw] ${key} | ${phase}${badge ? ` | docs ${badge}` : ""} | ${
 		parts.length > 0 ? parts.join(" / ") : "no workers"
 	}`;
+	const rollingBudget = key === SCRATCH_WORKERS_KEY ? null : readRollingBudget(agenticdocRoot, key);
+	const rollingLine =
+		rollingBudget === null
+			? undefined
+			: trunc(formatRollingBudgetLine(rollingBudget, { prefix: "  " }), WATCH_LINE_MAX);
 
 	if (owned.length === 0) {
-		return aggregate === undefined ? [header, "  (no worker tasks)"] : [header, "  (no worker tasks)", aggregate];
+		const emptyLines = [header];
+		if (rollingLine !== undefined) emptyLines.push(rollingLine);
+		emptyLines.push("  (no worker tasks)");
+		if (aggregate !== undefined) emptyLines.push(aggregate);
+		return emptyLines;
 	}
 
 	// One rendered row per entry; detail per status (live heartbeat vs D-04
@@ -1437,6 +1447,7 @@ export function renderWatchLines(
 	const history = owned.filter((e) => e.status === "done" || acked.has(e.taskKey)).sort(newestFirst);
 
 	const lines = [header];
+	if (rollingLine !== undefined) lines.push(rollingLine);
 	for (const e of live) lines.push(rowLine(e));
 	for (const e of [...unhandled].sort(newestFirst)) lines.push(rowLine(e));
 	for (const e of history.slice(0, WATCH_HISTORY_MAX)) lines.push(rowLine(e));

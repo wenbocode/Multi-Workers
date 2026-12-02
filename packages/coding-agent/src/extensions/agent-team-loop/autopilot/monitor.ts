@@ -48,6 +48,11 @@ import {
 } from "../shared/concurrency-view.ts";
 import { IndexStore } from "../shared/index-store.ts";
 import { getMwStatus, readServeMeta, serveStaleness } from "../shared/mw-runner.ts";
+import {
+	formatRollingBudgetLine,
+	type RollingBudgetSnapshot,
+	readActiveRollingBudgets,
+} from "../shared/rolling-budget.ts";
 import { type WorkerEntry, WorkerStore, workerBelongsToKey, workerOwnerKey } from "../shared/worker-store.ts";
 import {
 	BEAT_EV,
@@ -275,6 +280,7 @@ export interface MonitorAutopilot {
 export interface MonitorSnapshot {
 	proxy?: ProxyStatus;
 	concurrency?: ConcurrencySnapshot;
+	rollingBudgets?: RollingBudgetSnapshot[];
 	serve: MonitorServe;
 	conductor: MonitorConductor;
 	autopilot: MonitorAutopilot;
@@ -644,6 +650,8 @@ export function readMonitorState(projectDir: string, nowMs: number, deps?: Monit
 		gateKeys: gates.map((g) => g.key),
 		nonTerminalByKey,
 	});
+	const agenticdocDir = path.join(projectDir, ".agenticdoc");
+	const rollingBudgets = readActiveRollingBudgets(agenticdocDir, new IndexStore(agenticdocDir), nowMs);
 	// G4 AC-015 (D-017): stamp the frame here so ANY caller of readMonitorState
 	// gets a self-attesting snapshot; startMonitor then advances `tickCount`
 	// and re-stamps `collectedAtMs` with its own (possibly injected) clock.
@@ -651,6 +659,7 @@ export function readMonitorState(projectDir: string, nowMs: number, deps?: Monit
 		serve,
 		proxy: proxySnapshot(projectDir),
 		concurrency: readConcurrencySnapshot(),
+		...(rollingBudgets.length > 0 ? { rollingBudgets } : {}),
 		conductor,
 		autopilot,
 		workers,
@@ -1239,6 +1248,13 @@ export function renderMonitorLines(s: MonitorSnapshot): string[] {
 		lines.push(
 			...renderConcurrencyLines(s.concurrency, s.collectedAtMs ?? 0).map((line) => trunc(line, MONITOR_LINE_MAX)),
 		);
+	}
+	if (s.rollingBudgets && s.rollingBudgets.length > 0) {
+		for (const budget of s.rollingBudgets) {
+			lines.push(
+				trunc(formatRollingBudgetLine(budget, { prefix: "rolling: ", includeKey: true }), MONITOR_LINE_MAX),
+			);
+		}
 	}
 	// G4 AC-017 (D-018): a degraded frame says so on its own line — the payload
 	// below stays the last known truth, the diagnostic is explicit and in-frame

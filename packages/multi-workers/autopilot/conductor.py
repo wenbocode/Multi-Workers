@@ -1796,6 +1796,40 @@ def _record_advance_result(
     )
 
 
+_ROLLING_PLAN_MODE_RE = re.compile(
+    r"^\s*(?:>\s*|-\s*)?plan[_-]mode\s*[:：]\s*`?rolling`?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _is_rolling_plan_key(key_dir: pathlib.Path) -> bool:
+    """True when key_dir/plan.md declares plan_mode: rolling before its first H2+ heading."""
+    plan_path = key_dir / "plan.md"
+    if not plan_path.is_file():
+        return False
+    try:
+        text = plan_path.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return False
+    cleaned = re.sub(r"<!--.*?(?:-->|\Z)", "", text, flags=re.DOTALL)
+    fence = ""
+    for line in cleaned.splitlines():
+        stripped = line.lstrip()
+        if fence:
+            if stripped.startswith(fence) and not stripped[len(fence):].strip():
+                fence = ""
+            continue
+        m_fence = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
+        if m_fence:
+            fence = m_fence.group(1)
+            continue
+        if re.match(r"^#{2,6}\s+", line):
+            break
+        if _ROLLING_PLAN_MODE_RE.match(line):
+            return True
+    return False
+
+
 def _advance_key(
     project_root: pathlib.Path,
     st: ConductorState,
@@ -1814,6 +1848,15 @@ def _advance_key(
 
     if phase == "done":
         _mark_key_done(project_root, st, key, rm_path)
+        return False
+    if _is_rolling_plan_key(key_dir):
+        mark_stalled(
+            project_root,
+            st,
+            key,
+            "plan_mode: rolling is mutually exclusive with Autopilot (interactive PM only)",
+            reason_code="rolling-plan-unsupported",
+        )
         return False
     if phase == "execute":
         return execute_loop(project_root, st, key, cfg, rows, rounds)
