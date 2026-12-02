@@ -1,0 +1,354 @@
+import { randomUUID } from "node:crypto";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import type { ExtensionCommandContext } from "../../../core/extensions/types.ts";
+import { type IndexStore, keyNameRefusal } from "../shared/index-store.ts";
+import { formatRollingBudgetLine, type RollingPlanNext, readRollingBudget } from "../shared/rolling-budget.ts";
+
+export const PLAN_MODE_USAGE =
+	"Usage: /mw plan [show] | /mw plan rolling [--next manual|auto] [--max-tasks <N>] [--max-min <M>] | /mw plan upfront";
+
+export type ParsedPlanModeCommand =
+	| { ok: true; action: "show" }
+	| { ok: true; action: "upfront" }
+	| {
+			ok: true;
+			action: "rolling";
+			planNext?: RollingPlanNext;
+			maxTasks?: number;
+			maxDurationMin?: number;
+	  }
+	| { ok: false; error: string };
+
+const PLAN_HEADER_LINE_RE =
+	/^\s*(?:>\s*|-\s*)?(plan[_-]mode|plan[_-]next|rolling[_-]max[_-]tasks|rolling[_-]max[_-]duration[_-]min)\s*[:：]/i;
+const H2_OR_DEEPER_RE = /^#{2,6}\s+/;
+const H1_RE = /^#\s+\S/;
+const FENCE_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+
+function parsePositiveInt(raw: string, flag: string): number | string {
+	const trimmed = raw.trim();
+	const parsed = Number.parseInt(trimmed, 10);
+	if (!Number.isInteger(parsed) || parsed < 1 || String(parsed) !== trimmed) {
+		return `Invalid ${flag} value '${raw}' (expected integer >= 1).`;
+	}
+	return parsed;
+}
+
+export function parsePlanModeArgs(rawArgs: string): ParsedPlanModeCommand {
+	const tokens = rawArgs.trim().split(/\s+/).filter(Boolean);
+	if (tokens.length === 0 || tokens[0].toLowerCase() === "show") {
+		if (tokens.length > 1) return { ok: false, error: PLAN_MODE_USAGE };
+		return { ok: true, action: "show" };
+	}
+
+	const sub = tokens[0].toLowerCase();
+	if (sub === "upfront") {
+		if (tokens.length > 1) return { ok: false, error: PLAN_MODE_USAGE };
+		return { ok: true, action: "upfront" };
+	}
+
+	if (sub !== "rolling") {
+		return { ok: false, error: PLAN_MODE_USAGE };
+	}
+
+	let planNext: RollingPlanNext | undefined;
+	let maxTasks: number | undefined;
+	let maxDurationMin: number | undefined;
+
+	for (let i = 1; i < tokens.length; i++) {
+		const tok = tokens[i];
+		let flag = tok;
+		let value: string | undefined;
+		const eq = tok.indexOf("=");
+		if (eq > 0) {
+			flag = tok.slice(0, eq);
+			value = tok.slice(eq + 1);
+		}
+		if (flag === "--next") {
+			const val = value ?? tokens[++i];
+			if (!val) return { ok: false, error: "Missing value for --next (manual|auto)." };
+			const lower = val.toLowerCase();
+			if (lower !== "manual" && lower !== "auto") {
+				return { ok: false, error: `Invalid --next value '${val}' (expected manual|auto).` };
+			}
+			planNext = lower;
+		} else if (flag === "--max-tasks") {
+			const val = value ?? tokens[++i];
+			if (!val) return { ok: false, error: "Missing value for --max-tasks." };
+			const parsed = parsePositiveInt(val, "--max-tasks");
+			if (typeof parsed === "string") return { ok: false, error: parsed };
+			maxTasks = parsed;
+		} else if (flag === "--max-min") {
+			const val = value ?? tokens[++i];
+			if (!val) return { ok: false, error: "Missing value for --max-min." };
+			const parsed = parsePositiveInt(val, "--max-min");
+			if (typeof parsed === "string") return { ok: false, error: parsed };
+			maxDurationMin = parsed;
+		} else {
+			return { ok: false, error: `Unknown flag '${tok}'. ${PLAN_MODE_USAGE}` };
+		}
+	}
+
+	return {
+		ok: true,
+		action: "rolling",
+		...(planNext !== undefined ? { planNext } : {}),
+		...(maxTasks !== undefined ? { maxTasks } : {}),
+		...(maxDurationMin !== undefined ? { maxDurationMin } : {}),
+	};
+}
+
+export interface PlanModeApplyResult {
+	planMode: "upfront" | "rolling";
+	planNext: RollingPlanNext | null;
+	maxTasks: number | null;
+	maxDurationMin: number | null;
+	planPath: string;
+	created: boolean;
+}
+
+function splitPlanHeaderAndBody(text: string): { headerLines: string[]; bodyLines: string[]; eol: string } {
+	const eol = text.includes("\r\n") ? "\r\n" : "\n";
+	const lines = text.split(/\r?\n/);
+	let fence = "";
+	let splitIdx = lines.length;
+	for (let i = 0; i < lines.length; i++) {
+		const line = lines[i];
+		const marker = FENCE_RE.exec(line);
+		if (fence !== "") {
+			if (marker?.[1].startsWith(fence) && marker[2].trim() === "") {
+				fence = "";
+			}
+			continue;
+		}
+		if (marker) {
+			fence = marker[1];
+			continue;
+		}
+		if (H2_OR_DEEPER_RE.test(line)) {
+			splitIdx = i;
+			break;
+		}
+	}
+	return {
+		headerLines: lines.slice(0, splitIdx),
+		bodyLines: lines.slice(splitIdx),
+		eol,
+	};
+}
+
+function writeAtomic(filePath: string, content: string): void {
+	fs.mkdirSync(path.dirname(filePath), { recursive: true });
+	const tmp = `${filePath}.${randomUUID()}.tmp`;
+	try {
+		fs.writeFileSync(tmp, content, "utf8");
+		fs.renameSync(tmp, filePath);
+	} finally {
+		try {
+			if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+		} catch {
+			// best-effort cleanup
+		}
+	}
+}
+
+export function applyPlanModeToPlanFile(
+	agenticdocRoot: string,
+	key: string,
+	cmd: Exclude<ParsedPlanModeCommand, { ok: false } | { ok: true; action: "show" }>,
+): PlanModeApplyResult {
+	const keyDir = path.join(agenticdocRoot, key);
+	const planPath = path.join(keyDir, "plan.md");
+	const existingText = fs.existsSync(planPath) ? fs.readFileSync(planPath, "utf8") : null;
+	const existingBudget = readRollingBudget(agenticdocRoot, key);
+
+	if (cmd.action === "rolling") {
+		const effectiveNext: RollingPlanNext = cmd.planNext ?? existingBudget?.planNext ?? "manual";
+		if (cmd.maxDurationMin !== undefined && effectiveNext !== "auto") {
+			throw new Error("--max-min only applies to rolling + auto (pass --next auto).");
+		}
+		const effectiveMaxTasks = cmd.maxTasks ?? existingBudget?.tasksMax ?? 10;
+		const effectiveMaxDur =
+			effectiveNext === "auto" ? (cmd.maxDurationMin ?? existingBudget?.durationMaxMin ?? null) : null;
+
+		const metaLines = [
+			"> plan_mode: rolling",
+			`> plan_next: ${effectiveNext}`,
+			`> rolling_max_tasks: ${effectiveMaxTasks}`,
+			...(effectiveMaxDur !== null ? [`> rolling_max_duration_min: ${effectiveMaxDur}`] : []),
+		];
+
+		if (existingText === null) {
+			const fresh = [`# Plan: ${key}`, "", ...metaLines, ""].join("\n");
+			writeAtomic(planPath, fresh);
+			return {
+				planMode: "rolling",
+				planNext: effectiveNext,
+				maxTasks: effectiveMaxTasks,
+				maxDurationMin: effectiveMaxDur,
+				planPath,
+				created: true,
+			};
+		}
+
+		const { headerLines, bodyLines, eol } = splitPlanHeaderAndBody(existingText);
+		const keptHeader = headerLines.filter((line) => !PLAN_HEADER_LINE_RE.test(line));
+		while (keptHeader.length > 0 && keptHeader[keptHeader.length - 1].trim() === "") {
+			keptHeader.pop();
+		}
+		const h1Idx = keptHeader.findIndex((line) => H1_RE.test(line));
+		let rebuiltHeader: string[];
+		if (h1Idx >= 0) {
+			const before = keptHeader.slice(0, h1Idx + 1);
+			const after = keptHeader.slice(h1Idx + 1);
+			while (after.length > 0 && after[0].trim() === "") after.shift();
+			rebuiltHeader = [...before, "", ...metaLines, ...(after.length > 0 ? ["", ...after] : [])];
+		} else {
+			rebuiltHeader = [...metaLines, ...(keptHeader.length > 0 ? ["", ...keptHeader] : [])];
+		}
+		const combined = bodyLines.length > 0 ? [...rebuiltHeader, "", ...bodyLines] : [...rebuiltHeader, ""];
+		writeAtomic(planPath, combined.join(eol));
+		return {
+			planMode: "rolling",
+			planNext: effectiveNext,
+			maxTasks: effectiveMaxTasks,
+			maxDurationMin: effectiveMaxDur,
+			planPath,
+			created: false,
+		};
+	}
+
+	// upfront: remove rolling-only headers and set plan_mode: upfront (or keep clean)
+	if (existingText === null) {
+		const fresh = [`# Plan: ${key}`, "", "> plan_mode: upfront", ""].join("\n");
+		writeAtomic(planPath, fresh);
+		return {
+			planMode: "upfront",
+			planNext: null,
+			maxTasks: null,
+			maxDurationMin: null,
+			planPath,
+			created: true,
+		};
+	}
+
+	const { headerLines, bodyLines, eol } = splitPlanHeaderAndBody(existingText);
+	const keptHeader = headerLines.filter((line) => !PLAN_HEADER_LINE_RE.test(line));
+	while (keptHeader.length > 0 && keptHeader[keptHeader.length - 1].trim() === "") {
+		keptHeader.pop();
+	}
+	const h1Idx = keptHeader.findIndex((line) => H1_RE.test(line));
+	let rebuiltHeader: string[];
+	if (h1Idx >= 0) {
+		const before = keptHeader.slice(0, h1Idx + 1);
+		const after = keptHeader.slice(h1Idx + 1);
+		while (after.length > 0 && after[0].trim() === "") after.shift();
+		rebuiltHeader = [...before, "", "> plan_mode: upfront", ...(after.length > 0 ? ["", ...after] : [])];
+	} else {
+		rebuiltHeader = ["> plan_mode: upfront", ...(keptHeader.length > 0 ? ["", ...keptHeader] : [])];
+	}
+	const combined = bodyLines.length > 0 ? [...rebuiltHeader, "", ...bodyLines] : [...rebuiltHeader, ""];
+	writeAtomic(planPath, combined.join(eol));
+	return {
+		planMode: "upfront",
+		planNext: null,
+		maxTasks: null,
+		maxDurationMin: null,
+		planPath,
+		created: false,
+	};
+}
+
+function isLiteKey(agenticdocRoot: string, key: string): string | null {
+	for (const [doc, workflow] of [
+		["mw_lite.md", "mw-lite"],
+		["codex_doc.md", "codex-lite"],
+	] as const) {
+		const file = path.join(agenticdocRoot, key, doc);
+		if (!fs.existsSync(file)) continue;
+		try {
+			const head = fs.readFileSync(file, "utf8").split(/^##[ \t]+/m, 1)[0];
+			if (new RegExp(`^- Workflow:[ \\t]*${workflow}\\s*$`, "m").test(head)) {
+				return workflow;
+			}
+		} catch {
+			// ignore unreadable lite doc
+		}
+	}
+	return null;
+}
+
+function resolveOwnedKey(indexStore: IndexStore, claimId: string): string {
+	const rows = indexStore.readAuthorityRows();
+	const owned = rows.filter((row) => row.status === "active" && row.claimId === claimId);
+	if (owned.length !== 1 || keyNameRefusal(owned[0].key) || /^done$/i.test(owned[0].phase)) {
+		throw new Error("请先在本窗口认领一个进行中的 SDD key。");
+	}
+	const key = owned[0].key;
+	if (rows.filter((row) => row.key.toLowerCase() === key.toLowerCase()).length !== 1) {
+		throw new Error("当前 key 的认领记录有重复，请先核对 _index.parallel。");
+	}
+	return key;
+}
+
+export function runPlanModeCommand(
+	ctx: Pick<ExtensionCommandContext, "ui">,
+	agenticdocRoot: string,
+	indexStore: IndexStore | undefined,
+	claimId: string,
+	rawArgs: string,
+	onUpdated?: (key: string) => void,
+): boolean {
+	if (!indexStore) {
+		ctx.ui.notify("当前窗口没有 MW PM 的 key 索引。", "warning");
+		return false;
+	}
+	const parsed = parsePlanModeArgs(rawArgs);
+	if (!parsed.ok) {
+		ctx.ui.notify(parsed.error, "warning");
+		return false;
+	}
+
+	let key: string;
+	try {
+		key = resolveOwnedKey(indexStore, claimId);
+	} catch (err) {
+		ctx.ui.notify(err instanceof Error ? err.message : String(err), "warning");
+		return false;
+	}
+
+	const lite = isLiteKey(agenticdocRoot, key);
+	if (lite !== null) {
+		ctx.ui.notify(`${key} 为 ${lite} 轻量任务，不使用 plan.md 规划模式。`, "warning");
+		return false;
+	}
+
+	if (parsed.action === "show") {
+		const budget = readRollingBudget(agenticdocRoot, key);
+		if (budget === null) {
+			ctx.ui.notify(`[${key}] plan_mode: upfront`, "info");
+		} else {
+			ctx.ui.notify(formatRollingBudgetLine(budget, { includeKey: true }), "info");
+		}
+		return true;
+	}
+
+	try {
+		const applied = applyPlanModeToPlanFile(agenticdocRoot, key, parsed);
+		onUpdated?.(key);
+		if (applied.planMode === "upfront") {
+			ctx.ui.notify(`[${key}] plan_mode -> upfront (${applied.planPath})`, "info");
+		} else {
+			const budget = readRollingBudget(agenticdocRoot, key);
+			const summary = budget
+				? formatRollingBudgetLine(budget, { includeKey: true })
+				: `[${key}] rolling(${applied.planNext}) tasks 0/${applied.maxTasks}`;
+			ctx.ui.notify(`${summary}\nupdated: ${applied.planPath}`, "info");
+		}
+		return true;
+	} catch (err) {
+		ctx.ui.notify(err instanceof Error ? err.message : String(err), "warning");
+		return false;
+	}
+}

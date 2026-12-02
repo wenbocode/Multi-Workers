@@ -99,6 +99,7 @@ import {
 } from "../shared/write-surface.ts";
 import { RECOVERY_CONTRACT_HEADING, recoveryContractSection } from "../worker/output-sections.ts";
 import { isSameOrUnder } from "../worker/read-scope.ts";
+import { runPlanModeCommand } from "./plan-mode-command.ts";
 import { registerReplanTool } from "./replan.ts";
 import { registerTrim } from "./trim.ts";
 
@@ -5048,7 +5049,7 @@ export async function runMwModelCommand(
 /** /mw command description (exported so the registration test can assert the
  * RAG branch stays documented — VC-311). */
 export const MW_COMMAND_DESCRIPTION =
-	"Control mw: context / concurrency / proxy / build / init / start / stop / restart / status / version / runtime / doctor / update / target / ue-deploy / partition / ue-continue-develop-frame install / model / thinking / decide / rag / stats / pm-state compact / run-detached / ack / trim [task] / replan [task] / issue (report|retry|status|update|reply|bind), dev inbox [id]";
+	"Control mw: context / concurrency / proxy / build / init / start / stop / restart / status / version / runtime / doctor / update / target / ue-deploy / partition / ue-continue-develop-frame install / model / thinking / plan / decide / rag / stats / pm-state compact / run-detached / ack / trim [task] / replan [task] / issue (report|retry|status|update|reply|bind), dev inbox [id]";
 
 const loadedExtension = (() => {
 	try {
@@ -6561,6 +6562,31 @@ export function registerMwCommands(
 			if (sub === "trim") {
 				if (!startTrim) ctx.ui.notify("当前窗口没有 MW PM 的 key 索引。", "warning");
 				else startTrim(trimmed.slice(sub.length).trim(), ctx);
+				return;
+			}
+			if (sub === "plan") {
+				runPlanModeCommand(
+					ctx,
+					agenticdocRoot,
+					indexStore,
+					windowClaimId(),
+					trimmed.slice(sub.length).trim(),
+					(key) => {
+						if (indexStore && watch.key === key) {
+							setWatchWidget(
+								ctx,
+								renderWatchLines(
+									indexStore,
+									workerStore,
+									ackStore,
+									agenticdocRoot,
+									watch.key,
+									watch.dispatchedTaskKeys,
+								),
+							);
+						}
+					},
+				);
 				return;
 			}
 			if (sub === "replan") {
