@@ -38,6 +38,7 @@ import {
 	modelImageCapability,
 	modelValueCompatible,
 	readDispatchModelConfig,
+	resolveMainModelAlias,
 	roleForTaskType,
 	validateModelValue,
 } from "../shared/dispatch-models.ts";
@@ -1925,6 +1926,9 @@ export function planDispatchFrontmatter(input: {
 	description?: string;
 	model: string;
 	modelReason: string;
+	/** Skip `.mw/window-model` when resolving `model: "main"` (non-pi-window
+	 * callers such as Codex PM / MW Lite where `.mw/window-model` can be stale). */
+	skipWindowModel?: boolean;
 	registry: ModelRegistry | undefined;
 	/** Test seam for the DP-1 child (T-03): production callers omit it and the
 	 * triage client spawns the real `mw decide run`. */
@@ -1932,16 +1936,31 @@ export function planDispatchFrontmatter(input: {
 	/** Host-owned task identity and the PM's prepared source material and basis. */
 	dp1?: Dp1DispatchFacts;
 }):
-	| { ok: true; frontmatter: string; echo: string; triage: DispatchTriage | null; strictModel?: string }
+	| {
+			ok: true;
+			frontmatter: string;
+			echo: string;
+			triage: DispatchTriage | null;
+			strictModel?: string;
+			resolvedModel?: string;
+	  }
 	| { ok: false; message: string; triage?: DispatchTriage } {
 	const role = roleForTaskType(input.taskType);
 	const { models, strict } = readDispatchModelConfig(input.cwd);
 	const configured = models[role] ?? "";
 	const requested = input.model.trim();
+	const mainAliasRequested = requested === "main";
+	const mainAlias = mainAliasRequested
+		? resolveMainModelAlias(input.cwd, input.cli, models, { skipWindowModel: input.skipWindowModel })
+		: { value: "", source: "" as const };
+	const resolvedRequested = mainAliasRequested ? mainAlias.value : requested;
 	const reason = oneLineReason(input.modelReason);
 	const strictRole = role === "decide_prepare" && !configured ? "coding" : role;
 	const strictCandidate = models[strictRole] ?? "";
-	const strictModel = strict && requested && modelValueCompatible(input.cli, strictCandidate) ? strictCandidate : "";
+	const strictModel =
+		!mainAliasRequested && strict && requested && modelValueCompatible(input.cli, strictCandidate)
+			? strictCandidate
+			: "";
 	// Image requirement (T-06, three-state, verbatim precedence): an explicit
 	// `images: "no"` short-circuits to "no image" WITHOUT calling the filesystem
 	// detector (the exemption is unconditional and must stay cheap); an explicit
@@ -1969,7 +1988,7 @@ export function planDispatchFrontmatter(input: {
 	if (imagesField !== undefined) headLines.push(`images: ${imagesField}`);
 
 	// Validate the winning model, including a role model selected by strict mode.
-	let effective = strictModel || requested || configured;
+	let effective = strictModel || resolvedRequested || configured;
 	if (effective) {
 		const validation = validateModelValue(input.registry, input.cli, input.provider, effective);
 		if (!validation.ok) return { ok: false, message: validation.message };
@@ -1984,7 +2003,7 @@ export function planDispatchFrontmatter(input: {
 	// role default so the gate still owns the refusal. Runs BEFORE the gate:
 	// otherwise the gate would refuse before routing could take effect.
 	let autoRouteSource = "";
-	if (!requested && imagesRequested) {
+	if (!resolvedRequested && imagesRequested) {
 		const roleCapability = modelImageCapability(input.registry, input.cli, input.provider, effective);
 		if (roleCapability === "no") {
 			const visionValue = models.vision ?? "";
@@ -2010,11 +2029,12 @@ export function planDispatchFrontmatter(input: {
 		}
 	}
 
-	if (!strictModel && requested && configured && requested !== configured && !reason) {
+	if (!strictModel && resolvedRequested && configured && resolvedRequested !== configured && !reason) {
+		const requestedLabel = mainAliasRequested ? `main (${resolvedRequested})` : resolvedRequested;
 		return {
 			ok: false,
 			message:
-				`Model override for role '${role}' needs model_reason: dispatch.yml ${role}=${configured}, requested=${requested}. ` +
+				`Model override for role '${role}' needs model_reason: dispatch.yml ${role}=${configured}, requested=${requestedLabel}. ` +
 				"Omit the model to use the configured default, or re-dispatch with model_reason explaining the deviation.",
 		};
 	}
@@ -2163,7 +2183,18 @@ export function planDispatchFrontmatter(input: {
 		};
 	}
 
-	if (!requested) {
+	if (!resolvedRequested) {
+		if (mainAliasRequested) {
+			return {
+				ok: true,
+				frontmatter: `${headLines.join("\n")}\n`,
+				echo: configured
+					? `model: dispatch.yml ${role}=${configured} (main alias unset; fell back to role default)`
+					: `model: route default (main alias unset; no dispatch.yml ${role} default)`,
+				triage,
+				resolvedModel: "",
+			};
+		}
 		return {
 			ok: true,
 			frontmatter: `${headLines.join("\n")}\n`,
@@ -2176,25 +2207,38 @@ export function planDispatchFrontmatter(input: {
 
 	// Requested value equals the configured default: leave the line out so the
 	// config stays the single source of truth (a later config change applies).
-	if (strictModel || (configured && requested === configured)) {
+	if (strictModel || (configured && resolvedRequested === configured)) {
 		return {
 			ok: true,
 			frontmatter: `${headLines.join("\n")}\n`,
-			echo: `model: dispatch.yml ${strictModel ? strictRole : role}=${requested} (requested value matches the configured default; not pinned)`,
+			echo: mainAliasRequested
+				? `model: dispatch.yml ${role}=${resolvedRequested} (via main:${mainAlias.source}; matches configured default; not pinned)`
+				: `model: dispatch.yml ${strictModel ? strictRole : role}=${resolvedRequested} (requested value matches the configured default; not pinned)`,
 			triage,
+			...(mainAliasRequested ? { resolvedModel: resolvedRequested } : {}),
 		};
 	}
 
 	const lines = [...headLines];
-	if (requested) lines.push(`model: ${requested}`);
-	if (reason) lines.push(`model-reason: ${reason}`);
+	if (resolvedRequested) lines.push(`model: ${resolvedRequested}`);
+	const finalReason = mainAliasRequested
+		? reason
+			? `${reason}; main-alias: ${mainAlias.source}`
+			: `main-alias: ${mainAlias.source}`
+		: reason;
+	if (finalReason) lines.push(`model-reason: ${finalReason}`);
 	return {
 		ok: true,
 		frontmatter: `${lines.join("\n")}\n`,
-		echo: configured
-			? `model override: role default ${role}=${configured} -> ${requested} (reason: ${reason})`
-			: `model: ${requested} (no dispatch.yml ${role} default)`,
+		echo: mainAliasRequested
+			? configured
+				? `model override: role default ${role}=${configured} -> ${resolvedRequested} (via main:${mainAlias.source}, reason: ${reason})`
+				: `model: ${resolvedRequested} (via main:${mainAlias.source}; no dispatch.yml ${role} default)`
+			: configured
+				? `model override: role default ${role}=${configured} -> ${resolvedRequested} (reason: ${reason})`
+				: `model: ${resolvedRequested} (no dispatch.yml ${role} default)`,
 		triage,
+		...(mainAliasRequested ? { resolvedModel: resolvedRequested } : {}),
 	};
 }
 
@@ -3563,7 +3607,7 @@ export function registerWorkerTools(
 			model: Type.Optional(
 				Type.String({
 					description:
-						"Optional model override for this worker (e.g. 'timi/gpt-5.6-sol'). A compatible configured role model takes priority in strict mode. Otherwise a deviation from the configured role default requires model_reason. An equal value inherits the config.",
+						"Optional model override for this worker (e.g. 'timi/gpt-5.6-sol', or 'main' to escalate via .mw/window-model -> dispatch.yml models.main fallback). Use 'main' with model_reason for complex tasks (cross-system alignment, architecture judgment, synthesis, semantic repair, or high-coupling refactors); 'main' is allowed to escalate even in strict mode. For other overrides, a compatible configured role model takes priority in strict mode; otherwise a deviation from the configured role default requires model_reason. An equal value inherits the config.",
 				}),
 			),
 			model_reason: Type.Optional(
@@ -3776,6 +3820,7 @@ export function registerWorkerTools(
 				images,
 				model: model ?? "",
 				modelReason: model_reason ?? "",
+				skipWindowModel: dispatchAdapter !== undefined,
 				registry: _context?.modelRegistry,
 				triageRun,
 				// T03: owning key + the REAL reserved task id + the judged card's
@@ -3852,7 +3897,7 @@ export function registerWorkerTools(
 					status: "pending",
 					cli,
 					provider,
-					model: modelPlan.strictModel ?? model ?? "",
+					model: modelPlan.strictModel ?? modelPlan.resolvedModel ?? model ?? "",
 					taskPath: taskMdPath,
 				},
 				workerStore,
@@ -4503,7 +4548,14 @@ export function registerWorkerCommands(
 
 			// Dispatch directly to _workers.parallel
 			const outcome = await dispatchTask(
-				{ taskKey, status: "pending", cli, provider, model: modelPlan.strictModel ?? model, taskPath: taskMdPath },
+				{
+					taskKey,
+					status: "pending",
+					cli,
+					provider,
+					model: modelPlan.strictModel ?? modelPlan.resolvedModel ?? model,
+					taskPath: taskMdPath,
+				},
 				workerStore,
 				{ modelRegistry: ctx.modelRegistry, publishCard: publish, card: cardGate },
 			);

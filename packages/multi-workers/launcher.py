@@ -616,19 +616,28 @@ def _resolve_entry_model(
     task_type, task_model = _read_task_md_fields(entry["task_path"])
     models = config.get("models", {})
     strict = config.get("strict", False)
-    if strict and task_model and task_model == models.get("vision"):
-        # The dispatch planner pins its own image auto-route in the task
-        # header. It is a configured vision model, not a PM model override.
+    if strict and task_model:
         try:
             content = pathlib.Path(entry["task_path"]).read_text(encoding="utf-8", errors="replace")
         except OSError:
             content = ""
         role = mw_common.TASK_TYPE_TO_ROLE.get(task_type, "coding")
         reason = mw_common.read_task_header_scalar(content, "model-reason") or ""
-        route = f"auto-route: {role} -> vision"
-        if mw_common.read_task_header_scalar(content, "images") == "yes" and (
-            reason == route or reason.endswith(f"; {route}")
+        if task_model == models.get("vision"):
+            # The dispatch planner pins its own image auto-route in the task
+            # header. It is a configured vision model, not a PM model override.
+            route = f"auto-route: {role} -> vision"
+            if mw_common.read_task_header_scalar(content, "images") == "yes" and (
+                reason == route or reason.endswith(f"; {route}")
+            ):
+                strict = False
+        elif mw_common.model_value_compatible(entry["cli"].lower(), task_model) and any(
+            reason == marker or reason.endswith(f"; {marker}")
+            for marker in ("main-alias: window", "main-alias: config")
         ):
+            # The dispatch planner validated and pinned `model: main` to a
+            # concrete model at dispatch time; honor that pin under strict mode
+            # so a later PM window switch cannot drift the spawned model.
             strict = False
     return mw_common.resolve_dispatch_model(
         cli=entry["cli"].lower(),

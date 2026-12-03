@@ -1137,3 +1137,121 @@ class TestVisionRoleResolution:
         assert (value, source) == (self._OVERRIDE, "task")
 
         _emit_verify(capsys, "[VERIFY] VC-003: source=config:vision task_override=task")
+
+
+# ── main model escalation alias ───────────────────────────────────────────────
+
+
+class TestMainModelEscalation:
+    """mw-main-model-escalation: `model: main` resolves via .mw/window-model ->
+    dispatch.yml `models.main` -> role default, and escalates even under strict: true."""
+
+    def test_prefers_window_model_over_main_config_even_in_strict_mode(self) -> None:
+        value, source = mw_common.resolve_dispatch_model(
+            cli="pi",
+            task_type="research",
+            entry_model="main",
+            config_models={"research": "timi/deepseek-v4.1-flash", "main": "toa/hy4-flash"},
+            window_model="zhient/gpt-6.1-sol",
+            strict=True,
+        )
+        assert (value, source) == ("zhient/gpt-6.1-sol", "main:window")
+
+    def test_falls_back_to_main_config_when_window_missing_or_incompatible(self) -> None:
+        value, source = mw_common.resolve_dispatch_model(
+            cli="pi",
+            task_type="research",
+            entry_model="main",
+            config_models={"research": "timi/deepseek-v4.1-flash", "main": "zhient/gpt-6.1-sol"},
+            window_model="",
+            strict=True,
+        )
+        assert (value, source) == ("zhient/gpt-6.1-sol", "main:config")
+
+        # Window model is CLI-incompatible with codex, models.main is compatible.
+        value2, source2 = mw_common.resolve_dispatch_model(
+            cli="codex",
+            task_type="research",
+            entry_model="main",
+            config_models={"research": "codex_cli/fast", "main": "codex_cli/strong"},
+            window_model="zhient/gpt-6.1-sol",
+            strict=True,
+        )
+        assert (value2, source2) == ("codex_cli/strong", "main:config")
+
+    def test_unset_main_falls_back_to_role_or_default_never_literal_main(self) -> None:
+        value, source = mw_common.resolve_dispatch_model(
+            cli="pi",
+            task_type="research",
+            entry_model="main",
+            config_models={"research": "timi/deepseek-v4.1-flash"},
+            window_model="",
+            strict=True,
+        )
+        assert (value, source) == ("timi/deepseek-v4.1-flash", "config:research")
+
+        value2, source2 = mw_common.resolve_dispatch_model(
+            cli="pi",
+            task_type="research",
+            entry_model="main",
+            config_models={},
+            window_model="",
+            strict=False,
+        )
+        assert (value2, source2) == ("", "default")
+
+    def test_launcher_resolves_main_alias_from_task_md_under_strict(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        root = _project(
+            tmp_path,
+            task_body="type: research\nmodel: main\nmodel-reason: cross-engine synthesis\ncompare\n",
+            dispatch_yml=(
+                "strict: true\n"
+                "models:\n"
+                "  research: timi/deepseek-v4.1-flash\n"
+                "  main: toa/hy4-flash\n"
+            ),
+            window_model="zhient/gpt-6.1-sol",
+        )
+        task = root / ".agenticdoc" / "k" / "workers" / "t1" / "task.md"
+        value, source = launcher._resolve_entry_model(_entry(task), root)
+        assert (value, source) == ("zhient/gpt-6.1-sol", "main:window")
+
+        # Removing window-model falls back to dispatch.yml models.main.
+        (root / ".mw" / "window-model").unlink()
+        value2, source2 = launcher._resolve_entry_model(_entry(task), root)
+        assert (value2, source2) == ("toa/hy4-flash", "main:config")
+
+    def test_launcher_honors_pinned_main_alias_under_strict_without_window_drift(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        root = _project(
+            tmp_path,
+            task_body=(
+                "type: research\n"
+                "model: zhient/gpt-6.1-sol\n"
+                "model-reason: cross-engine synthesis; main-alias: window\n"
+                "compare\n"
+            ),
+            dispatch_yml=(
+                "strict: true\n"
+                "models:\n"
+                "  research: timi/deepseek-v4.1-flash\n"
+                "  main: toa/hy4-flash\n"
+            ),
+            # Simulate PM switching window model after dispatch: spawn must stay pinned.
+            window_model="timi/glm-5.3",
+        )
+        task = root / ".agenticdoc" / "k" / "workers" / "t1" / "task.md"
+        value, source = launcher._resolve_entry_model(_entry(task), root)
+        assert (value, source) == ("zhient/gpt-6.1-sol", "task")
+
+        # Without the main-alias marker, strict mode still replaces arbitrary overrides.
+        task.write_text(
+            "type: research\nmodel: zhient/gpt-6.1-sol\nmodel-reason: manual override\ncompare\n",
+            encoding="utf-8",
+        )
+        value2, source2 = launcher._resolve_entry_model(_entry(task), root)
+        assert (value2, source2) == ("timi/deepseek-v4.1-flash", "config:research")
+

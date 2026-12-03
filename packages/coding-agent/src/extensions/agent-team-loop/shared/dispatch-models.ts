@@ -152,6 +152,42 @@ export function readRoleModel(cwd: string, role: string): string | null {
 	return Object.hasOwn(models, role) ? models[role] : null;
 }
 
+/** Last model recorded by a non-worker pi window (.mw/window-model,
+ * "prefix/model-id", last writer wins). "" when absent/unreadable. */
+export function readWindowModel(cwd: string): string {
+	try {
+		const first = fs.readFileSync(windowModelPath(cwd), "utf8").split(/\r?\n/)[0];
+		return first ? first.trim() : "";
+	} catch {
+		return "";
+	}
+}
+
+/** Resolve the dispatch alias `main`: current PM window model (.mw/window-model)
+ * first, then dispatch.yml `models.main` fallback. When `skipWindowModel` is
+ * set (e.g. Codex PM / non-pi-window dispatch), only `models.main` is consulted
+ * so a stale pi `.mw/window-model` is never inherited. Only values compatible
+ * with `cli` qualify; returns empty value/source when neither applies. */
+export function resolveMainModelAlias(
+	cwd: string,
+	cli: string,
+	models?: Record<string, string>,
+	options?: { skipWindowModel?: boolean },
+): { value: string; source: "window" | "config" | "" } {
+	if (!options?.skipWindowModel) {
+		const windowModel = readWindowModel(cwd);
+		if (windowModel && modelValueCompatible(cli, windowModel)) {
+			return { value: windowModel, source: "window" };
+		}
+	}
+	const resolvedModels = models ?? readDispatchModelConfig(cwd).models;
+	const mainCfg = (resolvedModels.main ?? "").trim();
+	if (mainCfg && modelValueCompatible(cli, mainCfg)) {
+		return { value: mainCfg, source: "config" };
+	}
+	return { value: "", source: "" };
+}
+
 /** The configured `main` role from .mw/dispatch.yml, or null. */
 export function readMainModelConfig(cwd: string): string | null {
 	return readRoleModel(cwd, "main");

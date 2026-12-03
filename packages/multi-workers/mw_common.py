@@ -338,6 +338,27 @@ def model_value_compatible(cli: str, value: str) -> bool:
     return False
 
 
+def resolve_main_model_alias(
+    *,
+    cli: str,
+    config_models: dict,
+    window_model: str,
+) -> tuple[str, str]:
+    """Resolve the dispatch alias `main`: (value, source).
+
+    Order: current PM window model (.mw/window-model) > dispatch.yml
+    `models.main` fallback. Only values compatible with `cli` qualify;
+    returns ("", "") when neither layer supplies a compatible model.
+    """
+    window = window_model.strip()
+    if window and model_value_compatible(cli, window):
+        return window, "main:window"
+    main_cfg = str(config_models.get("main", "")).strip()
+    if main_cfg and model_value_compatible(cli, main_cfg):
+        return main_cfg, "main:config"
+    return "", ""
+
+
 def resolve_dispatch_model(
     *,
     cli: str,
@@ -351,13 +372,25 @@ def resolve_dispatch_model(
 
     Chain: task.md `model:` (explicit, returned as-is) > dispatch.yml role
     default > current window model > "" (per-cli hardcoded default).
-    Strict mode puts a compatible role default ahead of the explicit model.
+    The alias `model: main` escalates via .mw/window-model > dispatch.yml
+    `models.main` even in strict mode, falling back to the role chain when
+    neither is compatible/configured (never returning literal "main").
+    Strict mode puts a compatible role default ahead of other explicit models.
     The implicit layers (config/window) skip values incompatible with the
-    entry cli (see model_value_compatible); the explicit entry model is NOT
-    filtered here — the launcher fails it loudly instead of silently
+    entry cli (see model_value_compatible); other explicit entry models are NOT
+    filtered here — the launcher fails them loudly instead of silently
     re-routing (an explicit codex_cli/... on a pi task is a caller bug).
     """
     requested = entry_model.strip()
+    if requested == "main":
+        main_value, main_source = resolve_main_model_alias(
+            cli=cli,
+            config_models=config_models,
+            window_model=window_model,
+        )
+        if main_value:
+            return main_value, main_source
+        requested = ""
     if requested and not strict:
         return requested, "task"
     role = TASK_TYPE_TO_ROLE.get(task_type, "coding")
