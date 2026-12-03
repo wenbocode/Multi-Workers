@@ -50,7 +50,9 @@ def test_new_project_uses_shipped_guide(project):
     codex = project / ".agenticdoc" / "templates" / "codex_doc.md"
     assert codex.read_text(encoding="utf-8") == (PACKAGE / "templates" / "codex_doc.md").read_text(encoding="utf-8")
     assert "仅供 Codex PM 使用" in codex.read_text(encoding="utf-8")
-    assert "Workflow: codex-lite" in installed and "PM mode: mw" in installed
+    mw_lite = project / ".agenticdoc" / "templates" / "mw_lite.md"
+    assert mw_lite.read_text(encoding="utf-8") == (PACKAGE / "templates" / "mw_lite.md").read_text(encoding="utf-8")
+    assert "Workflow: mw-lite" in installed and "PM mode: mw" in installed
     assert "### Key 和任务卡规模" in installed and "最多 5 条 AC 和 10 张卡" in installed
     assert "至少经真实入口调用一次；脚本或测试能触达就不拉真机" in installed
     assert "中间 `coding` 卡验编译通过、最小正例和必要的破坏性负例" in installed
@@ -213,7 +215,7 @@ def test_v2_upgrade_appends_one_authoritative_guide_and_preserves_edits(project,
     assert text.count("<!-- mw:agent-collaboration-version: 2 -->") == 1
     assert "本节取代前面版本化的 MW 协作章节" in text
     assert "普通 MW 派发仍检查原 SDD 文档" in text
-    assert "Workflow: codex-lite" in text
+    assert "Workflow: mw-lite" in text
     assert "\n" not in text.replace("\r\n", "")
     init(project, "--no-framework")
     assert guide.read_bytes() == upgraded

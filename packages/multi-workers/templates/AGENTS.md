@@ -2,7 +2,7 @@
 
 本节取代前面版本化的 MW 协作章节；项目其它约定继续有效。直接收到用户需求的 Agent 默认担任 PM；收到 MW 派发的 `task.md` 时，以 Worker 身份执行卡上的工作项，沿用卡上的 key。
 
-先阅读项目已有的 `CLAUDE.md` 或 `CLAUDE.MD`，以及控制工作区的 `.agenticdoc/goal.md`。MW PM 使用已安装的 `agentic-task` skill；Codex PM 按下面的轻量入口工作。讨论和只读调查可以直接进行，实施前必须有已认领的 key。
+先阅读项目已有的 `CLAUDE.md` 或 `CLAUDE.MD`，以及控制工作区的 `.agenticdoc/goal.md`。MW PM 使用已安装的 `agentic-task` skill；Codex、WorkBuddy、Cursor 等外部 Agent 默认按下面的 **MW Lite（`mw-lite`）** 轻量入口工作（兼容旧 `codex-lite`）。讨论和只读调查可以直接进行，实施前必须有已认领的 key。
 
 ### Key 和任务卡规模
 
@@ -16,7 +16,7 @@
 | PM 与流程记录 | 计划、执行和验收方式 |
 | --- | --- |
 | `pm-state.md` 中 `- PM mode: mw` | 完整 AgenticTask：`spec → design → plan → tasks → execute → verify → done`，沿用原阶段、质量和签收门禁。 |
-| `codex_doc.md` 中 `- Workflow: codex-lite` | Codex PM 轻量流程：主记录保存目标、范围、编号验收标准、决定、进度和接续信息；`achieved.md` 保存实际交付与遗留。 |
+| `mw_lite.md` 中 `- Workflow: mw-lite`（兼容旧 `codex_doc.md` 的 `codex-lite`） | MW Lite 轻量流程（适用于 Codex / WorkBuddy / Cursor 等外部 Agent）：主记录保存目标、范围、编号验收标准、决定、进度和接续信息；`achieved.md` 保存实际交付与遗留。 |
 
 已有完整 SDD key 继续原流程；`PM mode: codex` 本身不把已有任务转换为轻量任务。PM 交接需记录原方式、新方式、在途任务和接手人，再按目标流程完成认领。
 
@@ -25,9 +25,9 @@
 - 将 `pm-state.md` 当作当前接续页，原位更新目标、在途任务、阻塞、下一步、仍有效的决定和证据引用。轮末检查结论记入对应小节，历史轮次、过期快照、原始日志和详细报告存于证据、任务卡或归档。
 - 建议正文控制在 8 KiB 以内；超过 16 KiB 时参考 MW checkout 的 `packages/multi-workers/docs/pm-state.md`，使用 `python packages/multi-workers/mw.py pm-state compact` 预演并压缩。框架维护的字段与质量门禁条目由命令保留。
 
-### Codex PM 开始、恢复和结案
+### MW Lite（原 Codex PM）开始、恢复和结案
 
-- 使用 `packages/multi-workers/codex_pm.py init --project <控制工作区> --key <key>` 建立轻量 key，填写生成的 `codex_doc.md`。任务只需要一份主记录；实施前明确目标、范围、`- AC-001: ...` 验收标准和接续须知。
+- 使用 `packages/multi-workers/mw_lite.py init --project <控制工作区> --key <key> [--claim-id <codex|workbuddy|mw-lite>]` 建立轻量 key，填写生成的 `mw_lite.md`（旧入口 `codex_pm.py` / `codex-lite` 仍默认兼容，可通过环境变量 `MW_DISABLE_CODEX_LITE=1` 一键退役）。任务只需要一份主记录；实施前明确目标、范围、`- AC-001: ...` 验收标准和接续须知。
 - `init` 从 `SPEC` 开始；`advance --phase EXECUTE` 通过主记录校验后进入实施，`advance --phase VERIFY` 进入验收。所有命令显式指定 `--key`；多个 `ClaimId: codex` 不能用于猜测当前任务，也不用于区分窗口。同一个 key 由一个 PM 推进。
 - `_index.parallel` 保留真实的 `SPEC / EXECUTE / VERIFY / DONE`、active/idle 和认领信息；活动轻量认领统一为 `codex`。`_index.md` 的 `active_keys` 是共享锁内生成的完整投影，不是授权依据。轻量状态由 Codex 接口同步维护，不手改索引或机器字段。
 - 轻量 key 的 `pm-state.md` 仅保留认领接口和 `Phase: init`。AgenticTask 原脚本保持原语义；它的“尚无 SDD 阶段可审计”不是轻量任务验收通过。
