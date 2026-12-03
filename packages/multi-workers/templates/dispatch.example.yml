@@ -1,0 +1,42 @@
+# mw 项目级模型模板
+# 使用方式：复制到 <new-project>/.mw/dispatch.yml，再按该项目实际可用凭证调整。
+#
+# 选择优先级：
+#   task.md 的 model:  >  本文件 models.<role>  >  当前窗口模型  >  路由默认
+#   其中 `model: main` 为复杂任务升配别名：pi PM 窗口按 `.mw/window-model` → `models.main` 解析，Codex PM 仅按 `models.main` 解析；派发时固定具体模型到 task.md，strict: true 下刻意放行带 model_reason 的 main 升配（其余覆盖仍由 strict 拦截）。
+# 角色取值仅限：main / coding / research / review / vision / decide_prepare
+# 前缀决定消费哪个凭证：
+#   toa/...          -> auth.json 的 toa.key
+#   zhient/...       -> auth.json 的 zhient.key
+#   zai/...          -> auth.json 的 zai-coding-cn.key
+#   timi/...         -> auth.json 的 timi.key（Timi 月度额度）
+# 下列默认值刻意不使用 timi/*，避免新项目落回 pi+timi 的 route default glm-5.3。
+# 如确需 Timi 模型，请显式把对应值改成 timi/<model> 并确认额度。
+
+strict: false
+
+models:
+  # PM 主窗口：下一次窗口启动时套用
+  main: toa/hy4-flash
+  # coding / phase-writer / repair / roadmap-writer / 无类型任务
+  coding: toa/hy4-flash
+  # research / rag-research
+  research: toa/hy4-flash
+  # review / verifier / reviewer
+  review: zhient/codex-auto-review
+  # 图片/截图任务必须使用支持 image 输入的模型
+  vision: toa/hy4
+  # 未配置时沿用 coding；这里显式设定，便于模板统一审阅
+  decide_prepare: toa/hy4-flash
+
+thinking:
+  default: high
+
+# 仅在模型层故障（HTTP 5xx、断流、拒绝连接）时启用；每个任务类型 1..4 项。
+# 未列出的 task type 会按其 role 桶取链，不必为 verifier/repair 等别名重复配置。
+# main 是 PM 窗口，没有 worker fallback。
+fallback_models:
+  coding: [zhient/gpt-6.1-sol, zai/glm-5.3]
+  research: [zhient/gpt-6.1-sol, zai/glm-5.3]
+  review: [toa/hy4-flash, zai/glm-5.3]
+  decide_prepare: [zhient/gpt-6.1-sol, zai/glm-5.3]
