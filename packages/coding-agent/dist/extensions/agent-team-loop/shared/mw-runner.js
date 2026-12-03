@@ -369,14 +369,17 @@ export function doctorMw(projectDir, fix = false) {
  * other project AND silently override an explicit `--project` the caller
  * passed (argparse keeps the last value).
  */
-function runMwCliRaw(sub, projectDir, args, timeoutMs = 30_000, scopeProject = true) {
-    const mwPy = findMwPy();
+function runMwCliRaw(sub, projectDir, args, timeoutMs = 30_000, scopeProject = true, input, standalone) {
+    const mwPy = standalone ?? findMwPy();
     if (!mwPy)
         return { code: -1, output: "", spawnError: "Could not find mw.py — set MW_PY env var." };
-    const argv = scopeProject ? [mwPy, sub, ...args, `--project=${projectDir}`] : [mwPy, sub, ...args];
+    const argv = standalone ? [mwPy, ...args] : [mwPy, sub, ...args];
+    if (scopeProject)
+        argv.push(`--project=${projectDir}`);
     const result = spawnSync(PYTHON_EXE, argv, {
         encoding: "utf8",
         timeout: timeoutMs,
+        ...(input === undefined ? {} : { input, env: { ...process.env, PYTHONIOENCODING: "utf-8" } }),
     });
     if (result.error) {
         return { code: -1, output: "", spawnError: `Failed to spawn mw.py: ${result.error.message}` };
@@ -393,8 +396,8 @@ function runMwCliRaw(sub, projectDir, args, timeoutMs = 30_000, scopeProject = t
  * `--project` is appended here so callers never forget the control root,
  * unless the subcommand opts out (`scopeProject = false`, see `statsMw`).
  */
-function runMwCli(sub, projectDir, args, timeoutMs = 30_000, scopeProject = true) {
-    const raw = runMwCliRaw(sub, projectDir, args, timeoutMs, scopeProject);
+function runMwCli(sub, projectDir, args, timeoutMs = 30_000, scopeProject = true, input, standalone) {
+    const raw = runMwCliRaw(sub, projectDir, args, timeoutMs, scopeProject, input, standalone);
     if (raw.spawnError !== undefined)
         return { ok: false, error: raw.spawnError };
     if (raw.code !== 0)
@@ -404,6 +407,35 @@ function runMwCli(sub, projectDir, args, timeoutMs = 30_000, scopeProject = true
 /** `mw.py target <args...>` — dual-workspace config (show / set / clear / on / off). */
 export function targetMw(projectDir, args) {
     return runMwCli("target", projectDir, args);
+}
+/** `mw.py ue-deploy <args...>` — execute may include bounded toolchain validation. */
+export function ueDeployMw(projectDir, args) {
+    return runMwCli("ue-deploy", projectDir, args, args[0] === "execute" ? 20 * 60_000 : 30_000);
+}
+export function pmStateMw(projectDir, args, summary) {
+    // The general MW pointer may follow a release that predates this command.
+    let compactor;
+    try {
+        const installed = fs.readFileSync(path.join(globalExtDir(), ".mw-pm-state-path"), "utf8").trim();
+        if (!path.isAbsolute(installed) || !fs.existsSync(installed)) {
+            return { ok: false, error: "The installed PM state compactor path is invalid." };
+        }
+        compactor = installed;
+    }
+    catch (error) {
+        if (error.code !== "ENOENT") {
+            return { ok: false, error: `Could not read the installed PM state compactor path: ${String(error)}` };
+        }
+    }
+    if (!compactor) {
+        const mwPy = findMwPy();
+        const sibling = mwPy && path.join(path.dirname(mwPy), "pm_state.py");
+        if (!sibling || !fs.existsSync(sibling)) {
+            return { ok: false, error: "Could not locate pm_state.py for this pi install." };
+        }
+        compactor = sibling;
+    }
+    return runMwCli("pm-state", projectDir, args, undefined, true, summary, compactor);
 }
 /** `mw.py partition <args...>` — partition-workspace config (set / show / clear / on / off). */
 export function partitionMw(projectDir, args) {
@@ -435,6 +467,9 @@ export function thinkingMw(projectDir, args) {
  * and the monitor identity resolve against this window's project. */
 export function decideMw(projectDir, args) {
     return runMwCli("decide", projectDir, args);
+}
+export function prepareDecisionMw(projectDir, input) {
+    return runMwCli("decide", projectDir, ["prepare", "--stdin"], 15_000, true, JSON.stringify(input));
 }
 /** `mw.py stats [args...]` — token + wall-clock attribution over a time window
  * (mw-usage-monitor T-04/AC-006). Thin wrapper: Python owns the ledger scan,

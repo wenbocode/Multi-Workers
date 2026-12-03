@@ -44,12 +44,13 @@ export declare const WRITE_FACE_EMPTY = "write-face-empty";
 export declare const WRITE_FACE_INVALID_ENTRY = "write-face-invalid-entry";
 export declare const WRITE_FACE_ESCAPE = "write-face-escape";
 export declare const WRITE_FACE_OUTSIDE_BASE = "write-face-outside-base";
+export declare const WRITE_FACE_READ_ONLY = "write-face-read-only";
 /** The conductor's `Refused.detail` for a present-but-empty head
  * (`write_face.py:654/674`). The only refusal with no offending entry, so it is
  * the one detail constant instead of a `${label} '${raw}'` rendering. */
 export declare const WRITE_FACE_EMPTY_DETAIL = "present-but-empty write_face head";
 /** Every parse-time refusal code this module can emit. */
-export type WriteFaceRejectCode = typeof WRITE_FACE_EMPTY | typeof WRITE_FACE_INVALID_ENTRY | typeof WRITE_FACE_ESCAPE | typeof WRITE_FACE_OUTSIDE_BASE;
+export type WriteFaceRejectCode = typeof WRITE_FACE_EMPTY | typeof WRITE_FACE_INVALID_ENTRY | typeof WRITE_FACE_ESCAPE | typeof WRITE_FACE_OUTSIDE_BASE | typeof WRITE_FACE_READ_ONLY;
 interface LitToken {
     readonly kind: "lit";
     readonly ch: string;
@@ -94,13 +95,26 @@ export interface WriteFace {
     readonly caseInsensitive: boolean;
     /** Configured roots for absolute identities in separated workspaces. */
     readonly roots?: readonly string[];
+    readonly externalRoot?: (absolutePath: string) => string | undefined;
 }
 export interface WriteFaceParseOptions {
     readonly base: string;
     readonly caseInsensitive: boolean;
     readonly roots?: readonly string[];
+    /** Workspace policy has priority over task declarations, including broad globs. */
+    readonly readOnlyRoots?: readonly string[];
+    /** Narrow build-artifact exception to {@link readOnlyRoots} (design.md §4):
+     * a declared glob that would otherwise hit a read-only root is admitted only
+     * when its complete literal segment sequence starts with one of these
+     * directories. Absent → the historical whole-root refusal, unchanged. The
+     * workspace supplies them as literal anchors (never realpath-migrated), so a
+     * junctioned artifact directory cannot rescue an escape. */
+    readonly readOnlyAllowedRoots?: readonly string[];
+    readonly readOnlyAllows?: (root: string, entry: string) => boolean;
     /** Resolve existing path prefixes at workspace boundaries, before comparison. */
     readonly canonicalize?: (absolutePath: string) => string;
+    /** Return a literal anchor only for a permitted external declaration. */
+    readonly externalRoot?: WriteFace["externalRoot"];
 }
 /** §3.3 three states: undeclared / refused / declared. */
 export type WriteFaceParseResult = {

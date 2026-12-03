@@ -32,7 +32,7 @@ export interface WriteOutputOpts {
      * direct/test callers keep that path). */
     terminalGaps?: TerminalGaps;
 }
-/** The two judgeable gap classes at a run's terminal write (T-07).
+/** Recovery gaps and ledger warnings at a run's terminal write.
  *
  * `missingSections` — the AC-003 recovery contract: required `output.md`
  * sections with no alias hit. `unrecordedFiles` — the AC-004 change ledger:
@@ -55,7 +55,7 @@ export interface TerminalGaps {
      * framework-owned infrastructure (`_workers.parallel`, the index, the run
      * record / trace / product, `serve.meta`, `pm-state.md`). T-21 R-1 narrowed
      * this to FILE-level ownership: the conductor's `_autopilot/**` control
-     * plane is judgeable and lands in `unrecordedFiles` (red) instead.
+     * plane lands in `unrecordedFiles` instead.
      * WARN-ONLY, exactly like `malformedFiles`: surfaced in a `## Ledger Infra`
      * product section and a `[FLOW]` trace line, never part of `ok` and never a
      * gap — these are framework writes, not worker writes. */
@@ -76,7 +76,7 @@ export interface TerminalGaps {
      * and every hand-built `TerminalGaps` keeps compiling. Part of `ok` when
      * present. */
     claimGaps?: string[];
-    /** True iff every gap list is empty. */
+    /** True iff required sections and claim coverage pass. */
     ok: boolean;
 }
 /** Single-line conclusion extracted from a summary (D-005): first non-empty
@@ -120,6 +120,8 @@ export declare function currentRecoveryMissing(opts: {
     agenticdocRoot: string;
     summary: string;
     type: string | undefined;
+    /** Fresh trace-attested external report selected by the delivery check. */
+    productText?: string;
 }): string[];
 /** Idempotency marker of the framework's mechanical `## 上下文来源` append. */
 export declare const MECHANICAL_CONTEXT_MARKER = "<!-- mw-mechanical-context-sources: v1 -->";
@@ -158,13 +160,15 @@ export declare function appendMechanicalContextSources(opts: {
  * (`diffLedger`) over the report + trace. A migration book (no `task.md`
  * header `type:`) is never judged (P-07/P-09). A trace with zero
  * `[WRITE_FILE]` events and a non-empty declaration is *unjudgeable*
- * (`unjudgeableFiles`, T-12/F-04) — never a clean pass.
+ * (`unjudgeableFiles`, T-12/F-04). Ledger findings are advisory.
  */
 export declare function readTerminalGaps(opts: {
     taskKey: string;
     agenticdocRoot: string;
     summary: string;
     type?: string;
+    /** Fresh trace-attested external report selected by the delivery check. */
+    productText?: string;
     /** Root the T-17c existence probe (and the T-25 dotless arbitration)
      * resolves declared paths against. Defaults to `process.cwd()` — the
      * launcher starts every worker with `cwd` set to the project root, so the

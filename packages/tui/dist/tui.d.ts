@@ -188,6 +188,7 @@ export declare abstract class TuiBase extends Container implements TUI {
     onDebug?: () => void;
     private renderRequested;
     private renderTimer;
+    private cancelOutputDrain;
     private lastRenderAt;
     private static readonly MIN_RENDER_INTERVAL_MS;
     private showHardwareCursor;
@@ -256,6 +257,7 @@ export declare abstract class TuiBase extends Container implements TUI {
     renderNow(force?: boolean): void;
     requestRender(force?: boolean): void;
     private scheduleRender;
+    private deferRenderForOutput;
     private handleTerminalInput;
     private consumeOsc11BackgroundResponse;
     private consumeTerminalColorSchemeReport;

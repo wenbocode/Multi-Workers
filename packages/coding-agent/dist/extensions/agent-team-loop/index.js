@@ -1,12 +1,19 @@
+import * as path from "node:path";
 import { initiatorRoleFromWorkerTask, registerAskDecisionTool } from "./pm/decision-tool.js";
+import { registerSubmitDecisionHandoffTool } from "./pm/host-submit.js";
 import { pmActivate } from "./pm/pm-orchestrator.js";
+import { registerAbsorbDecisionPreparation, registerRestrictedPrepareWorker, restrictedPrepareEnvelope, } from "./pm/prepare-tool.js";
+import { ProductionRuntimeHost, registerProductionRuntimeEvents } from "./pm/runtime-host-adapter.js";
+import { registerSpecGoalCommand } from "./pm/spec-goal-command.js";
 import { registerLocalCodex } from "./shared/codex-local.js";
 import { registerContextPolicy } from "./shared/context-extension.js";
 import { configureDeepSeek } from "./shared/deepseek-provider.js";
 import { registerImplementationGate } from "./shared/implementation-gate.js";
 import { registerModelConcurrency } from "./shared/model-concurrency-extension.js";
+import { controlRootFromTaskPath } from "./shared/paths.js";
 import { registerProtectedConfigGuard } from "./shared/protected-config.js";
 import { registerToa } from "./shared/toa-provider.js";
+import { registerWorkspaceEngineGuard } from "./shared/workspace-engine-guard.js";
 import { registerWorktreeJunctionGuard } from "./shared/worktree-junction-guard.js";
 import { registerDecisionSignoffGuard, registerXkeyGateGuard } from "./shared/xkey-gate-guard.js";
 import { registerZhient } from "./shared/zhient-provider.js";
@@ -26,17 +33,7 @@ import { workerModeActivate } from "./worker/worker-mode.js";
 // session_shutdown keeps the double-load protection (both copies load within
 // one pass, no shutdown in between) while letting replacements re-activate.
 const ACTIVATION_FLAG = "__agentTeamLoopActivated";
-export async function activate(pi) {
-    const g = globalThis;
-    // Registered before the guard check so even a blocked second copy re-arms
-    // teardown (the delete is idempotent).
-    pi.on("session_shutdown", () => {
-        delete g[ACTIVATION_FLAG];
-    });
-    if (g[ACTIVATION_FLAG]) {
-        return;
-    }
-    g[ACTIVATION_FLAG] = true;
+async function compose(pi) {
     configureDeepSeek(pi);
     registerToa(pi);
     registerZhient(pi);
@@ -82,8 +79,30 @@ export async function activate(pi) {
     // Registered in EVERY mode, same position as the other guards: after the
     // double-load flag, before the PM/Worker mode branches.
     registerWorktreeJunctionGuard(pi);
-    if (process.env.PI_WORKER_TASK) {
-        await workerModeActivate(pi);
+    const taskPath = process.env.PI_WORKER_TASK;
+    const projectDir = taskPath ? controlRootFromTaskPath(path.resolve(taskPath)) : process.cwd();
+    registerWorkspaceEngineGuard(pi, projectDir);
+    const host = new ProductionRuntimeHost(projectDir);
+    // A PM window can admit a REAL typed channel stage at session_start. A worker
+    // window never receives this adapter, so it cannot impersonate a PM stage.
+    registerProductionRuntimeEvents(pi, host, taskPath ? undefined : { pmStage: { projectDir } });
+    let submitHandle;
+    if (taskPath) {
+        const prepareEnvelope = restrictedPrepareEnvelope(taskPath);
+        await workerModeActivate(pi, {
+            submitHandle: () => submitHandle,
+            runtimeHost: host,
+            readLocalContinuationFacts: (input) => host.readContinuationFacts(input),
+        });
+        submitHandle = registerSubmitDecisionHandoffTool(pi, {
+            projectDir,
+            hostRuntime: host,
+            runtimeHost: host.adapterHooks(),
+        });
+        if (prepareEnvelope !== undefined) {
+            registerRestrictedPrepareWorker(pi, projectDir, taskPath, prepareEnvelope);
+            return { submitHandle, host };
+        }
         // `ask_decision` + `decision_receipt` (mw-decision-substitution T-05, design
         // D-017/Q1 §1.3; mw-decision-context T04): ONE shared material entry for
         // both asking roles. Registered AFTER workerModeActivate so this module's
@@ -93,18 +112,54 @@ export async function activate(pi) {
         // own card type — a worker can never claim to be the PM and therefore can
         // never reach dp2/dp25 (AC-006/AC-010).
         registerAskDecisionTool(pi, {
-            initiatorRole: initiatorRoleFromWorkerTask(process.env.PI_WORKER_TASK),
+            initiatorRole: initiatorRoleFromWorkerTask(taskPath),
+            submitHandle,
         });
+        registerAbsorbDecisionPreparation(pi, projectDir);
     }
     else {
-        pmActivate(pi);
+        submitHandle = registerSubmitDecisionHandoffTool(pi, {
+            projectDir,
+            hostRuntime: host,
+            runtimeHost: host.adapterHooks(),
+        });
+        pmActivate(pi, projectDir, host, submitHandle);
+        registerSpecGoalCommand(pi, projectDir);
         // PM branch: the SAME entry, with the structural `pm` role. The PM is the
         // only initiator of dp2 (主动 checkpoint) and of the dp25 sign-off material
         // (design D003/§4.4); a worker window is refused with zero spawn. The PM
         // passes its own `key` (and a `task_key` only when the decision is about a
         // real task) — this call site never guesses either.
-        registerAskDecisionTool(pi, { initiatorRole: "pm" });
+        registerAskDecisionTool(pi, {
+            initiatorRole: "pm",
+            persistentPmReceipts: true,
+            submitHandle,
+            stageSource: () => host.stageIdentity(),
+        });
+        registerAbsorbDecisionPreparation(pi, projectDir);
     }
+    return { submitHandle, host };
+}
+/** Host/test composition entry; returns the exact per-window host object. */
+export async function activateWithRuntimeHost(pi) {
+    const g = globalThis;
+    pi.on("session_shutdown", () => {
+        delete g[ACTIVATION_FLAG];
+    });
+    if (g[ACTIVATION_FLAG])
+        throw new Error("agent-team-loop activated twice in one window");
+    g[ACTIVATION_FLAG] = true;
+    return compose(pi);
+}
+export async function activate(pi) {
+    const g = globalThis;
+    pi.on("session_shutdown", () => {
+        delete g[ACTIVATION_FLAG];
+    });
+    if (g[ACTIVATION_FLAG])
+        return;
+    g[ACTIVATION_FLAG] = true;
+    await compose(pi);
 }
 export default activate;
 //# sourceMappingURL=index.js.map

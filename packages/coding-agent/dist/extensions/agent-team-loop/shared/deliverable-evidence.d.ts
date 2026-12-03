@@ -1,5 +1,5 @@
 /**
- * shared/deliverable-evidence.ts — AC-006 three-channel deliverable predicate
+ * shared/deliverable-evidence.ts — AC-006 deliverable predicate
  * (contract C5).
  *
  * A read-only worker that settles without any product must not be recorded as
@@ -22,7 +22,8 @@
  *          is present, is at least as new as the run start) (`channel=output`);
  *        - `run.json.artifacts` carrying anything other than `output.md`
  *          (`channel=artifact`, forward-only: 0/30 in the historical corpus);
- *   3. otherwise `{delivered:false, channel:"none"}` ⇒ the caller folds
+ *   3. a current-run trace write to a fresh file in the owner key's evidence tree;
+ *   4. otherwise `{delivered:false, channel:"none"}` ⇒ the caller folds
  *      `exitCode=2` (needs-clarification) and records the `no-product` alarm.
  *
  * Corpus replay (30 real dirs in `.agenticdoc/mw-gate-verdict-hardening/workers`)
@@ -38,12 +39,17 @@
  * should import/re-export from here rather than declare a second copy.
  */
 /** Delivery channel that made the verdict. */
-export type DeliverableChannel = "report" | "output" | "artifact" | "none";
+export type DeliverableChannel = "report" | "output" | "artifact" | "trace" | "none";
 export interface DeliverableEvidence {
     delivered: boolean;
     channel: DeliverableChannel;
     /** Short machine-ish reason (goes into the NC `## Questions` body). */
     detail: string;
+    /** External Markdown report for the existing recovery checks. */
+    traceReport?: {
+        ref: string;
+        text: string;
+    };
 }
 /**
  * The 16 placeholder/default strings the writer harness can emit
@@ -74,5 +80,5 @@ export declare function nonOutputArtifacts(taskDir: string): string[];
  * empty/missing, so an existing placeholder-only product stays authoritative
  * (a crashed run is not rescued by a later chatty reply).
  */
-export declare function hasDeliverableEvidence(taskDir: string, outputText?: string): DeliverableEvidence;
+export declare function hasDeliverableEvidence(taskDir: string, outputText?: string, projectRoot?: string): DeliverableEvidence;
 //# sourceMappingURL=deliverable-evidence.d.ts.map

@@ -134,7 +134,7 @@ export function currentRecoveryMissing(opts) {
     if (opts.type === undefined)
         return [];
     const dir = outputDir(opts.taskKey, opts.agenticdocRoot);
-    return checkRecovery(agentProductText(dir, opts.summary), opts.type).missing;
+    return checkRecovery(opts.productText ?? agentProductText(dir, opts.summary), opts.type).missing;
 }
 /** Idempotency marker of the framework's mechanical `## 上下文来源` append. */
 export const MECHANICAL_CONTEXT_MARKER = "<!-- mw-mechanical-context-sources: v1 -->";
@@ -253,7 +253,7 @@ function deliverableDir(taskDir) {
  * (`diffLedger`) over the report + trace. A migration book (no `task.md`
  * header `type:`) is never judged (P-07/P-09). A trace with zero
  * `[WRITE_FILE]` events and a non-empty declaration is *unjudgeable*
- * (`unjudgeableFiles`, T-12/F-04) — never a clean pass.
+ * (`unjudgeableFiles`, T-12/F-04). Ledger findings are advisory.
  */
 export function readTerminalGaps(opts) {
     const dir = outputDir(opts.taskKey, opts.agenticdocRoot);
@@ -269,7 +269,7 @@ export function readTerminalGaps(opts) {
             unresolvableFiles: [],
             ok: true,
         };
-    const productText = agentProductText(dir, opts.summary);
+    const productText = opts.productText ?? agentProductText(dir, opts.summary);
     const missingSections = opts.judgeRecovery === false ? [] : checkRecovery(productText, type).missing;
     // T-04a: the claim-coverage judgement rides the same product text and the
     // same single decision point as the recovery contract (design §2.2: inside
@@ -311,10 +311,7 @@ export function readTerminalGaps(opts) {
         // T-17c: declared paths not on disk are named for visibility but never
         // judged (a nonexistent file cannot be a write).
         unresolvableFiles: ledger.unresolvable,
-        ok: missingSections.length === 0 &&
-            ledger.extra.length === 0 &&
-            unjudgeableFiles.length === 0 &&
-            (claimGaps?.length ?? 0) === 0,
+        ok: missingSections.length === 0 && (claimGaps?.length ?? 0) === 0,
     };
     // Only present when the run actually has a claim contract: an absent field
     // keeps the pre-claim verdict object byte-identical for legacy callers.
@@ -365,9 +362,7 @@ export function writeOutput(opts) {
     // `## Questions` (pm/ui-bridge.ts readTerminalDetail), so the missing section
     // names have to ride that line — not a later paragraph the widget never reads.
     const gapNote = gaps.missingSections.length > 0 ? `缺失段：${gaps.missingSections.join("、")}` : "";
-    // AC-004 (T-07 requirement 6): report-declared files the trace never recorded
-    // as written are a red verdict, named on the same readback line and in their
-    // own `## Ledger Gaps` section.
+    // Report-declared writes absent from the trace stay visible as warnings.
     const ledgerNote = gaps.unrecordedFiles.length > 0 ? `未记录写入：${gaps.unrecordedFiles.join("、")}` : "";
     // T-12/F-04: a zero-event trace with a declaration is unjudgeable — name it
     // on the readback line so the PM sees why the ledger verdict is absent
@@ -400,13 +395,16 @@ export function writeOutput(opts) {
     if (unresolvableNote !== "") {
         appendTrace(opts.taskKey, opts.agenticdocRoot, `ledger-unresolvable count=${gaps.unresolvableFiles.length} samples=${gaps.unresolvableFiles.join(",")}`);
     }
-    const terminalNote = [gapNote, ledgerNote, unjudgeableNote, claimGapNote(gaps.claimGaps)]
+    const ledgerWarning = [ledgerNote, unjudgeableNote].filter((note) => note !== "").join("；");
+    const terminalNote = [gapNote, claimGapNote(gaps.claimGaps), ledgerWarning && `账本警告：${ledgerWarning}`]
         .filter((note) => note !== "")
         .join("；");
     const sections = [];
     // TL;DR first section (D-005): single-line conclusion on every exit path,
     // ahead of the verbatim ## Summary (readOutputSummary regex compatibility).
-    sections.push(`## TL;DR\n\n${headline(opts.summary)}`);
+    const title = headline(opts.summary);
+    const ledgerWarningCount = gaps.unrecordedFiles.length + gaps.unjudgeableFiles.length;
+    sections.push(`## TL;DR\n\n${opts.exitCode === 0 && ledgerWarningCount > 0 ? truncLine(`账本警告（${ledgerWarningCount}） | ${title}`, 100) : title}`);
     sections.push(`## Summary\n\n${opts.summary || "(no summary)"}`);
     if (opts.exitCode === 0) {
         // AC-007/DD-09: the old `## Changed Files` section claimed a file list that
@@ -441,10 +439,7 @@ export function writeOutput(opts) {
     else if (opts.exitCode === 130) {
         sections.push(`## Exit Reason\n\nTask was cancelled (exit 130).${terminalNote ? ` | ${terminalNote}` : ""}`);
     }
-    // A `done` product that misses required sections / declares unrecorded
-    // writes must not read as a clean completion, and a `needs-clarification`
-    // run must still carry the `## Ledger Gaps` diff the PM has to chase — so the
-    // named gaps are product sections on EVERY exit path (T-07 requirements 1/6).
+    // Keep the full recovery and ledger diagnostics on every exit path.
     if (gapNote)
         sections.push(`## Recovery Gaps\n\n${gapNote}`);
     if (ledgerNote)

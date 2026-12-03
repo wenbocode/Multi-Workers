@@ -15,15 +15,12 @@
 //   codex_cli / claude_cli                  (CLI executors, spawn-side only)
 //
 // The Python side owns resolution (mw_common.MODEL_PREFIX_TO_PI_PROVIDER +
-// launcher._effective_entry): task.md `model:` > .mw/dispatch.yml role >
-// .mw/window-model > per-cli default. This module only (a) records the
-// current window model into .mw/window-model so unset roles inherit it, and
-// (b) applies a configured `main` role to the PM window when the user has not
-// made an explicit model choice. The maps here mirror mw_common.py — keep
-// both sides in sync.
+// launcher._effective_entry). This module reads role defaults for pre-dispatch
+// validation and handles the PM window model. The maps mirror mw_common.py.
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { parse } from "yaml";
 import { LOCAL_CODEX_PROVIDER } from "./codex-proxy.js";
 /** pi provider id -> user-facing prefix (mirror of the Python-side map). */
 export const PROVIDER_ID_TO_PREFIX = {
@@ -80,6 +77,16 @@ export function roleForTaskType(taskType) {
 /** CLI-executor prefixes: the CLI owns its own model catalog, so dispatch-time
  * registry validation must skip them. */
 const CLI_EXECUTOR_PREFIXES = ["codex_cli", "claude_cli"];
+/** Whether the model can be applied without changing the worker's CLI. */
+export function modelValueCompatible(cli, value) {
+    const { prefix } = parseModelValue(value);
+    if (!prefix)
+        return true;
+    const workerCli = cli.toLowerCase();
+    if (Object.hasOwn(PREFIX_TO_PROVIDER_ID, prefix))
+        return workerCli === "pi";
+    return CLI_EXECUTOR_PREFIXES.includes(prefix) && prefix === `${workerCli}_cli`;
+}
 function dispatchYmlPath(cwd) {
     return path.join(cwd, ".mw", "dispatch.yml");
 }
@@ -107,42 +114,63 @@ export function recordWindowModel(cwd, model) {
         // to the per-cli default.
     }
 }
-/** One role's value out of .mw/dispatch.yml, or null.
- * Hand-parses the narrow mw-model-owned format (flat `models:` mapping
- * written by `mw model set`) — the file is machine-written, so a strict
- * reader keeps the bundle yaml-free. Missing file, missing role, and a role
- * outside the `models:` block all return null (the chain just falls through). */
-export function readRoleModel(cwd, role) {
-    let text;
+/** Read the same worker model settings and role values as the launcher. */
+export function readDispatchModelConfig(cwd) {
+    const empty = { models: {}, strict: false };
     try {
-        text = fs.readFileSync(dispatchYmlPath(cwd), "utf8");
+        const config = parse(fs.readFileSync(dispatchYmlPath(cwd), "utf8"), { version: "1.1" });
+        if (!config || typeof config !== "object" || Array.isArray(config))
+            return empty;
+        const { models = {}, strict } = config;
+        if (!models || typeof models !== "object" || Array.isArray(models))
+            return empty;
+        const roles = new Set(["main", ...Object.values(DISPATCH_ROLE_BY_TYPE)]);
+        const cleaned = {};
+        for (const [role, value] of Object.entries(models)) {
+            if (!roles.has(role) || typeof value !== "string" || !value.trim())
+                return empty;
+            cleaned[role] = value.trim();
+        }
+        return { models: cleaned, strict: strict === true };
     }
     catch {
-        return null;
+        return empty;
     }
-    // A UTF-8 BOM (Windows PowerShell `Set-Content -Encoding utf8`, some
-    // editors) would otherwise hide the first line: PyYAML accepts the BOM, so
-    // the Python resolver would honour the role while this reader saw no
-    // config at all — a silent fail-open of the override gate.
-    if (text.charCodeAt(0) === 0xfeff)
-        text = text.slice(1);
-    let inModels = false;
-    for (const raw of text.split(/\r?\n/)) {
-        const line = raw.trimEnd();
-        if (/^models:\s*$/.test(line)) {
-            inModels = true;
-            continue;
-        }
-        if (inModels) {
-            // End of the models block: a new top-level key (no indentation).
-            if (line && !/^\s/.test(line))
-                break;
-            const m = /^\s+([A-Za-z0-9_-]+):\s*(\S+)\s*$/.exec(line);
-            if (m && m[1] === role)
-                return m[2];
+}
+/** One configured role's model, or null when unset. */
+export function readRoleModel(cwd, role) {
+    const { models } = readDispatchModelConfig(cwd);
+    return Object.hasOwn(models, role) ? models[role] : null;
+}
+/** Last model recorded by a non-worker pi window (.mw/window-model,
+ * "prefix/model-id", last writer wins). "" when absent/unreadable. */
+export function readWindowModel(cwd) {
+    try {
+        const first = fs.readFileSync(windowModelPath(cwd), "utf8").split(/\r?\n/)[0];
+        return first ? first.trim() : "";
+    }
+    catch {
+        return "";
+    }
+}
+/** Resolve the dispatch alias `main`: current PM window model (.mw/window-model)
+ * first, then dispatch.yml `models.main` fallback. When `skipWindowModel` is
+ * set (e.g. Codex PM / non-pi-window dispatch), only `models.main` is consulted
+ * so a stale pi `.mw/window-model` is never inherited. Only values compatible
+ * with `cli` qualify; returns empty value/source when neither applies. */
+export function resolveMainModelAlias(cwd, cli, models, options) {
+    if (!options?.skipWindowModel) {
+        const windowModel = readWindowModel(cwd);
+        if (windowModel && modelValueCompatible(cli, windowModel)) {
+            return { value: windowModel, source: "window" };
         }
     }
-    return null;
+    const resolvedModels = models ?? readDispatchModelConfig(cwd).models;
+    const mainCfg = (resolvedModels.main ?? "").trim();
+    if (mainCfg && modelValueCompatible(cli, mainCfg)) {
+        return { value: mainCfg, source: "config" };
+    }
+    return { value: "", source: "" };
 }
 /** The configured `main` role from .mw/dispatch.yml, or null. */
 export function readMainModelConfig(cwd) {

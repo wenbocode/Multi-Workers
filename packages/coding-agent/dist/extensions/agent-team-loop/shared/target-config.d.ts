@@ -70,6 +70,8 @@ export interface WorkspaceConfig {
     gameRoot: string | null;
     /** Engine root (UE), or null when not configured. */
     engineRoot: string | null;
+    /** Engine writes require explicit target.yml authorization in dual mode. */
+    engineWritable?: boolean;
     /** Parent project root (partition mode only; read-only context), or
      * null. */
     parentRoot: string | null;
@@ -78,6 +80,11 @@ export interface WorkspaceConfig {
     /** Named extra roots (partition mode only), or null. Name → normalized
      * absolute path (relative entries anchor to the control root). */
     roots: Record<string, string> | null;
+    /** Additional writable roots outside control/game/engine (dual mode only).
+     * Present only when the target.yml declares a non-empty
+     * `additional_write_roots` list; absent for undeclared/`[]` and for
+     * single/partition mode (mw-dual-additional-write-roots D-001/D-002). */
+    additionalWriteRoots?: readonly string[];
     vcs: string | null;
     /** Explicit `uproject:` field value (not discovered). Lazy discovery
      * happens in discoverUproject()/renderToolchainCommand(). */
@@ -138,6 +145,10 @@ export declare function decideActiveMode(input: DecideActiveModeInput): ActiveMo
  * configuration (fail-closed, never a silent single fallback).
  */
 export declare function resolveWorkspaceConfig(controlRoot: string): WorkspaceConfig;
+/** Queries may describe an unconfigured workspace as single/default, but
+ * dispatch requires an explicit mode so a missing dual/partition config cannot
+ * silently move the worker and its write-face checks into the control tree. */
+export declare function resolveDispatchWorkspaceConfig(controlRoot: string): WorkspaceConfig;
 /**
  * Resolve {uproject} (D-014): explicit field wins (must exist on disk);
  * otherwise exactly one *.uproject under the game root. 0 or many is an

@@ -1,10 +1,15 @@
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
+import { createConnection } from "node:net";
 import * as path from "node:path";
 import { killTrackedDetachedChildren } from "../../../utils/shell.js";
 import { isTaskStateSnapshot } from "../pm/decision-task-state.js";
-import { ASK_DECISION_TOOL, buildDecisionToolMeta, DECISION_RECEIPT_TOOL, initiatorRoleFromWorkerTask, resolveHandlingSelection, runLifecycleMw, validateDecisionMaterial, writeDecisionLifecycle, } from "../pm/decision-tool.js";
+import { ASK_DECISION_TOOL, buildDecisionToolMeta, DECISION_RECEIPT_TOOL, decisionMatterRef, decisionMatterVersion, initiatorRoleFromWorkerTask, resolveHandlingSelection, runLifecycleMw, validateDecisionMaterial, writeDecisionLifecycle, } from "../pm/decision-tool.js";
+import { SUBMIT_DECISION_HANDOFF_TOOL, SUBMIT_MATTER_VERSION, } from "../pm/host-submit.js";
 import { DP2_NARROW_MARKER, DP2_STEER_FILE, DP2_STEER_REQUEST_HEADER, recordDispatchAlarm, } from "../pm/pm-orchestrator.js";
-import { canonicalStateBytes, readDecidePolicy, runDecideMw, } from "../pm/triage-client.js";
+import { PREPARE_PROFILE } from "../pm/prepare-tool.js";
+import { buildMatterBudgetFromCard, readRuntimeAuthority, readRuntimeStopFacts, } from "../pm/runtime-host-adapter.js";
+import { canonicalStateBytes, canonicalStateJson, readDecidePolicy, runDecideMw, } from "../pm/triage-client.js";
 import { WRITE_SURFACE_MARKER, WRITE_SURFACE_MARKER_END } from "../pm/ui-bridge.js";
 import { Breaker, Budget } from "../rag/budget.js";
 import { requiredFor } from "../rag/config.js";
@@ -15,22 +20,31 @@ import { appendUnresolvedWriteEvent, appendWriteFileEvent, parseWriteFileEvents,
 import { isContextPolicyFailure } from "../shared/context-controller.js";
 import { consumeContextPolicyFailure, consumeNativeContextAbort } from "../shared/context-extension.js";
 import { resolveDecidePolicy } from "../shared/decide-policy.js";
-import { findNonEmptyReport, hasDeliverableEvidence } from "../shared/deliverable-evidence.js";
+import { stopScopeForSignal } from "../shared/decision-handoff.js";
+import { findNonEmptyReport, hasDeliverableEvidence, } from "../shared/deliverable-evidence.js";
 import { claimBudgetCaps, DISPATCH_TYPE_VOCABULARY, parseClaimsBlock } from "../shared/dispatch-card.js";
 import { roleForTaskType } from "../shared/dispatch-models.js";
+import { openFixedAllocation } from "../shared/fixed-child-budget.js";
 import { formatHeartbeatAge, HEARTBEAT_INTERVAL_MS } from "../shared/heartbeat.js";
+import { IndexStore, normalizeKey } from "../shared/index-store.js";
+import { appendKeyGoal, formatKeyGoalReanchor } from "../shared/key-goal.js";
+import { atomicWriteJson } from "../shared/local-selection-store.js";
 import { controlRootFromTaskPath } from "../shared/paths.js";
 import { MW_RUN_DETACHED_TOOL, registerRunDetachedTool } from "../shared/run-detached.js";
+import { recordRunProgress } from "../shared/run-progress.js";
 import { collectArtifacts, isTerminalRunStatus, newRunId, parseSupersedes, RUN_SCHEMA, readRunState, runMarker, writeRunState, } from "../shared/run-store.js";
-import { findTypeEscalation, readTaskType, scanBodyTypeLines } from "../shared/task-frontmatter.js";
+import { findTypeEscalation, readTaskHeaderScalar, readTaskType, scanBodyTypeLines, } from "../shared/task-frontmatter.js";
+import { isEngineProjectOutput, isUnattendedBugReportOptOut } from "../shared/ue-runtime-paths.js";
+import { deadlineEvidence, readWorkerDeadline, startWorkerDeadline, } from "../shared/worker-deadline.js";
 import { workspaceWriteFaceOptions } from "../shared/workspace-write-face.js";
 import { parseWriteFace, parseWriteFaceEntries, writeFacesOverlap, } from "../shared/write-face.js";
 import { evidenceDirOf, matchesWriteScopeEntry, parseWriteScopeHeader, resolveOwnWriteTarget, resolveWriteSurfacePaths, } from "../shared/write-surface.js";
 import { claimCoverage, isMechanicalSection, parseVerdictTable } from "./output-sections.js";
-import { agentProductText, appendCheckpoint, appendEnd, appendError, appendGoalCheck, appendHeartbeat, appendMechanicalContextSources, appendModel, appendPhase, appendProgressLine, appendStart, appendTimeout, appendTool, appendToolError, appendTrace, currentRecoveryMissing, formatMachineCheckpoint, hasReportProduct, readTerminalGaps, writeOutput, } from "./output-writer.js";
+import { agentProductText, appendCheckpoint, appendEnd, appendError, appendGoalCheck, appendHeartbeat, appendMechanicalContextSources, appendModel, appendPhase, appendProgressLine, appendStart, appendTimeout, appendTool, appendToolError, appendTrace, currentRecoveryMissing, formatMachineCheckpoint, hasReportProduct, judgedProductFile, readTerminalGaps, writeOutput, } from "./output-writer.js";
 import { goalMtime, writePhaseFile } from "./phase-runner.js";
 import { applyParentRootUnion, checkReadScopeCall, isSameOrUnder, normalizeForCompare, parentRootFromTaskContent, readScopeConfigFromMeta, } from "./read-scope.js";
 import { registerWorkerFileTool, WORKER_FILE_TOOL } from "./worker-file-tool.js";
+import { registerWorkerProgressTool, WORKER_PROGRESS_TOOL } from "./worker-progress-tool.js";
 // ── Tool allowlists by task type ─────────────────────────────────────────────
 const TOOL_ALLOWLISTS = {
     coding: ["read", "write", "edit", "bash", "find", "grep", "ls"],
@@ -100,11 +114,12 @@ export function toolsForType(taskType) {
 /** `toolsForType` plus the narrow write channel for roles with no write/edit
  * tool (D-104/D-106). The allowlist table and `toolsForType` stay byte for
  * byte unchanged (Python parity lock, direct test imports); the writeless
- * extra lives only here. Write roles get the base array untouched, read-only
- * roles get a copy with `worker_file` appended. */
+ * extra lives only here. Read-only roles also receive `worker_file`. */
 export function activeToolsForType(taskType) {
     const base = toolsForType(taskType);
-    const tools = base.includes("write") ? base : [...base, WORKER_FILE_TOOL];
+    const tools = [...base, WORKER_PROGRESS_TOOL];
+    if (!base.includes("write"))
+        tools.push(WORKER_FILE_TOOL);
     // mw_run_detached is a spawn surface: only shell roles (base carries
     // `bash`) get it. Read-only roles stay without it so the AC-005b bash
     // write-surface guard cannot be bypassed (design D-005). Never goes into
@@ -285,9 +300,11 @@ const CHECKPOINT_ANCHOR_MS = 30 * 60_000;
 const CHECKPOINT_REFRESH_MS = 10 * 60_000;
 const STEER_MIN_MS = 5 * 60_000;
 /** Wall budget: task.md `timeout:` (minutes) > PI_WORKER_TIMEOUT_MS > default. */
-export function resolveBudgetMs(timeoutMin, env) {
-    if (timeoutMin !== undefined)
-        return timeoutMin * 60_000;
+export function resolveBudgetMs(timeoutMin, env, taskType = "coding") {
+    if (timeoutMin !== undefined) {
+        const role = roleForTaskType(taskType);
+        return (role === "research" || role === "review" ? Math.max(timeoutMin, 30) : timeoutMin) * 60_000;
+    }
     const envMs = Number(env);
     if (Number.isFinite(envMs) && envMs > 0)
         return envMs;
@@ -488,7 +505,8 @@ export function parseTaskMd(taskPath) {
     const lines = content.split("\n");
     const taskType = readTaskType(content).type ?? "default";
     let phase;
-    let timeoutMin;
+    const timeout = Number(readTaskHeaderScalar(content, "timeout"));
+    const timeoutMin = Number.isFinite(timeout) && timeout > 0 ? timeout : undefined;
     let origin;
     let images;
     const phases = [];
@@ -509,11 +527,6 @@ export function parseTaskMd(taskPath) {
             const v = trimmed.slice("phase:".length).trim();
             if (v)
                 phase = v;
-        }
-        if (trimmed.startsWith("timeout:")) {
-            const v = Number(trimmed.slice("timeout:".length).trim());
-            if (Number.isFinite(v) && v > 0)
-                timeoutMin = v;
         }
         if (trimmed.startsWith("origin:")) {
             origin = trimmed.slice("origin:".length).trim();
@@ -642,6 +655,8 @@ export function parseTaskMd(taskPath) {
         writeFaceEntries: writeFaceParsed.kind === "declared" ? [...writeFaceParsed.face.entries] : undefined,
         writeFace: writeFaceParsed.kind === "declared" ? writeFaceParsed.face : undefined,
         writeRoots: writeFaceOptions.roots,
+        readOnlyWriteRoots: writeFaceOptions.readOnlyRoots,
+        readOnlyArtifactRoots: writeFaceOptions.readOnlyAllowedRoots,
         writeFaceRejected: writeFaceParsed.kind === "rejected" ? writeFaceParsed.code : undefined,
         readFileCap,
         readByteCap,
@@ -2058,7 +2073,7 @@ function stripHereStrings(command) {
             // PowerShell requires the closing marker at the start of a line; a
             // mid-line `'@` inside the body is data and must NOT close the region
             // early (that leak was re-measured on the rq3 8 KB command).
-            const closeRe = new RegExp(`\\n[ \\t]*${close}`);
+            const closeRe = new RegExp(`\\n[ \\t]*${close}`, "g");
             closeRe.lastIndex = i + 2;
             const match = closeRe.exec(command);
             out += " ";
@@ -2115,6 +2130,22 @@ function samePath(a, b) {
  * must stay writable for `coding`/`repair`), so it cannot be the PM table under
  * another name. The ALLOW face below is shared with the predicate instead. */
 function bashWriteDenyReason(config, target) {
+    if (config.writeFace?.externalRoot && isUnattendedBugReportOptOut(target)) {
+        return "UE Editor-managed opt-out marker";
+    }
+    for (const root of config.readOnlyWriteRoots ?? []) {
+        if (!isSameOrUnder(normalizeForCompare(config.projectRoot, root), target))
+            continue;
+        // Generated output anchors are literal concatenations of the canonical
+        // Engine root while `target` is realpath-normalized, so a junctioned
+        // artifact directory stays denied (design D-003). The exception never
+        // widens a role or task face — it only removes the read-only verdict.
+        if ((config.readOnlyArtifactRoots ?? []).some((allowed) => isSameOrUnder(allowed, target)))
+            continue;
+        if (isEngineProjectOutput(root, target))
+            continue;
+        return "engine-read-only";
+    }
     // Targets already use realpath; anchors must use the same identity when the
     // control workspace itself was opened through a junction or symlink.
     const keyDir = normalizeForCompare(config.projectRoot, config.keyDir);
@@ -2132,7 +2163,7 @@ function bashWriteDenyReason(config, target) {
     if (isSameOrUnder(trueRoot, target) && !isSameOrUnder(keyDir, target)) {
         return "other key dir / .agenticdoc root";
     }
-    if (config.roleClass !== "writable" && isSameOrUnder(path.join(config.projectRoot, "packages"), target)) {
+    if (config.roleClass !== "writable" && isSameOrUnder(normalizeForCompare(config.projectRoot, "packages"), target)) {
         return "packages/**";
     }
     for (const root of config.writeRoots ?? [config.projectRoot, path.dirname(config.trueRoot)]) {
@@ -2158,6 +2189,7 @@ function matchesWriteFaceTarget(face, absoluteTarget) {
         base: face.base,
         caseInsensitive: face.caseInsensitive,
         roots: face.roots,
+        externalRoot: face.externalRoot,
     });
     if (targetFace.kind !== "declared")
         return false;
@@ -2276,6 +2308,7 @@ export function checkBashWriteScopeTarget(config, rawTarget, verbatim, toolLabel
         };
     }
     const inOwnSandbox = resolveOwnWriteTarget(target, surfacePaths, { evidenceBasis: "project-root", basenameChannel: false }) !== null;
+    const inWriteFace = config.writeFace !== undefined && matchesWriteFaceTarget(config.writeFace, target);
     // Role-classified default face (D-007). The writable face is the repo root;
     // its realpath is taken so a junctioned cwd cannot make the containment check
     // depend on the unnormalized spelling.
@@ -2283,7 +2316,8 @@ export function checkBashWriteScopeTarget(config, rawTarget, verbatim, toolLabel
         ? inOwnSandbox ||
             isSameOrUnder(normalizeForCompare(config.projectRoot, config.projectRoot), target) ||
             (config.writeFace !== undefined &&
-                (config.writeRoots ?? []).some((root) => isSameOrUnder(normalizeForCompare(root, root), target)))
+                ((config.writeRoots ?? []).some((root) => isSameOrUnder(normalizeForCompare(root, root), target)) ||
+                    (inWriteFace && config.writeFace.externalRoot?.(target.replaceAll("\\", "/")) !== undefined)))
         : inOwnSandbox;
     if (!insideDefaultFace) {
         return {
@@ -2309,7 +2343,6 @@ export function checkBashWriteScopeTarget(config, rawTarget, verbatim, toolLabel
         const declaredFacePresent = config.writeFace !== undefined || config.writeFaceRejected === true;
         const declaredScopePresent = config.writeScope !== undefined;
         if (declaredFacePresent || declaredScopePresent) {
-            const inWriteFace = config.writeFace !== undefined && matchesWriteFaceTarget(config.writeFace, target);
             const inWriteScope = config.writeScope === undefined ||
                 config.writeScope.some((entry) => matchesWriteScopeEntry(config.writeScopeBase ?? config.writeFace?.base ?? config.projectRoot, entry, target));
             if (declaredFacePresent && !inWriteFace) {
@@ -2401,6 +2434,47 @@ export function appendIdleKillEvidence(taskKey, agenticdocRoot, evidence) {
             `threshold_kind=${evidence.thresholdKind} last_activity=${evidence.lastActivity} ` +
             `last_model_error=${evidence.lastModelError ? "yes" : "no"}`;
         fs.appendFileSync(path.join(dir, "trace.log"), `${line}\n`, "utf8");
+        return true;
+    }
+    catch {
+        return false;
+    }
+}
+function investigationCitation(value) {
+    const match = /^(.+?\.[A-Za-z][A-Za-z0-9_.-]*):([0-9]+)(?:-([0-9]+))?$/.exec(value.trim());
+    if (!match)
+        return { file: value };
+    const start = Number(match[2]);
+    const end = Number(match[3] ?? match[2]);
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 1 || end < start || end > 2 ** 31 - 1)
+        throw new Error("invalid investigation citation lines");
+    return { file: match[1], range: { start, end } };
+}
+function bindInvestigationRead(input, cwd, source, range) {
+    if (typeof input.path !== "string")
+        return false;
+    try {
+        const citation = investigationCitation(input.path);
+        const target = path.resolve(cwd, citation.file);
+        if (fs.realpathSync(target) !== source)
+            return false;
+        const bound = range ?? citation.range;
+        if (bound) {
+            const start = input.offset ?? citation.range?.start ?? bound.start;
+            const limit = input.limit ??
+                (citation.range ? citation.range.end - citation.range.start + 1 : bound.end - bound.start + 1);
+            if (typeof start !== "number" ||
+                typeof limit !== "number" ||
+                !Number.isSafeInteger(start) ||
+                !Number.isSafeInteger(limit) ||
+                start < bound.start ||
+                limit < 1 ||
+                start + limit - 1 > bound.end)
+                return false;
+            input.offset = start;
+            input.limit = limit;
+        }
+        input.path = target;
         return true;
     }
     catch {
@@ -2528,6 +2602,27 @@ export async function workerModeActivate(pi, options) {
     // task.md is read once here and reused for the read-scope parent root below.
     const taskDir = path.dirname(taskPath);
     const taskContent = fs.readFileSync(taskPath, "utf8");
+    const boundedPreparation = meta.type === DECIDE_PREPARE_TYPE && readTaskHeaderScalar(taskContent, "prepare_profile") === PREPARE_PROFILE;
+    const fixedAllocation = openFixedAllocation(taskDir, taskContent);
+    const configuredBudgetMs = resolveBudgetMs(meta.timeoutMin, process.env.PI_WORKER_TIMEOUT_MS, meta.type);
+    const initialDeadline = Math.min(startedAt + configuredBudgetMs, fixedAllocation?.deadline ?? Infinity);
+    if (fixedAllocation?.alreadyStarted) {
+        writeWorkerLogLine("[worker] resource-limited: fixed child allocation already started");
+        process.exit(1);
+    }
+    if (readTaskHeaderScalar(taskContent, "deadline_successor") === "yes" && !fixedAllocation?.steps) {
+        writeWorkerLogLine("[worker] resource-limited: deadline successor allocation missing or expired");
+        process.exit(1);
+    }
+    let remainingFixedSteps = fixedAllocation?.steps ?? 0;
+    const nativeReviewEndpoint = process.env.MW_NATIVE_OBSERVATION;
+    const nativeReviewDispatch = process.env.MW_NATIVE_REVIEW_DISPATCH;
+    delete process.env.MW_NATIVE_OBSERVATION;
+    delete process.env.MW_NATIVE_REVIEW_DISPATCH;
+    const nativeReviewPipe = meta.type === "review"
+        ? /^windows-named-pipe:(\\\\\.\\pipe\\mw-native-observation-[\w-]+)$/i.exec(nativeReviewEndpoint ?? "")?.[1]
+        : undefined;
+    let authoredReviewReport;
     // AC-005 observability: record the ignored body `type:` lines / BOM / GC-8
     // fallback before the fail-closed gate so a refused spawn is audited too.
     appendHeaderAudit(meta.taskKey, meta.agenticdocRoot, taskContent, meta.type);
@@ -2542,10 +2637,33 @@ export async function workerModeActivate(pi, options) {
         status: "running",
         started_at: new Date().toISOString(),
         supersedes: parseSupersedes(taskContent),
+        parent_worker_run: readTaskHeaderScalar(taskContent, "parent_worker_run"),
         artifacts: [],
         pid: process.pid,
         last_heartbeat_at: new Date().toISOString(),
     };
+    let ceilingLimit = fixedAllocation?.deadline ?? Infinity;
+    const cardRef = readTaskHeaderScalar(taskContent, "card_path");
+    const cardPin = readTaskHeaderScalar(taskContent, "card_sha256");
+    if (cardRef && cardPin && /^tasks\/[\w-][\w.-]*\.md$/.test(cardRef)) {
+        try {
+            const card = buildMatterBudgetFromCard(fs.readFileSync(path.join(meta.trueAgenticdocRoot, runState.owner_key, cardRef), "utf8"), {
+                cardRef,
+                cardSha256: cardPin,
+                runStartedAt: runState.started_at,
+                runRef: runState.run_id,
+                indexRef: "_index.parallel",
+            });
+            if (card.ok)
+                ceilingLimit = Math.min(ceilingLimit, Date.parse(card.value.budget.deadline));
+        }
+        catch {
+            // The live deadline policy independently requires a current pinned card.
+        }
+    }
+    const liveDeadline = startWorkerDeadline(meta.trueAgenticdocRoot, taskDir, runState, startedAt, initialDeadline, ceilingLimit, fixedAllocation?.steps, options?.liveDeadlineHome);
+    if (liveDeadline)
+        runState.live_deadline = liveDeadline;
     writeRunState(taskDir, runState);
     // D-107 fail-closed gate: refuse the task before any agent turn, with the
     // reason in output.md (counts into the loop budget escalation on the
@@ -2569,6 +2687,20 @@ export async function workerModeActivate(pi, options) {
         killTrackedDetachedChildren();
         process.exit(1);
     }
+    // T06-J: register the exact dispatched pin, immutable run start and declared
+    // write face at the trusted activation boundary, BEFORE any tool/ask event.
+    // A failure leaves this run with no host authority; submit then refuses only
+    // that controlled matter, never inventing or resetting a grant.
+    options?.runtimeHost?.registerWorkerActivation({
+        agenticdocRoot: meta.trueAgenticdocRoot,
+        key: runState.owner_key,
+        taskKey: meta.taskKey,
+        runId: runState.run_id,
+        startedAt: runState.started_at,
+        kind: runState.kind,
+        taskContent,
+        writeFaceEntries: meta.writeFaceEntries,
+    });
     // Read-scope enforcement (D-106/AC-009): active only when task.md carries
     // read_scope — otherwise zero interception (AC-012 red line). Rejections
     // accumulate in memory and are written to output.md on every exit path via
@@ -2579,6 +2711,25 @@ export async function workerModeActivate(pi, options) {
     // No-op for empty (fail-closed) / deny-only scopes and non-partition tasks.
     const readScopeConfig = applyParentRootUnion(readScopeConfigFromMeta(meta), parentRootFromTaskContent(taskContent));
     const readScopeState = { allowedCalls: 0, bytesRead: 0 };
+    const sharedReadAllowance = readScopeConfig?.scope != null && !boundedPreparation
+        ? path.join(meta.trueAgenticdocRoot, "_runtime", "read-allowance", runState.owner_key, `${meta.taskKey}.json`)
+        : undefined;
+    const readAllowanceScope = createHash("sha256").update(taskContent, "utf8").digest("hex");
+    const persistReadAllowance = (file) => atomicWriteJson(file, {
+        run_id: runState.run_id,
+        scope_sha256: readAllowanceScope,
+        calls: readScopeState.allowedCalls,
+        bytes: readScopeState.bytesRead,
+    });
+    if (sharedReadAllowance) {
+        try {
+            fs.mkdirSync(path.dirname(sharedReadAllowance), { recursive: true });
+            persistReadAllowance(sharedReadAllowance);
+        }
+        catch {
+            appendTrace(meta.taskKey, meta.agenticdocRoot, "read allowance unavailable");
+        }
+    }
     const readScopeRejections = [];
     // D-014: what the scope actually let through. `allowedReads` is the honest
     // `fetches` counter (a blocked call is not a fetch), `allowedReadTargets` is
@@ -2588,6 +2739,9 @@ export async function workerModeActivate(pi, options) {
     let allowedReads = 0;
     const allowedReadTargets = new Set();
     function writeOutputGuarded(opts) {
+        const current = readRunState(taskDir);
+        if (current && !isOwnedRunningRun(current))
+            return;
         // The product write is this run's terminal moment, and the marker it carries
         // must state the outcome the same write records — so reflect it in memory
         // first (finishRun persists it right after, R15).
@@ -2604,6 +2758,15 @@ export async function workerModeActivate(pi, options) {
         runState.status = exitCode === 0 ? "done" : exitCode === 2 ? "needs-clarification" : "failed";
         return runState.status;
     }
+    /** Same running identity only; terminal/foreign records belong to their writer. */
+    function isOwnedRunningRun(current) {
+        return (current.status === "running" &&
+            current.run_id === runState.run_id &&
+            current.owner_key === runState.owner_key &&
+            current.task_key === runState.task_key &&
+            current.kind === runState.kind &&
+            current.started_at === runState.started_at);
+    }
     /** Terminal write for THIS run (AC-022/D-022). Every exit path lands here
      * through `recordEnd`, a startup refusal, or the process-exit safety net.
      * Best-effort by contract (R15): when the write fails it is noted in
@@ -2611,12 +2774,86 @@ export async function workerModeActivate(pi, options) {
      * here (the deliverables exist by now), never for a `lost` run — the Python
      * launcher owns that single addition (D-023). */
     function finishRun(status, exit) {
+        const current = readRunState(taskDir);
+        if (current && !isOwnedRunningRun(current))
+            return;
         runState.status = status;
         runState.ended_at = new Date().toISOString();
         if (exit !== undefined)
             runState.exit = exit;
         runState.artifacts = collectArtifacts(taskDir);
+        if (boundedPreparation && status === "done" && publishedPreparationRevision()) {
+            runState.artifacts.push("prepare.json");
+        }
         writeRunState(taskDir, runState);
+    }
+    async function deliverNativeReview() {
+        if (!nativeReviewPipe ||
+            !nativeReviewDispatch ||
+            !authoredReviewReport ||
+            !runState.artifacts.includes("report.md"))
+            return;
+        let frame;
+        try {
+            const reportPath = path.join(taskDir, "report.md");
+            if (!fs.lstatSync(reportPath).isFile() || !fs.readFileSync(reportPath).equals(authoredReviewReport))
+                return;
+            const verdictBlocks = [
+                ...authoredReviewReport
+                    .toString("utf8")
+                    .matchAll(/^```mw-local-qg-verdict[ \t]*\r?\n([\s\S]*?)\r?\n```[ \t]*$/gm),
+            ];
+            if (verdictBlocks.length !== 1)
+                return;
+            const verdict = asPlainRecord(JSON.parse(verdictBlocks[0][1]));
+            if (!verdict)
+                return;
+            const now = new Date().toISOString();
+            const payload = Buffer.from(JSON.stringify({
+                schema_version: 1,
+                kind: "native-review-terminal",
+                protocol: "mw-native-observation-v1",
+                delivered_at: now,
+                run: {
+                    owner_key: runState.owner_key,
+                    task_key: runState.task_key,
+                    run_id: runState.run_id,
+                    kind: runState.kind,
+                    status: runState.status,
+                    started_at: runState.started_at,
+                },
+                dispatch: JSON.parse(nativeReviewDispatch),
+                review: {
+                    role: "review",
+                    reviewed_at: now,
+                    verifier_ref: "independent-review:current-refs@local-qg-consumer-v1",
+                    verdict: verdict.verdict,
+                    findings: verdict.findings,
+                    unresolved_findings: verdict.unresolved_findings,
+                    refs: verdict.refs,
+                },
+                report: {
+                    path: "report.md",
+                    b64: authoredReviewReport.toString("base64"),
+                    sha256: createHash("sha256").update(authoredReviewReport).digest("hex"),
+                },
+            }));
+            if (payload.length > 1024 * 1024)
+                return;
+            frame = Buffer.allocUnsafe(4 + payload.length);
+            frame.writeUInt32BE(payload.length);
+            payload.copy(frame, 4);
+        }
+        catch {
+            return;
+        }
+        await new Promise((resolve) => {
+            const socket = createConnection(nativeReviewPipe);
+            socket.setTimeout(1_000, () => socket.destroy());
+            socket.on("error", () => socket.destroy());
+            socket.once("close", () => resolve());
+            socket.once("connect", () => socket.end(frame));
+        });
     }
     // Task lifecycle start: trace.log gets a machine-parseable [START] anchor
     // (runtime origin for elapsed computation), worker.log a human status line.
@@ -2746,6 +2983,7 @@ export async function workerModeActivate(pi, options) {
     // `registerRagTools`'s disabled→skip. OUTSIDE the RAG try/catch on purpose:
     // a broken RAG config must not swallow a read-only role's only channel.
     const hasWriteTool = toolsForType(meta.type).includes("write");
+    registerWorkerProgressTool(pi, taskDir, runState.run_id);
     if (!hasWriteTool) {
         registerWorkerFileTool(pi, workerTaskDir);
     }
@@ -2754,7 +2992,7 @@ export async function workerModeActivate(pi, options) {
         ragRuntime.workerTaskDir = workerTaskDir;
         // T-05: real budget instance. task.md headers win over the project's
         // `rag.budgets` defaults; the wall guard shares the watchdog wall budget.
-        ragRuntime.budget = new Budget(workerTaskDir, meta.ragChatBudget ?? ragRuntime.config.budgets.chat, (meta.ragTimeBudgetS ?? ragRuntime.config.budgets.timeS) * 1000, { taskWallMs: resolveBudgetMs(meta.timeoutMin, process.env.PI_WORKER_TIMEOUT_MS) });
+        ragRuntime.budget = new Budget(workerTaskDir, meta.ragChatBudget ?? ragRuntime.config.budgets.chat, (meta.ragTimeBudgetS ?? ragRuntime.config.budgets.timeS) * 1000, { taskWallMs: liveDeadline ? liveDeadline.ceiling - startedAt : configuredBudgetMs });
     }
     // Set tool allowlist once before the first agent run (AC-010)
     // setActiveTools is an action method — must be deferred to after runner.initialize().
@@ -2816,22 +3054,77 @@ export async function workerModeActivate(pi, options) {
         appendTrace(meta.taskKey, meta.agenticdocRoot, `[DECISION] dp2 consumed=1 decision_id=${decisionId} via=${via} marker=${marked ? "ok" : "failed"}`);
         return true;
     }
-    pi.on("before_agent_start", () => {
+    pi.on("before_agent_start", (event) => {
+        enforceLiveStop(false);
         applyRagTools(pi, ragRuntime, meta.type);
         consumeDp2NarrowSteer("before_agent_start");
+        if (nativeReviewPipe)
+            return {
+                systemPrompt: `${event.systemPrompt}\n\nFor this local QG review, write your independent findings to report.md using worker_file in write mode. Include one fenced mw-local-qg-verdict JSON block with verdict (pass, fix or partial), findings, unresolved_findings and refs (arrays of strings).`,
+            };
     });
-    pi.on("tool_call", (event, ctx) => {
+    pi.on("tool_call", async (event, ctx) => {
+        if (fixedAllocation && !liveDeadline) {
+            if (!Number.isSafeInteger(remainingFixedSteps) ||
+                remainingFixedSteps <= 0 ||
+                Date.now() >= effectiveDeadline())
+                return { block: true, reason: "resource-limited: fixed child allocation exhausted or expired" };
+            remainingFixedSteps--;
+        }
+        if (localContinuationBlock)
+            return { block: true, reason: localContinuationBlock };
         if (event.toolName === DECISION_RECEIPT_TOOL &&
             typeof event.input.decision_id === "string" &&
             event.input.decision_id.startsWith("dp-w-check-task:"))
             return { block: true, reason: "The worker records reachability receipts from observed actions." };
-        if (taskDone && runState.reachability)
+        if (taskDone && (runState.reachability || localReachability))
             return { block: true, reason: "This worker run has ended." };
-        if (blockedDecision && !(event.toolName === ASK_DECISION_TOOL && event.input.dp === "dp-w-check-task"))
+        const selfAssessment = event.toolName === ASK_DECISION_TOOL && event.input.dp === "dp-w-check-task";
+        if (localReachability) {
+            const reason = await localContinuationFailure();
+            if (reason !== undefined) {
+                localContinuationBlock = reason;
+                finishUnreachable(null, null, localReachability.material, reason);
+                ctx.abort();
+                ctx.shutdown();
+                return { block: true, reason: `${reason}; this tool was not executed.` };
+            }
+        }
+        if (selfAssessment) {
+            if (localReachability?.choice === "investigate" &&
+                !localReachability.blocked &&
+                !localReachability.readCallId &&
+                Date.now() < (localReachability.readDeadline ?? 0))
+                return { block: true, reason: "Read the prepared evidence_source once before reassessing reachability." };
+            if (localReachability?.choice === "investigate" &&
+                asPlainRecord(event.input.material)?.reachability_facts === localReachability.material.reachability_facts)
+                return { block: true, reason: "Supply fresh reachability_facts after the bounded investigation." };
+            pendingLocalAsk = { input: structuredClone(event.input), claimId: currentOwnerClaim() };
+        }
+        if (blockedDecision && !selfAssessment && event.toolName !== SUBMIT_DECISION_HANDOFF_TOOL)
             return { block: true, reason: blockedDecision.reason };
+        if (localReachability?.choice === "investigate" &&
+            !selfAssessment &&
+            event.toolName !== SUBMIT_DECISION_HANDOFF_TOOL) {
+            const active = localReachability;
+            if (!active.blocked &&
+                !active.readCallId &&
+                Date.now() < (active.readDeadline ?? 0) &&
+                event.toolName === "read" &&
+                typeof event.input.path === "string") {
+                if (active.source && bindInvestigationRead(event.input, ctx.cwd, active.source, active.range)) {
+                    active.readCallId = event.toolCallId;
+                    return;
+                }
+            }
+            return {
+                block: true,
+                reason: active.blocked ?? "Only one prepared evidence_source read is permitted; reassess with fresh facts.",
+            };
+        }
         if (reachability?.choice !== "investigate")
             return;
-        if (Date.now() - startedAt >= budgetMs) {
+        if (Date.now() >= effectiveDeadline()) {
             reachability.blocked = "The existing worker budget has expired.";
             return { block: true, reason: reachability.blocked };
         }
@@ -2847,14 +3140,12 @@ export async function workerModeActivate(pi, options) {
                 reason: "Reassess dp-w-check-task using the observed evidence. Supply fresh reachability_facts.",
             };
         }
-        if (event.toolName === "read" && typeof event.input.path === "string" && reachability.source) {
-            try {
-                if (fs.realpathSync(path.resolve(ctx.cwd, event.input.path)) === reachability.source)
-                    return;
-            }
-            catch {
-                /* report the same closed source boundary */
-            }
+        if (event.toolName === "read" &&
+            reachability.source &&
+            !reachability.readCallId &&
+            bindInvestigationRead(event.input, ctx.cwd, reachability.source, reachability.range)) {
+            reachability.readCallId = event.toolCallId;
+            return;
         }
         return {
             block: true,
@@ -2898,6 +3189,20 @@ export async function workerModeActivate(pi, options) {
             return undefined;
         });
     }
+    pi.on("before_agent_start", (event) => {
+        const base = event?.systemPrompt ?? "";
+        const systemPrompt = appendKeyGoal(base, meta.trueAgenticdocRoot, runState.owner_key);
+        if (systemPrompt !== base)
+            return { systemPrompt };
+    });
+    if (meta.type === "coding" || meta.type === "repair") {
+        pi.on("before_agent_start", (event) => {
+            const base = event?.systemPrompt ?? "";
+            if (base.includes(CODING_INVARIANT_GUARDRAIL_MARKER))
+                return undefined;
+            return { systemPrompt: base ? `${base}\n\n${CODING_INVARIANT_GUARDRAIL}` : CODING_INVARIANT_GUARDRAIL };
+        });
+    }
     // Read-scope interceptor (D-106): read/ls/find/grep share one containment
     // gate. ls/find/grep default to the cwd (= project root) when their path
     // is omitted — that implicit target goes through the same containment as
@@ -2914,13 +3219,47 @@ export async function workerModeActivate(pi, options) {
             }
             const inputPath = event.input?.path;
             const rawPath = typeof inputPath === "string" && inputPath !== "" ? inputPath : ".";
-            const verdict = checkReadScopeCall(projectRoot, readScopeConfig, readScopeState, event.toolName, rawPath);
-            if (verdict.allowed) {
-                readScopeState.allowedCalls++;
-                readScopeState.bytesRead += verdict.chargedBytes;
-                allowedReads++;
-                allowedReadTargets.add(normalizeForCompare(projectRoot, rawPath));
-                return undefined;
+            let lease;
+            const lock = sharedReadAllowance === undefined ? undefined : `${sharedReadAllowance}.lock`;
+            let verdict;
+            try {
+                if (sharedReadAllowance && lock) {
+                    lease = fs.openSync(lock, "wx");
+                    const raw = JSON.parse(fs.readFileSync(sharedReadAllowance, "utf8"));
+                    if (raw.run_id !== runState.run_id ||
+                        raw.scope_sha256 !== readAllowanceScope ||
+                        !Number.isSafeInteger(raw.calls) ||
+                        raw.calls < readScopeState.allowedCalls ||
+                        !Number.isSafeInteger(raw.bytes) ||
+                        raw.bytes < readScopeState.bytesRead)
+                        return { block: true, reason: "The original Worker read allowance is not current." };
+                    readScopeState.allowedCalls = raw.calls;
+                    readScopeState.bytesRead = raw.bytes;
+                }
+                verdict = checkReadScopeCall(projectRoot, readScopeConfig, readScopeState, event.toolName, rawPath);
+                if (verdict.allowed) {
+                    readScopeState.allowedCalls++;
+                    readScopeState.bytesRead += verdict.chargedBytes;
+                    if (sharedReadAllowance)
+                        persistReadAllowance(sharedReadAllowance);
+                    allowedReads++;
+                    allowedReadTargets.add(normalizeForCompare(projectRoot, rawPath));
+                    return undefined;
+                }
+            }
+            catch {
+                return { block: true, reason: "The original Worker read allowance could not be charged." };
+            }
+            finally {
+                if (lease !== undefined && lock) {
+                    fs.closeSync(lease);
+                    try {
+                        fs.unlinkSync(lock);
+                    }
+                    catch {
+                        // A failed lock release leaves later operations blocked.
+                    }
+                }
             }
             const rejection = {
                 tool: event.toolName,
@@ -2967,6 +3306,8 @@ export async function workerModeActivate(pi, options) {
             writeFace: declaredWriteFace,
             writeFaceRejected: declaredWriteFaceRejected || undefined,
             writeRoots: meta.writeRoots,
+            readOnlyWriteRoots: meta.readOnlyWriteRoots,
+            readOnlyArtifactRoots: meta.readOnlyArtifactRoots,
         }
         : undefined;
     // D-115 rule 3: two carriers present ⇒ the runtime allow face is their
@@ -3089,6 +3430,26 @@ export async function workerModeActivate(pi, options) {
     let lastToolAt;
     /** Last source that refreshed `lastActivityAt` (VC-004 evidence field). */
     let lastActivitySource = "session_start";
+    let progressActivityWrittenAt = 0;
+    function saveProgressActivity() {
+        try {
+            recordRunProgress(taskDir, runState.run_id, {
+                activity: {
+                    at: new Date(lastActivityAt).toISOString(),
+                    source: lastActivitySource,
+                    tools: [...inFlightTools.values()].slice(0, 20).map((tool) => ({
+                        name: tool.name,
+                        started_at: new Date(tool.startedAt).toISOString(),
+                        last_activity_at: new Date(tool.lastActivityAt).toISOString(),
+                    })),
+                },
+            });
+            progressActivityWrittenAt = Date.now();
+        }
+        catch {
+            // Progress observation is best effort. The existing watchdog remains authoritative.
+        }
+    }
     const touch = (source) => {
         lastActivityAt = Date.now();
         lastActivitySource = source;
@@ -3127,10 +3488,13 @@ export async function workerModeActivate(pi, options) {
         if (tool)
             tool.lastActivityAt = Date.now();
         touch("tool_update");
+        if (lastActivityAt - progressActivityWrittenAt >= 1_000)
+            saveProgressActivity();
     });
     pi.on("tool_execution_end", (event) => {
         inFlightTools.delete(event.toolCallId);
         touch("tool_end");
+        saveProgressActivity();
     });
     // Track tool calls for trace.log (AC-012) + structured [TOOL]/[TOOL_ERR]
     // progress lines: what the worker is operating on, and where it failed.
@@ -3162,6 +3526,7 @@ export async function workerModeActivate(pi, options) {
             lastActivityAt: toolStartedAt,
         });
         touch("tool_start");
+        saveProgressActivity();
         lastToolAt = Date.now();
         const target = toolTarget(event.args);
         if (READ_TOOLS.has(event.toolName)) {
@@ -3255,6 +3620,7 @@ export async function workerModeActivate(pi, options) {
     // Shared terminal bookkeeping: trace [END] with exact runtime + a status
     // line into worker.log (synchronous — survives an immediate process.exit).
     function recordEnd(exitCode) {
+        saveProgressActivity();
         // Single exit-code → status mapping (markOutcome), reused here so the trace
         // line, the persisted record and the marker can never disagree (AC-006).
         const status = markOutcome(exitCode);
@@ -3286,7 +3652,7 @@ export async function workerModeActivate(pi, options) {
     //   machine evidence + steer the agent to self-assess; refresh every 10m.
     // - deadline steer: near budget end, steer the agent to wrap up and produce
     //   its final reply (→ output.md) instead of dying mid-finalization.
-    const budgetMs = resolveBudgetMs(meta.timeoutMin, process.env.PI_WORKER_TIMEOUT_MS);
+    const budgetMs = Math.max(0, (liveDeadline?.initial ?? initialDeadline) - startedAt);
     const idleMs = resolveIdleMs(process.env.PI_WORKER_IDLE_MS);
     // T-04: the in-flight branch judges the tool-idle clock against this bound
     // (>= the raw idle threshold) so a silent long command is not a hang, while a
@@ -3300,6 +3666,63 @@ export async function workerModeActivate(pi, options) {
     let steerTimer;
     let idleTimer;
     let wallTimer;
+    let liveTimer;
+    let scheduledDeadline;
+    const liveAbort = new AbortController();
+    const chargedTools = new Set();
+    function liveView() {
+        if (!liveDeadline)
+            return;
+        const current = readRunState(taskDir);
+        if (!current || !isOwnedRunningRun(current) || !current.live_deadline) {
+            return { deadline: liveDeadline.initial, stop: "authority-revoked" };
+        }
+        return readWorkerDeadline(meta.trueAgenticdocRoot, taskDir, current, Date.now(), options?.liveDeadlineHome);
+    }
+    function effectiveDeadline() {
+        return liveView()?.deadline ?? initialDeadline;
+    }
+    function enforceLiveStop(includeBudget) {
+        if (taskDone)
+            return runState.stop_kind;
+        const view = liveView();
+        const stop = view?.stop ?? (Date.now() >= (view?.deadline ?? initialDeadline) ? "worker-deadline" : undefined);
+        if (!stop || (stop === "budget-exhausted" && !includeBudget))
+            return;
+        if (stop === "worker-deadline") {
+            const seconds = Math.round(((view?.deadline ?? initialDeadline) - startedAt) / 1000);
+            const sinceAct = Math.round((Date.now() - lastActivityAt) / 1000);
+            timeoutExit("wall", `budget ${seconds}s exceeded (last activity ${sinceAct}s ago)`);
+        }
+        else {
+            taskDone = true;
+            runState.stop_kind = stop;
+            if (stop === "parent-cancel" || stop === "user-stop")
+                runState.aborted = true;
+            liveAbort.abort(stop);
+            clearWatchdogTimers();
+            clearInterval(heartbeat);
+            writeOutputGuarded({
+                taskKey: meta.taskKey,
+                agenticdocRoot: meta.agenticdocRoot,
+                exitCode: 1,
+                summary: `Worker stopped (${stop}).`,
+                exitReason: stop,
+            });
+            recordEnd(1);
+            outputWritten = true;
+            killTrackedDetachedChildren();
+            process.exit(1);
+        }
+        return stop;
+    }
+    function persistUsage() {
+        const current = readRunState(taskDir);
+        if (!current || !isOwnedRunningRun(current) || current.aborted || !liveDeadline)
+            return false;
+        current.live_deadline = liveDeadline;
+        return writeRunState(taskDir, current).ok;
+    }
     function clearWatchdogTimers() {
         if (idleTimer)
             clearInterval(idleTimer);
@@ -3309,6 +3732,8 @@ export async function workerModeActivate(pi, options) {
             clearTimeout(checkpointTimer);
         if (steerTimer)
             clearTimeout(steerTimer);
+        if (liveTimer)
+            clearInterval(liveTimer);
     }
     /** Freshest in-flight tool (max lastActivityAt), or undefined when none. */
     function freshestInFlightTool() {
@@ -3321,6 +3746,9 @@ export async function workerModeActivate(pi, options) {
     }
     function timeoutExit(kind, detail, modelExhausted = false) {
         taskDone = true;
+        if (kind === "wall")
+            runState.stop_kind = "worker-deadline";
+        liveAbort.abort(runState.stop_kind);
         clearWatchdogTimers();
         clearInterval(heartbeat);
         appendTimeout(meta.taskKey, meta.agenticdocRoot, kind, detail);
@@ -3456,13 +3884,14 @@ export async function workerModeActivate(pi, options) {
         // processing" — followUp queues the steer as its own turn after the current
         // one, so in-flight work is never disrupted (smoke-validated 2026-09-09).
         // Both role branches keep followUp; only the wording differs (VC-004).
+        const goalAnchor = formatKeyGoalReanchor(meta.trueAgenticdocRoot, runState.owner_key);
         pi.sendUserMessage(checkpointSteerText({
             elapsedMs,
-            budgetMs,
+            budgetMs: effectiveDeadline() - startedAt,
             progressPath: path.join(taskDir, "progress.md"),
             hasWriteTools: hasWriteTool,
             narrowTool: WORKER_FILE_TOOL,
-        }), { deliverAs: "followUp" });
+        }) + (goalAnchor ? `\n\n${goalAnchor}` : ""), { deliverAs: "followUp" });
     }
     function scheduleCheckpoint(delayMs) {
         checkpointTimer = setTimeout(() => {
@@ -3474,14 +3903,32 @@ export async function workerModeActivate(pi, options) {
         checkpointTimer.unref();
     }
     scheduleCheckpoint(riskAnchorMs);
-    steerTimer = setTimeout(() => {
-        if (taskDone)
+    function scheduleDeadlineTimers() {
+        const deadline = effectiveDeadline();
+        if (taskDone || deadline === scheduledDeadline)
             return;
-        // deliverAs "steer": urgent — inject into the CURRENT turn so the model
-        // sees the wrap-up directive at its next opportunity, mid-turn.
-        pi.sendUserMessage(`[mw deadline] 预算还剩约 ${formatHeartbeatAge(budgetMs - steerAtMs(budgetMs))}。立即停止开始新工作：完成当前最小步骤后收尾，最终回复中列出已完成/未完成/后续建议（会被存为 output.md 摘要）。最终回复第一行必须是单行结论（状态 + 关键产出/卡点）。`, { deliverAs: "steer" });
-    }, steerAtMs(budgetMs));
-    steerTimer.unref();
+        scheduledDeadline = deadline;
+        if (wallTimer)
+            clearTimeout(wallTimer);
+        if (steerTimer)
+            clearTimeout(steerTimer);
+        const steerAt = startedAt + steerAtMs(deadline - startedAt);
+        steerTimer = setTimeout(() => {
+            if (taskDone || enforceLiveStop(false))
+                return;
+            if (effectiveDeadline() !== deadline)
+                return scheduleDeadlineTimers();
+            pi.sendUserMessage(`[mw deadline] 预算还剩约 ${formatHeartbeatAge(deadline - Date.now())}。立即停止开始新工作：完成当前最小步骤后收尾，最终回复中列出已完成/未完成/后续建议（会被存为 output.md 摘要）。最终回复第一行必须是单行结论（状态 + 关键产出/卡点）。`, { deliverAs: "steer" });
+        }, Math.max(0, steerAt - Date.now()));
+        steerTimer.unref();
+        wallTimer = setTimeout(() => {
+            if (!taskDone && !enforceLiveStop(false)) {
+                scheduledDeadline = undefined;
+                scheduleDeadlineTimers();
+            }
+        }, Math.max(0, Math.min(2_147_483_647, deadline - Date.now())));
+        wallTimer.unref();
+    }
     idleTimer = setInterval(() => {
         if (taskDone)
             return;
@@ -3544,13 +3991,6 @@ export async function workerModeActivate(pi, options) {
         timeoutExit("idle", `no activity for ${Math.round(idleForMs / 1000)}s (last delta ${d}s ago, last tool ${t}s ago)`, modelExhausted);
     }, 30_000);
     idleTimer.unref();
-    wallTimer = setTimeout(() => {
-        if (taskDone)
-            return;
-        const sinceAct = Math.round((Date.now() - lastActivityAt) / 1000);
-        timeoutExit("wall", `budget ${Math.round(budgetMs / 1000)}s exceeded (last activity ${sinceAct}s ago)`);
-    }, budgetMs);
-    wallTimer.unref();
     // Phase state machine: track how many phases have been dispatched and completed.
     // - initialSettled: true once the first agent_settled fires (after pi -p <task_content>)
     // - nextPhaseIdx: index of the next phase prompt to send (or phases.length when all sent)
@@ -3570,13 +4010,26 @@ export async function workerModeActivate(pi, options) {
     // is read at tick time; unref'd so it never holds the event loop, cleared on
     // every exit path below.
     const heartbeat = setInterval(() => {
+        saveProgressActivity();
         appendHeartbeat(meta.taskKey, meta.agenticdocRoot, phases && phases.length > 0 ? `${completedPhaseIdx}/${phases.length}` : "-");
         // Same tick refreshes the product-carried liveness stamp: a reader that
         // has only run.json can still tell a live run from a dead one (D-022).
+        const fresh = readRunState(taskDir);
+        if (!fresh || !isOwnedRunningRun(fresh))
+            return;
         runState.last_heartbeat_at = new Date().toISOString();
-        writeRunState(taskDir, runState);
+        fresh.last_heartbeat_at = runState.last_heartbeat_at;
+        writeRunState(taskDir, fresh);
     }, HEARTBEAT_INTERVAL_MS);
     heartbeat.unref();
+    scheduleDeadlineTimers();
+    if (liveDeadline) {
+        liveTimer = setInterval(() => {
+            if (!enforceLiveStop(false))
+                scheduleDeadlineTimers();
+        }, 1_000);
+        liveTimer.unref();
+    }
     function buildSummary() {
         const base = lastAssistantText || "Task completed.";
         const tools = toolsUsed.size > 0 ? ` Tools used: ${[...toolsUsed].sort().join(", ")} (${toolCallCount} calls).` : "";
@@ -3587,10 +4040,10 @@ export async function workerModeActivate(pi, options) {
      * need worker-only inputs; used by the pre-settle self-check, which must name
      * the un-settled claims BEFORE the terminal write exists. `[]` for a
      * claims-free book (zero branches). */
-    function claimGapsHere(summary) {
+    function claimGapsHere(productText) {
         if (meta.claims === undefined)
             return [];
-        const table = parseVerdictTable(agentProductText(taskDir, summary));
+        const table = parseVerdictTable(productText);
         return [
             ...claimCoverage(meta.claims, table, { projectDir: process.cwd() }),
             ...claimSettlementGaps({
@@ -3620,8 +4073,23 @@ export async function workerModeActivate(pi, options) {
      * performs when no type is passed). */
     const judgedTypeReading = readTaskType(taskContent);
     const judgedType = judgedTypeReading.source === "header" ? judgedTypeReading.type : undefined;
+    function chooseTraceReport(evidence, summary) {
+        const report = evidence?.traceReport;
+        if (report === undefined || evidence?.channel === "trace")
+            return report;
+        const missing = currentRecoveryMissing({
+            taskKey: meta.taskKey,
+            agenticdocRoot: meta.agenticdocRoot,
+            summary,
+            type: judgedType,
+        });
+        // Preserve a complete local report or one that only needs framework backfill.
+        if (missing.length === 0 || (missing.every(isMechanicalSection) && judgedProductFile(taskDir) !== undefined))
+            return undefined;
+        return report;
+    }
     /** Is the AC-003 recovery contract applied to this run at all? A writeless
-     * role's reply IS its deliverable, so it is always judged; a write role is
+     * role is always judged; a write role is
      * judged once it produced a report product (`report.md` or
      * `report-<slug>.md`, AC-015) — otherwise the AC-006/C5 exemption stands (a
      * coding run's deliverable is the repository, and its terse settle summary is
@@ -3632,6 +4100,125 @@ export async function workerModeActivate(pi, options) {
     // The registered decision tool owns identity, preparation and the consumed receipt.
     // The worker records an action only after it happens inside this run.
     let blockedDecision;
+    let pendingLocalAsk;
+    let localReachability;
+    const consumedLocalRefs = new Set();
+    // A stop/gap ends this continuation for the rest of the run, including
+    // repeated tool calls or a later turn. Never clear its only guard state.
+    let localContinuationBlock;
+    let localInvestigationUsed = false;
+    function currentOwnerClaim() {
+        try {
+            const rows = new IndexStore(meta.trueAgenticdocRoot)
+                .readAuthorityRows()
+                .filter((row) => normalizeKey(row.key) === normalizeKey(runState.owner_key));
+            return rows.length === 1 && rows[0]?.status === "active" ? rows[0].claimId : undefined;
+        }
+        catch {
+            return undefined;
+        }
+    }
+    /** Re-read the submit source before execution, before accepting even an error
+     * result, and at settle. A gap is NOT parent-cancel, but is never a grant.
+     * Use the frozen scope mapper: a service timeout does not end a worker. */
+    async function localContinuationFailure() {
+        if (localContinuationBlock)
+            return localContinuationBlock;
+        const active = localReachability;
+        const localRef = runState.local_reachability?.local_ref;
+        if (!active || !localRef)
+            return "Local continuation authority gap: local selection binding";
+        try {
+            const input = {
+                agenticdocRoot: meta.trueAgenticdocRoot,
+                key: runState.owner_key,
+                taskKey: meta.taskKey,
+                runId: runState.run_id,
+                localRef,
+                claimId: active.claimId,
+                bindingVersion: active.bindingVersion,
+            };
+            const remaining = effectiveDeadline() - Date.now();
+            if (remaining <= 0) {
+                runState.stop_kind = "worker-deadline";
+                return "Original worker budget expired before continuation fact read (worker-deadline)";
+            }
+            let rejectStop;
+            let facts;
+            try {
+                facts = await Promise.race([
+                    (options?.readLocalContinuationFacts ?? readRuntimeStopFacts)(input),
+                    new Promise((_resolve, reject) => {
+                        rejectStop = () => reject(new Error("Worker execution stopped during host read"));
+                        if (liveAbort.signal.aborted)
+                            rejectStop();
+                        else
+                            liveAbort.signal.addEventListener("abort", rejectStop, { once: true });
+                    }),
+                ]);
+            }
+            finally {
+                if (rejectStop)
+                    liveAbort.signal.removeEventListener("abort", rejectStop);
+            }
+            if (Date.now() >= effectiveDeadline()) {
+                runState.stop_kind = "worker-deadline";
+                return "Original worker budget expired during continuation fact read (worker-deadline)";
+            }
+            if (!Array.isArray(facts.stop_signals) ||
+                !Array.isArray(facts.gaps) ||
+                !facts.gaps.every((gap) => typeof gap === "string" && gap.trim()))
+                return "Local continuation authority/budget gap: malformed trusted facts";
+            for (const signal of facts.stop_signals) {
+                const scope = stopScopeForSignal(signal.kind);
+                if (scope === undefined || typeof signal.signal_ref !== "string" || !signal.signal_ref.trim())
+                    return "Local continuation authority/budget gap: malformed trusted stop signal";
+                if (signal.kind === "parent-cancel" || signal.kind === "user-stop")
+                    runState.aborted = true;
+                if (signal.kind === "worker-deadline")
+                    runState.stop_kind = signal.kind;
+                if (scope === "user-global" || scope === "pm-or-key" || scope === "matter" || scope === "worker-run")
+                    return `Host stop in force (${signal.kind}:${signal.signal_ref}; scope=${scope})`;
+            }
+            if (facts.gaps.length > 0)
+                return `Local continuation authority/budget gap: ${facts.gaps.join(", ")}`;
+            if (!options?.readLocalContinuationFacts) {
+                // A valid replacement card + replacement envelope is still NOT the
+                // authorization that committed this selection. Compare the host's
+                // original binding, using A's same parser rather than a local SHA rule.
+                const authority = readRuntimeAuthority({ ...input, source: "worker-local", clockMs: Date.now() });
+                if (!authority.ok)
+                    return `Local continuation authority/budget gap: ${authority.gaps.join(", ")}`;
+                if (authority.value.bindingVersion !== active.bindingVersion || authority.value.claimId !== active.claimId)
+                    return "Local continuation authority/budget gap: original host binding drift";
+                return "Local continuation authority/budget gap: live host continuation source is not wired";
+            }
+        }
+        catch {
+            if (runState.stop_kind === "worker-deadline" || Date.now() >= effectiveDeadline()) {
+                runState.stop_kind = "worker-deadline";
+                return "Original worker budget expired during continuation fact read (worker-deadline)";
+            }
+            return "Local continuation authority/budget gap: trusted fact reader unavailable";
+        }
+        // Recheck AFTER an asynchronous host read too: a newer run/terminal state
+        // cannot be overwritten or counted as activity by this old closure.
+        if (!localBindingCurrent(active.claimId)) {
+            if (!runState.stop_kind && Date.now() >= effectiveDeadline())
+                runState.stop_kind = "worker-deadline";
+            return "Original worker budget expired, binding changed or request cancelled";
+        }
+        return undefined;
+    }
+    function localBindingCurrent(claimId) {
+        const current = readRunState(taskDir);
+        return (!taskDone &&
+            !lastAssistantAborted &&
+            Date.now() < effectiveDeadline() &&
+            current !== undefined &&
+            isOwnedRunningRun(current) &&
+            currentOwnerClaim() === claimId);
+    }
     let reachability;
     async function receiptFor(action, verb, result) {
         const persisted = readRunState(taskDir);
@@ -3652,12 +4239,12 @@ export async function workerModeActivate(pi, options) {
             },
         };
         const withinBudget = (request) => {
-            const remaining = startedAt + budgetMs - Date.now();
+            const remaining = effectiveDeadline() - Date.now();
             if (remaining <= 0)
                 return Promise.resolve({ status: null, stdout: "", stderr: "", timedOut: true });
             return (options?.reachabilityLifecycleRunner ?? runLifecycleMw)({
                 ...request,
-                timeoutMs: Math.min(request.timeoutMs, remaining),
+                timeoutMs: Math.min(request.timeoutMs, liveDeadline ? liveDeadline.ceiling - Date.now() : remaining),
             });
         };
         const executed = await writeDecisionLifecycle(controlRoot, { ...envelope, stage: "executed", event_id: `executed-${action.meta.logical_id}`, action: verb, result }, withinBudget);
@@ -3676,6 +4263,22 @@ export async function workerModeActivate(pi, options) {
     function finishUnreachable(id, choice, material, reason) {
         if (taskDone)
             return false;
+        const current = readRunState(taskDir);
+        if (!current || !isOwnedRunningRun(current)) {
+            taskDone = true;
+            clearWatchdogTimers();
+            clearInterval(heartbeat);
+            // This closure no longer owns a running record. Preserve disk status,
+            // exit, budget origin and products, including unknown stop statuses.
+            // Disable the crash writer too; it must not overwrite the newer run.
+            outputWritten = true;
+            process.exitCode = 1;
+            appendTrace(meta.taskKey, meta.agenticdocRoot, `[REACHABILITY] no terminal overwrite: ${reason}`);
+            return false;
+        }
+        Object.assign(runState, current);
+        if (localContinuationBlock && runState.local_reachability)
+            runState.local_reachability.activity = false;
         taskDone = true;
         clearWatchdogTimers();
         clearInterval(heartbeat);
@@ -3726,8 +4329,23 @@ export async function workerModeActivate(pi, options) {
             persisted.reachability?.decision_id === id);
     }
     pi.on("tool_result", async (event, ctx) => {
-        if (taskDone)
+        if (taskDone || enforceLiveStop(false))
             return;
+        if (localReachability) {
+            const reason = await localContinuationFailure();
+            if (reason !== undefined) {
+                localContinuationBlock = reason;
+                finishUnreachable(null, null, localReachability.material, reason);
+                ctx.abort();
+                ctx.shutdown();
+                return {
+                    content: [
+                        ...event.content,
+                        { type: "text", text: `${reason}; this result was not recorded as local activity.` },
+                    ],
+                };
+            }
+        }
         if (event.isError) {
             if (event.toolName === ASK_DECISION_TOOL && event.input.dp === "dp-w-check-task") {
                 blockedDecision = {
@@ -3737,12 +4355,196 @@ export async function workerModeActivate(pi, options) {
             }
             return;
         }
+        if (nativeReviewPipe && event.toolName === WORKER_FILE_TOOL && event.input.file === "report.md") {
+            authoredReviewReport =
+                event.input.mode === "write" && typeof event.input.content === "string"
+                    ? Buffer.from(event.input.content)
+                    : undefined;
+        }
+        if (event.toolName === SUBMIT_DECISION_HANDOFF_TOOL) {
+            const handle = options?.submitHandle?.();
+            // Only the real registered submit execution can populate this host map.
+            const committed = handle?.readCommittedSelection(event.toolCallId);
+            const pending = pendingLocalAsk;
+            if (!committed || !pending?.claimId || !blockedDecision || !localBindingCurrent(pending.claimId))
+                return;
+            const { record } = committed;
+            const binding = record.host_binding;
+            const input = pending.input;
+            const material = asPlainRecord(input.material);
+            const preparation = asPlainRecord(input.preparation);
+            if (!material || !preparation)
+                return;
+            const { prepared_at: _preparedAt, ...preparedFacts } = preparation;
+            const before = asPlainRecord(input.task_before);
+            const beforeFacts = before
+                ? Object.fromEntries(Object.entries(before).filter(([key]) => key !== "observed_at"))
+                : null;
+            const matter = decisionMatterRef({
+                version: decisionMatterVersion(),
+                owner: runState.owner_key,
+                role: initiatorRoleFromWorkerTask(taskPath),
+                key: runState.owner_key,
+                task_key: meta.taskKey,
+                run_id: runState.run_id,
+                claim_id: null,
+                dp: "dp-w-check-task",
+                question: input.question ?? null,
+                note: input.note ?? null,
+                material,
+                preparation: preparedFacts,
+                context: input.context ?? null,
+                task_before: beforeFacts,
+            });
+            const hash = (value) => createHash("sha256").update(canonicalStateJson(value)).digest("hex");
+            const expected = handle?.hostExpectedFor(committed.localRef);
+            if (record.source !== "worker-local" ||
+                record.kind !== "local-selection" ||
+                record.action_state !== "planned" ||
+                record.business_completed !== false ||
+                binding.role !== initiatorRoleFromWorkerTask(taskPath) ||
+                binding.key !== runState.owner_key ||
+                binding.owner !== pending.claimId ||
+                binding.claim_id !== pending.claimId ||
+                binding.task_key !== meta.taskKey ||
+                binding.run_id !== runState.run_id ||
+                committed.toolCallId !== event.toolCallId ||
+                committed.offerId !== event.input.offer_id ||
+                committed.choice !== event.input.choice ||
+                committed.basisId !== event.input.basis_id ||
+                record.local_ref !== committed.localRef ||
+                record.selected_action !== committed.choice ||
+                record.selected_basis_id !== committed.basisId ||
+                record.matter_version !== SUBMIT_MATTER_VERSION ||
+                record.matter_ref !== hash({ v: SUBMIT_MATTER_VERSION, m: matter }).slice(0, 32) ||
+                record.material_digest !== hash({ material, context: input.context ?? null }) ||
+                record.basis_digest !== hash({ basis_catalog: preparation.basis_catalog }) ||
+                !expected ||
+                expected.matter_ref !== record.matter_ref ||
+                expected.material_digest !== record.material_digest ||
+                expected.basis_digest !== record.basis_digest ||
+                !["continue", "investigate", "terminate"].includes(committed.choice) ||
+                consumedLocalRefs.has(committed.localRef))
+                return;
+            const choice = committed.choice;
+            const previous = localReachability;
+            if ((choice === "investigate" && localInvestigationUsed) ||
+                (previous?.choice === "investigate" && choice === "continue" && !previous.observed)) {
+                blockedDecision = {
+                    reason: "Local investigation permits one bounded read per run; continue requires its actual successful result, otherwise terminate with fresh facts.",
+                    material,
+                };
+                return;
+            }
+            const fresh = readRunState(taskDir);
+            if (!fresh || !isOwnedRunningRun(fresh))
+                return;
+            Object.assign(runState, fresh);
+            consumedLocalRefs.add(committed.localRef);
+            localReachability = {
+                choice,
+                material,
+                claimId: pending.claimId,
+                bindingVersion: binding.binding_version,
+                observed: false,
+            };
+            reachability = undefined;
+            blockedDecision = undefined;
+            runState.local_reachability = { source: "worker-local", local_ref: record.local_ref, choice, activity: false };
+            writeRunState(taskDir, runState);
+            if (choice === "terminate") {
+                finishUnreachable(null, null, material, "Worker-local selection: cannot finish within the original limits");
+                ctx.abort();
+                ctx.shutdown();
+                return;
+            }
+            if (choice === "continue")
+                return;
+            localInvestigationUsed = true;
+            const plan = asPlainRecord(material.investigation);
+            const active = localReachability;
+            const allowance = typeof plan?.budget === "string"
+                ? /^(\d+(?:\.\d+)?)\s*(milliseconds?|ms|seconds?|s|minutes?|m)\b/i.exec(plan.budget.trim())
+                : null;
+            const duration = allowance
+                ? Number(allowance[1]) *
+                    (/^(ms|millisecond)/i.test(allowance[2]) ? 1 : /^(s|second)/i.test(allowance[2]) ? 1000 : 60000)
+                : NaN;
+            if (previous?.choice === "investigate" ||
+                !plan ||
+                !["unknown", "evidence_source", "budget", "stop_condition"].every((name) => typeof plan[name] === "string" && String(plan[name]).trim()) ||
+                !Number.isFinite(duration) ||
+                duration <= 0 ||
+                duration > effectiveDeadline() - Date.now()) {
+                active.blocked =
+                    "Investigation requires one readable source, an explicit stop condition and a finite allowance within the original remaining budget.";
+            }
+            else {
+                try {
+                    const citation = investigationCitation(String(plan.evidence_source));
+                    const target = path.resolve(ctx.cwd, citation.file);
+                    const source = fs.realpathSync(target);
+                    fs.accessSync(source, fs.constants.R_OK);
+                    if (!fs.statSync(source).isFile() || !activeToolsForType(meta.type).includes("read"))
+                        throw new Error();
+                    if (readScopeConfig) {
+                        for (const candidate of [target, source])
+                            if (!checkReadScopeCall(process.cwd(), readScopeConfig, readScopeState, "read", candidate).allowed)
+                                throw new Error();
+                    }
+                    else if (![ctx.cwd, taskDir, process.cwd()].some((root) => isSameOrUnder(fs.realpathSync(root), source)))
+                        throw new Error();
+                    active.source = source;
+                    active.range = citation.range;
+                    active.readDeadline = Date.now() + duration;
+                }
+                catch {
+                    active.blocked = "Investigation source is unreadable or outside the original read scope.";
+                }
+            }
+            return {
+                content: [
+                    ...event.content,
+                    {
+                        type: "text",
+                        text: active.blocked ??
+                            "Read evidence_source once, then reassess dp-w-check-task with fresh facts; the original deadline still applies.",
+                    },
+                ],
+            };
+        }
+        if (event.toolName !== ASK_DECISION_TOOL && localReachability) {
+            const active = localReachability;
+            if (!localBindingCurrent(active.claimId) || !activeToolsForType(meta.type).includes(event.toolName))
+                return;
+            if (active.choice === "continue" ||
+                (active.choice === "investigate" &&
+                    active.readCallId === event.toolCallId &&
+                    Date.now() < (active.readDeadline ?? 0))) {
+                const fresh = readRunState(taskDir);
+                if (!fresh ||
+                    !isOwnedRunningRun(fresh) ||
+                    fresh.local_reachability?.local_ref !== runState.local_reachability?.local_ref)
+                    return;
+                if (fresh.local_reachability)
+                    fresh.local_reachability.activity = true;
+                if (!writeRunState(taskDir, fresh).ok)
+                    return;
+                active.observed = true;
+                runState.local_reachability = fresh.local_reachability;
+            }
+            return;
+        }
         const active = reachability;
         if (event.toolName !== ASK_DECISION_TOOL) {
             if (!active || !activeToolsForType(meta.type).includes(event.toolName))
                 return;
             if (active.choice === "investigate") {
-                if (active.observed || active.blocked || event.toolName !== "read" || typeof event.input.path !== "string")
+                if (active.observed ||
+                    active.blocked ||
+                    event.toolName !== "read" ||
+                    active.readCallId !== event.toolCallId ||
+                    typeof event.input.path !== "string")
                     return;
                 let actual;
                 try {
@@ -3751,7 +4553,7 @@ export async function workerModeActivate(pi, options) {
                 catch {
                     return;
                 }
-                if (actual !== active.source || Date.now() - startedAt >= budgetMs)
+                if (actual !== active.source || Date.now() >= effectiveDeadline())
                     return;
                 active.observed = true;
                 await receiptFor(active, "record", "Read the prepared evidence_source with the existing read tool.");
@@ -3793,6 +4595,7 @@ export async function workerModeActivate(pi, options) {
             return;
         }
         blockedDecision = undefined;
+        localReachability = undefined;
         const role = initiatorRoleFromWorkerTask(taskPath);
         if (role === "unknown" || role === "pm")
             return;
@@ -3821,16 +4624,19 @@ export async function workerModeActivate(pi, options) {
         }
         const plan = asPlainRecord(material.investigation);
         let source;
+        let range;
         let blocked;
         if (active?.choice === "investigate" && active.observed)
             blocked = "The bounded investigation ended; only a fresh continue or terminate conclusion can follow.";
         else if (!plan ||
             !["unknown", "evidence_source", "budget", "stop_condition"].every((field) => typeof plan[field] === "string" && String(plan[field]).trim()) ||
-            Date.now() - startedAt >= budgetMs)
+            Date.now() >= effectiveDeadline())
             blocked = "Investigation requires a viable evidence_source, remaining budget and stop condition.";
         else {
             try {
-                const target = path.resolve(ctx.cwd, String(plan.evidence_source));
+                const citation = investigationCitation(String(plan.evidence_source));
+                const target = path.resolve(ctx.cwd, citation.file);
+                range = citation.range;
                 source = fs.realpathSync(target);
                 if (!fs.statSync(source).isFile() || !activeToolsForType(meta.type).includes("read"))
                     throw new Error();
@@ -3846,7 +4652,7 @@ export async function workerModeActivate(pi, options) {
                 blocked = "Investigation evidence_source is unavailable or outside this worker's read authority.";
             }
         }
-        reachability = { ...decision, choice, material, source, blocked, observed: false };
+        reachability = { ...decision, choice, material, source, range, blocked, observed: false };
         return {
             content: [
                 ...event.content,
@@ -3863,7 +4669,7 @@ export async function workerModeActivate(pi, options) {
      * final assistant message to stdout (captured as worker.log), flush, and
      * exit with its own code. Exiting here was why worker.log stayed empty:
      * process.exit truncates the pending stdout flush. */
-    function finishSuccess() {
+    async function finishSuccess(checkedEvidence) {
         // AC-010②: a second settle in the same process is a no-op — without this the
         // append-only writer (output-writer.ts D-117) adds a second harness block,
         // a second `[END]` and (for an NC run) a second no-product alarm.
@@ -3882,17 +4688,16 @@ export async function workerModeActivate(pi, options) {
         // so the output.md marker, `## Questions`, run.json.status and `[END] exit=`
         // all carry the same verdict. Write roles are exempt: a coding run's
         // deliverable is the repository, not a file in its own task dir.
-        const evidence = isWritelessRole(meta.type)
-            ? hasDeliverableEvidence(taskDir, lastAssistantText)
-            : { delivered: true, channel: "none", detail: "write role" };
-        // AC-003/AC-004 terminal flip (T-07): the recovery contract and the change
-        // ledger are judged HERE, before the single write-out, and folded into the
-        // exit code — so the output.md marker, `## Questions`, run.json.status and
-        // `[END] exit=` all carry the same verdict. Migration: a task book without
-        // a header `type:` is never judged (P-07/P-09), and a trace with no
-        // `[WRITE_FILE]` event yields no ledger gap.
-        // Recovery scope: a writeless role's reply IS its deliverable, so it is
-        // always judged; a write role is judged once it produced a report product
+        const evidence = checkedEvidence ??
+            (isWritelessRole(meta.type)
+                ? hasDeliverableEvidence(taskDir, lastAssistantText, process.cwd())
+                : { delivered: true, channel: "none", detail: "write role" });
+        const summary = buildSummary();
+        const traceReport = chooseTraceReport(evidence, summary);
+        const externalReport = traceReport?.text;
+        // The recovery contract and claim coverage determine the terminal result.
+        // The change ledger is reported alongside it as an advisory diagnostic.
+        // A writeless role is always judged; a write role is judged once it produced a report
         // (`report.md` or `report-<slug>.md`, AC-015) — otherwise the AC-006/C5
         // exemption stands (a coding run's deliverable is the repository, and its
         // terse settle summary is not a report). The change ledger below is judged
@@ -3902,11 +4707,12 @@ export async function workerModeActivate(pi, options) {
         // judgement is about to read — BEFORE `readTerminalGaps`, so the judged text
         // and the landed product cannot diverge (invariant I1). Only the mechanical
         // whitelist is ever filled (R2); every failure class stays fail-closed.
-        if (judgeRecovery) {
+        // Mechanical backfill is limited to the worker's local product files.
+        if (judgeRecovery && externalReport === undefined) {
             const backfill = appendMechanicalContextSources({
                 taskKey: meta.taskKey,
                 agenticdocRoot: meta.agenticdocRoot,
-                summary: buildSummary(),
+                summary,
                 type: judgedType,
             });
             if (backfill.appended) {
@@ -3916,7 +4722,8 @@ export async function workerModeActivate(pi, options) {
         const gaps = readTerminalGaps({
             taskKey: meta.taskKey,
             agenticdocRoot: meta.agenticdocRoot,
-            summary: buildSummary(),
+            summary,
+            productText: externalReport,
             judgeRecovery,
             // T-04b/D-003: the card's claim set (from task.md) rides the SAME single
             // decision point as the recovery contract and the change ledger. Absent
@@ -3930,8 +4737,10 @@ export async function workerModeActivate(pi, options) {
         // computed here and folded into the SAME `gaps` object. No second decision
         // point and no reordering: the ONE terminal fold below (`delivered &&
         // gaps.ok`) stays the only place an exit code is decided, and
-        // `worker/output-*.ts` stay frozen (T-04a owns the per-claim criteria).
-        const claimsTable = meta.claims === undefined ? undefined : parseVerdictTable(agentProductText(taskDir, buildSummary()));
+        // `worker/output-*.ts` owns the per-claim criteria.
+        const claimsTable = meta.claims === undefined
+            ? undefined
+            : parseVerdictTable(externalReport ?? agentProductText(taskDir, summary));
         if (meta.claims !== undefined && claimsTable !== undefined && judgeRecovery) {
             const settlementGaps = claimSettlementGaps({
                 claims: meta.claims,
@@ -3952,12 +4761,6 @@ export async function workerModeActivate(pi, options) {
         // progress.md, and omits the section when nothing is left).
         const effort = `writes=${writesLabel()}`;
         const gapReason = gaps.missingSections.length > 0 ? `missing section(s): ${gaps.missingSections.join(", ")}` : "";
-        const ledgerReason = gaps.unrecordedFiles.length > 0 ? `unrecorded write(s): ${gaps.unrecordedFiles.join(", ")}` : "";
-        // T-12/F-04: zero write events with a declaration is unjudgeable, not a
-        // pass — name it so the settle reason and the exit code agree.
-        const unjudgeableReason = gaps.unjudgeableFiles.length > 0
-            ? `unjudgeable write(s) (trace has no [WRITE_FILE] event): ${gaps.unjudgeableFiles.join(", ")}`
-            : "";
         // T-04b: the claim half of the settle reason. `claimGaps` exists only when
         // the run carries a claim contract, so a claims-free book keeps this list —
         // and therefore `## Questions` / `## Exit Reason` — byte-identical.
@@ -3967,9 +4770,7 @@ export async function workerModeActivate(pi, options) {
             : (gaps.claimGaps?.length ?? 0) > 0
                 ? `unsettled claims: ${(gaps.claimGaps ?? []).join(", ")}`
                 : "";
-        const gapsReason = [gapReason, ledgerReason, unjudgeableReason, claimReason]
-            .filter((part) => part !== "")
-            .join("; ");
+        const gapsReason = [gapReason, claimReason].filter((part) => part !== "").join("; ");
         // The exact `## Questions` body this run would land. It is computed ONCE so
         // the dp3 hook and the original human path read the same string: every
         // degradation falls through with this value byte-identical (design Q4.1).
@@ -3985,12 +4786,17 @@ export async function workerModeActivate(pi, options) {
         taskDone = true;
         clearWatchdogTimers();
         clearInterval(heartbeat);
+        const deliverables = collectArtifacts(taskDir);
+        if (traceReport !== undefined)
+            deliverables.push(traceReport.ref);
+        else if (evidence.channel === "trace")
+            deliverables.push(evidence.detail);
         writeOutputGuarded({
             taskKey: meta.taskKey,
             agenticdocRoot: meta.agenticdocRoot,
             exitCode,
-            summary: buildSummary(),
-            changedFiles: collectArtifacts(taskDir),
+            summary,
+            changedFiles: deliverables,
             verificationSteps: "See task output for details.",
             exitReason: evidence.delivered
                 ? gaps.ok
@@ -4036,52 +4842,66 @@ export async function workerModeActivate(pi, options) {
         }
         recordEnd(exitCode);
         outputWritten = true;
+        if (exitCode === 0)
+            await deliverNativeReview();
     }
     /** T-05/I1 (AC-004): the pre-settle self-check. On the final settle attempt
      * the worker gets ONE structured gap (the missing section names, or nothing
      * when `ok`) and is asked to fill it in its own product; the run then settles
-     * again on its actual text. Only substantive gaps trigger the turn — a
-     * mechanical-only gap is handled by the I2 backfill inside `finishSuccess`, so
-     * burning an agent turn for it would be pure cost. One turn per process.
+     * again on its actual text. Mechanical-only gaps in local reports are
+     * handled by the I2 backfill inside `finishSuccess`. One turn per process.
      * T-13/D-015 (option C): the round is gated on DELIVERED, not on a product
      * file on disk — a writeless run whose reply IS its deliverable gets one
      * chance to fix a substantive gap; an undelivered (no-product) settle keeps
      * the immediate no-product verdict (AC-006/C5 alarm is never delayed). */
-    function settleOrSelfCheck() {
-        if (judgedType !== undefined && (isWritelessRole(meta.type) || hasReportProduct(taskDir))) {
+    async function settleOrSelfCheck() {
+        if (boundedPreparation) {
+            const revision = publishedPreparationRevision();
+            lastAssistantText = revision
+                ? [
+                    "## 结论",
+                    "已发布供原主体核验的决策材料。",
+                    "## 证据",
+                    `[VERIFY] prepare.json revision=${revision}`,
+                    "## 残留与未验证",
+                    "等待原主体吸收材料；尚未产生决策。",
+                    "## 上下文来源",
+                    "prepare.json 记录本次卡片、固定预算和来源版本。",
+                    "## 改动清单",
+                    "准备运行产物 prepare.json。",
+                ].join("\n\n")
+                : "";
+            await finishSuccess();
+            return;
+        }
+        const evidence = isWritelessRole(meta.type)
+            ? hasDeliverableEvidence(taskDir, lastAssistantText, process.cwd())
+            : undefined;
+        if (judgedType !== undefined && (evidence !== undefined || hasReportProduct(taskDir))) {
             const summary = buildSummary();
+            const externalReport = chooseTraceReport(evidence, summary)?.text;
             const missing = currentRecoveryMissing({
                 taskKey: meta.taskKey,
                 agenticdocRoot: meta.agenticdocRoot,
                 summary,
                 type: judgedType,
+                productText: externalReport,
             });
             // T-04b: claim gaps are a SEPARATE list with a separate render, but they
             // share this trigger and the one-shot `selfCheckSent` state (design §3.3:
             // no second boolean — the I1 invariant is "one self-check turn per
             // process", not "one per criterion family").
-            const claimGaps = claimGapsHere(summary);
+            const claimGaps = claimGapsHere(externalReport ?? agentProductText(taskDir, summary));
             const claimIds = claimGapIds(claimGaps);
             // Parseable machine record of the gap the worker is about to receive
             // (AC-004): `[FLOW] <ts> recovery-gap missing=<a|b> selfcheck=<...>`.
             // The claim half is appended only when the run has an unsettled claim, so
             // a claims-free book keeps the line byte-identical.
             appendTrace(meta.taskKey, meta.agenticdocRoot, `recovery-gap missing=${missing.length > 0 ? missing.join("|") : "-"} selfcheck=${selfCheckSent ? "sent" : "pending"}${claimGaps.length > 0 ? ` claims=${claimIds.length > 0 ? claimIds.join("|") : "-"}` : ""}`);
-            const substantive = missing.filter((name) => !isMechanicalSection(name));
-            // T-13/D-015 (option C): the follow-up turn exists so the agent can fix
-            // the product the judgement will read. The gate is the SAME predicate
-            // finishSuccess uses for the deliverable verdict — for a writeless role
-            // that is `hasDeliverableEvidence(taskDir, lastAssistantText).delivered`
-            // (its reply IS its deliverable), for a write role the outer
-            // judgeRecoveryHere()/hasReportProduct guard already proves a product
-            // exists, so it is delivered by construction. A run that settled with
-            // no deliverable takes the AC-006/C5 no-product verdict instead —
-            // granting an extra turn would turn the no-product signal into an open
-            // loop. The parseable trace row above is still written for every judged
-            // settle.
-            const isDelivered = isWritelessRole(meta.type)
-                ? hasDeliverableEvidence(taskDir, lastAssistantText).delivered
-                : true;
+            const substantive = externalReport === undefined ? missing.filter((name) => !isMechanicalSection(name)) : missing;
+            // The follow-up can fix the product the terminal writer will judge.
+            // For write roles, the outer guard already found a report.
+            const isDelivered = evidence?.delivered ?? true;
             if (!selfCheckSent && (substantive.length > 0 || claimGaps.length > 0) && isDelivered) {
                 selfCheckSent = true;
                 const recoveryText = substantive.length > 0
@@ -4103,7 +4923,23 @@ export async function workerModeActivate(pi, options) {
                 return;
             }
         }
-        finishSuccess();
+        await finishSuccess(evidence);
+    }
+    function publishedPreparationRevision() {
+        try {
+            const state = asPlainRecord(JSON.parse(fs.readFileSync(path.join(taskDir, "prepare.json"), "utf8")));
+            const binding = asPlainRecord(state?.binding);
+            const revision = state?.revision;
+            if (binding?.run_id === runState.run_id &&
+                (state?.phase === "published" || state?.phase === "absorbed") &&
+                typeof revision === "string" &&
+                /^[0-9a-f]{64}$/.test(revision))
+                return revision;
+        }
+        catch {
+            // An incomplete or unreadable artifact cannot settle the run.
+        }
+        return undefined;
     }
     /** AC-004 chain: every model the launcher moved through plus the current one.
      * Each worker process contributes exactly one error run (the process is the
@@ -4205,7 +5041,42 @@ export async function workerModeActivate(pi, options) {
         clearInterval(heartbeat);
         killTrackedDetachedChildren();
     });
-    pi.on("agent_settled", (_event, ctx) => {
+    pi.on("tool_call", (event) => {
+        const stop = enforceLiveStop(true);
+        if (stop || (liveDeadline && taskDone))
+            return { block: true, reason: stop ?? "Worker run has ended" };
+        if (!liveDeadline)
+            return;
+        if (chargedTools.has(event.toolCallId))
+            return { block: true, reason: "Duplicate worker tool call" };
+        const view = liveView();
+        if (view && "budget" in view && view.budget && chargedTools.size >= view.budget.noProgress) {
+            return { block: true, reason: "No-progress allowance is reserved by in-flight calls" };
+        }
+        liveDeadline.usage.steps++;
+        liveDeadline.usage.cost++;
+        if (!persistUsage())
+            return { block: true, reason: "Worker budget accounting is unavailable" };
+        chargedTools.add(event.toolCallId);
+    });
+    pi.on("tool_execution_end", (event) => {
+        if (!liveDeadline || !chargedTools.delete(event.toolCallId) || taskDone || enforceLiveStop(false))
+            return;
+        const evidence = deadlineEvidence(taskDir, runState.run_id, Date.now())?.version;
+        liveDeadline.usage.evidenceVersions ??= [];
+        const seen = liveDeadline.usage.evidenceVersions;
+        if (evidence && !seen.includes(evidence)) {
+            seen.push(evidence);
+            liveDeadline.usage.noProgress = 0;
+        }
+        else {
+            liveDeadline.usage.noProgress++;
+        }
+        persistUsage();
+    });
+    pi.on("agent_settled", async (_event, ctx) => {
+        if (liveDeadline && !taskDone && enforceLiveStop(false))
+            return;
         try {
             // AC-010②: this handler is the settle entry point; once finishSuccess has
             // run (taskDone), later settles must not re-write phase files, re-emit
@@ -4251,6 +5122,22 @@ export async function workerModeActivate(pi, options) {
                 finishUnreachable(null, null, blockedDecision.material, blockedDecision.reason);
                 return;
             }
+            if (localReachability) {
+                const reason = await localContinuationFailure();
+                if (reason !== undefined) {
+                    localContinuationBlock = reason;
+                    finishUnreachable(null, null, localReachability.material, reason);
+                    return;
+                }
+            }
+            if (localReachability &&
+                (localReachability.choice !== "continue" ||
+                    !localReachability.observed ||
+                    !localBindingCurrent(localReachability.claimId))) {
+                finishUnreachable(null, null, localReachability.material, localReachability.blocked ??
+                    "Worker-local choice did not converge through authorized activity and a fresh conclusion within the original budget");
+                return;
+            }
             if (reachability?.choice === "investigate") {
                 finishUnreachable(reachability.id, "investigate", reachability.material, reachability.blocked ?? "Bounded investigation ended without a valid follow-up conclusion");
                 return;
@@ -4266,7 +5153,7 @@ export async function workerModeActivate(pi, options) {
                     return;
                 }
                 // No phases — self-check, then write output and let pi exit naturally
-                settleOrSelfCheck();
+                await settleOrSelfCheck();
                 return;
             }
             // A phase just completed: write its output file and goal-check trace. The
@@ -4291,7 +5178,7 @@ export async function workerModeActivate(pi, options) {
                 phaseMachineComplete = true;
             }
             // All phases done (or no phases after initial settle)
-            settleOrSelfCheck();
+            await settleOrSelfCheck();
         }
         catch (err) {
             taskDone = true;
@@ -5198,4 +6085,12 @@ export function formatDp3TraceLine(input) {
         ` mode=${input.mode} escalated_reason=${reason} decision_id=${input.decisionId}` +
         ` nc_raw=${input.ncRaw} nc_human=${input.ncHuman}`);
 }
+/** Marker opening the persistent coding/repair anti-ornament guardrail. Project-specific
+ * lifecycle lessons live in the project's AGENTS.md, not in this generic worker prompt. */
+export const CODING_INVARIANT_GUARDRAIL_MARKER = "[mw coding worker] 反粉饰护栏";
+/** Static suffix injected for code-authoring worker roles (`coding`, `repair`). */
+export const CODING_INVARIANT_GUARDRAIL = [
+    CODING_INVARIANT_GUARDRAIL_MARKER,
+    "非 task.md 或 spec_goal 明确要求的交付物，禁止自写证据一致性或哈希对账脚本；预算用于业务实现与正反例验证，直接运行验收命令。",
+].join("\n");
 //# sourceMappingURL=worker-mode.js.map

@@ -35,7 +35,7 @@ export interface DecideRegistryPreparation {
     basisSource: string;
     /** This layer is never derived from or merged into the business material. */
     independentOf: string;
-    /** The one basis field the model allowlist allows besides the material. */
+    /** Local catalog path used to render paired choices. */
     basisStateField: string;
     /** Core evidence: never carried by the trimmable `context` block. */
     contextTrimmable: false;

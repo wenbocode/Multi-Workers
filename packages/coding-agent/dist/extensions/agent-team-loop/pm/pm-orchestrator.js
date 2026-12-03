@@ -8,6 +8,7 @@ import { stopMonitor } from "../autopilot/monitor.js";
 import { gatesDir, parseGateFile, readConfig, readGateReminders } from "../autopilot/status-model.js";
 import { registerRagTools } from "../rag/tools.js";
 import { AckStore } from "../shared/ack-store.js";
+import { inspectPlanGate } from "../shared/agentic-scripts.js";
 import { claimedPmKey, preparationProblems, validateDecisionMaterial } from "../shared/decide-policy.js";
 import { DECIDE_REGISTRY } from "../shared/decide-registry.generated.js";
 import { ENVELOPE_SECTION_LABELS, ENVELOPE_SECTIONS, inspectEnvelope, isKnownDispatchType, typeExtrasMissing, } from "../shared/dispatch-card.js";
@@ -15,24 +16,34 @@ import { registerMainWindowModel } from "../shared/dispatch-models.js";
 import { acquireLock } from "../shared/file-lock.js";
 import { formatHeartbeatAge, readTaskProgress } from "../shared/heartbeat.js";
 import { conductorClaimState, IndexStore, keyHasOwnerTraces, keyStateDocPaths, ownerEvidenceCurrent, } from "../shared/index-store.js";
+import { appendKeyGoal, formatKeyGoalReanchor } from "../shared/key-goal.js";
+import { LocalSelectionStore } from "../shared/local-selection-store.js";
 import { findMwPy, getMwStatus, initMw, PYTHON_EXE, serveStaleness, startMw, waitForMwStart, } from "../shared/mw-runner.js";
 import { readLastProductSectionBody } from "../shared/output-sections.js";
 import { agenticdocRoot as resolveAgenticdocRoot, SCRATCH_WORKERS_KEY } from "../shared/paths.js";
 import { dispatchDocGaps, readPhaseDocs } from "../shared/phase-docs.js";
 import { syncPmStateClaimId } from "../shared/pm-state-claim.js";
 import { registerPmStateGuard } from "../shared/pm-state-guard.js";
+import { readRollingBudget } from "../shared/rolling-budget.js";
 import { registerRunDetachedTool } from "../shared/run-detached.js";
 import { evaluateRunIdentity, parseSupersedes, RUN_FILE_NAME, readRunState, } from "../shared/run-store.js";
+import { GOAL_PRUNING_PROTOCOL, SPEC_GOAL_GUIDANCE } from "../shared/spec-goal-prompt.js";
 import { readTaskHeaderScalar, readTaskType } from "../shared/task-frontmatter.js";
 import { WorkerStore, workerOwnerKey } from "../shared/worker-store.js";
-import { markDecisionFollowupExecuted, resumeDecisionFollowup, } from "./decision-followup.js";
+import { registerPmWriteJournal } from "../shared/write-journal.js";
+import { decisionFollowupParentCurrent, hasDuplicateJsonMembers, localFollowupSidecarPath, markDecisionFollowupExecuted, parseLocalIntentValue, parsePriorLocalAssociation, priorLocalAssociationEvidence, resumeDecisionFollowup, sharedFollowupLockPath, verifyLocalFollowupEvidence, } from "./decision-followup.js";
 import { captureDecisionTaskState } from "./decision-task-state.js";
-import { ASK_DECISION_PARAMETERS, runAskDecision } from "./decision-tool.js";
+import { ASK_DECISION_PARAMETERS, readRealDecideConfigFacts, runAskDecision, } from "./decision-tool.js";
+import { PM_GATE_ROUTING_RULE } from "./gate-route.js";
 import { isGoalEstablished, readGoal } from "./goal-reader.js";
+import { runOfflineSignoff } from "./offline-signoff.js";
+import { formatRollingPlanSection, ROLLING_PLAN_PROTOCOL_MARKER, registerRollingGuard } from "./rolling-guard.js";
+import { parseHead, } from "./runtime-host-adapter.js";
 import { StateManager } from "./state-manager.js";
 import { dispatchTask } from "./task-dispatcher.js";
 import { canonicalStateJson } from "./triage-client.js";
 import { applyWatchWidget, claimState, claimSyncWarningText, deliverPmAlert, deliverWorkerResult, displaySummary, extractCardSections, makeScopedDocGateNotifier, ownerKeyOf, readOutputBody, readSpawnFailure, registerAdvancePhaseTool, registerMwCommands, registerMwTools, registerPmKeyCommands, registerPmSaveCommand, registerSwitchKeyTool, registerWatchCommand, registerWorkerCommands, registerWorkerTools, renderWatchLines, setWatchWidget, takeOverKey, WATCH_ENTRY_TYPE, windowClaimId, } from "./ui-bridge.js";
+import { takeDeadlineReview } from "./worker-deadline-tool.js";
 /**
  * Terminal-readback watermark semantics (AC-011 / AC-012 / AC-013):
  *
@@ -171,28 +182,11 @@ export function nudgeGoalUnestablished(pi, agenticdocRoot, hasUI) {
 /** Auto-takeover on phase-doc write: writing/editing {key}/spec.md, design.md,
  * or plan.md is this window saying "I am now executing key X" — claim it and
  * watch it, exactly like /pm-key switch. A live foreign claim blocks the claim
- * (watch-only) but never the watch itself. Writing design.md / plan.md also
- * runs the next-phase evidence gate (mirrors advance_phase.py): the previous
- * phase's research notes must exist, or the user is warned immediately. */
+ * (watch-only) but never the watch itself. Writing plan.md still warns about
+ * a missing or undersized design. */
 export async function autoTakeOverFromDoc(pi, indexStore, watch, refreshWatch, key, doc, agenticdocRoot, ctx) {
-    // Next-phase evidence gate: writing design.md means the spec phase should be
-    // complete (its research notes exist); writing plan.md means design should be.
-    // Fires regardless of takeover idempotency — the missing evidence is the
-    // message, and it stays true until the notes are written.
-    const docs = readPhaseDocs(agenticdocRoot, key);
-    if (doc === "spec.md" && docs.specEvidence < 1) {
-        ctx.ui.notify(`[mw] ${key}: no evidence/research/spec-*.md found — write the research notes (or a zero-research declaration) alongside the spec; the advance-to-design gate checks them.`, "warning");
-    }
-    if (doc === "design.md" && docs.specEvidence < 1) {
-        ctx.ui.notify(`[mw] ${key}: no evidence/research/spec-*.md found — the advance-to-design gate requires >= 1 research note (a zero-research declaration counts). Write it before advancing.`, "warning");
-    }
-    if (doc === "plan.md") {
-        if (!docs.design) {
-            ctx.ui.notify(`[mw] ${key}: design.md missing or under 500 bytes — required before plan (run the system-design workflow).`, "warning");
-        }
-        else if (docs.designEvidence < 1) {
-            ctx.ui.notify(`[mw] ${key}: no evidence/research/design-*.md found — the advance-to-plan gate requires >= 1 research note (a zero-research declaration counts). Write it before advancing.`, "warning");
-        }
+    if (doc === "plan.md" && !readPhaseDocs(agenticdocRoot, key).design) {
+        ctx.ui.notify(`[mw] ${key}: design.md missing or under 500 bytes — required before plan (run the system-design workflow).`, "warning");
     }
     const row = indexStore.findByKey(key);
     const wasWatching = watch.key === key;
@@ -1386,6 +1380,21 @@ export async function dispatchNewTasks(workerStore, agenticdocRoot, opts = {}) {
                 }, workerStore);
                 if (outcome.ok) {
                     queued += 1;
+                    const row = workerStore.findByKey(taskKey);
+                    const claimId = indexStore.findByKey(owner.name)?.claimId;
+                    const head = parseHead(taskContent);
+                    if (row !== undefined &&
+                        claimId !== undefined &&
+                        head.ok &&
+                        head.value.card_path &&
+                        head.value.card_sha256)
+                        opts.onDispatchObserved?.({
+                            key: owner.name,
+                            taskKey,
+                            claimId,
+                            taskMdPath,
+                            dispatchedAt: row.dispatchedAt,
+                        });
                 }
                 else {
                     // AC-003/D-008: a write-face refusal is a return value, not a
@@ -1412,7 +1421,7 @@ export async function dispatchNewTasks(workerStore, agenticdocRoot, opts = {}) {
  * task is dispatched without the user re-prompting. Timeout failures get an
  * explicit retry policy (AC-004/D-005): the Exit Reason in the readback body
  * distinguishes idle (true hang) from wall (healthy but out of budget). */
-const PM_CONTINUE_HINT = "[mw] worker 终态回读。请继续 PM 循环：吸收上述结果（done→推进下一任务/phase；failed→读 worker.log 与 trace.log 排查后决定重试或修复；needs-clarification→整理问题向用户澄清；超时失败（Exit Reason 含 idle/wall timeout）→ wall 型用双倍 timeout 预算重派一次，再失败转 PM 直执，idle 型直接排查环境），然后派发下一个任务或汇报阶段完成。吸收终态结果后调用 ack_worker_result(task_key)（或 /mw ack all）确认处理完成，widget 待处理区才会清空。";
+const PM_CONTINUE_HINT = "先看该任务的终态证据。仅在剩余计划确需改变、重派被 replan-required 拒绝或用户要求重规划时，对该任务调用 replan_tasks inspect。已有 issue/snapshot 且证据未变化时复用。提出变更时 preview，再 apply。收窄、拆卡和接手可以由 PM 直接发布，接手完成时附验收证据。已有匹配裁决可随 apply 提交。上抛须用匹配的 dp-pm-steer 裁决，并向用户提出具体问题。凭裁决接手或上抛时先完成动作，再将 executed 回执的 event_id 作为 action_evidence 提交。资源等待可先排独立工作。ack_worker_result 只确认已读。";
 /** Runtime stats for terminal worker summaries (AC-013):
  * ` (6m-style coarse duration, ph i/n)`. Preference order: exact [START]→[END]
  * interval from trace.log (present on every new-bundle terminal task), ≥2
@@ -1469,12 +1478,9 @@ export function recordDroppedGateReminder(pi, seen, reminder, reason, error) {
 //
 // dp2's registry question and labels stay untouched, but the MACHINE never asks
 // dp2 and never acts on an answer. The checkpoint loop below only wakes the PM
-// (the generic watchdog alert); deciding to narrow / split / take over / ask a
-// human is the PM's own decision, taken through the受管 decision tool (T04)
-// within the PM's existing authority. `split`, `direct-exec` and `escalate`
-// change goals or widen authority, so they were never machine actions; the old
-// `narrow` shortcut (a `steer-dp2.md` written by the poll loop) is removed with
-// the automatic call.
+// (the generic watchdog alert). The PM can narrow, split or take over within
+// its authority. Escalation uses the managed decision tool and asks the user
+// about the specific boundary. The poll loop also leaves `steer-dp2.md` to the PM.
 //
 // {@link decideDp2Checkpoint} remains the request/normalisation seam a PM-
 // initiated dp2 call can use; it has no caller in the machine loop.
@@ -1581,7 +1587,7 @@ function recordOf(value) {
  * machine-written steer. The worker-side consume contract (`DP2_STEER_FILE`,
  * `DP2_NARROW_MARKER`, `DP2_STEER_REQUEST_HEADER`) stays, because a PM may
  * still hand-write that request file. */
-export function startWorkerPollLoop(pi, workerStore, ackStore, indexStore, agenticdocRoot, watch, ui, pollIntervalMs = POLL_INTERVAL_MS) {
+export function startWorkerPollLoop(pi, workerStore, ackStore, indexStore, agenticdocRoot, watch, ui, pollIntervalMs = POLL_INTERVAL_MS, onTerminalReview) {
     // Baseline snapshot: rows already terminal when this window opens are
     // history — never replay their summaries. Only transitions observed while
     // this session is open are notified, at most once each.
@@ -1670,7 +1676,7 @@ export function startWorkerPollLoop(pi, workerStore, ackStore, indexStore, agent
             // widget only; no cross-window broadcast (scoped to the watched key ∪
             // this window's dispatched tasks — mw-crosskey-risk-escalation D-101).
             for (const entry of entries) {
-                if (entry.status !== "running" || escalated.has(entry.taskKey))
+                if (entry.status !== "running")
                     continue;
                 // Ownership is "watched key OR dispatched by this window": a task this
                 // window sent across keys (explicit `key:` dispatch, gate fallback to
@@ -1681,11 +1687,17 @@ export function startWorkerPollLoop(pi, workerStore, ackStore, indexStore, agent
                 const owned = watch.dispatchedTaskKeys?.has(entry.taskKey) ?? false;
                 if (!watch.key || (ownerKey !== watch.key && !owned))
                     continue;
-                const ck = readTaskProgress(path.dirname(entry.taskPath))?.checkpoint;
+                const taskDir = path.dirname(entry.taskPath);
+                const review = takeDeadlineReview(agenticdocRoot, taskDir, windowClaimId());
+                if (review) {
+                    deliverPmAlert(pi, `[mw] Worker 截止复核 ${entry.taskKey} ${JSON.stringify(review)}`);
+                }
+                if (escalated.has(entry.taskKey))
+                    continue;
+                const ck = readTaskProgress(taskDir)?.checkpoint;
                 if (!ck || ck.risk === "low")
                     continue;
                 escalated.add(entry.taskKey);
-                const taskDir = path.dirname(entry.taskPath);
                 // T03 / design D-003: dp2 is PM-INITIATED only. The checkpoint loop
                 // deliberately asks no decision and executes no answer: the machine may
                 // not narrow, split, take over or authorize anything on its own. The
@@ -1725,6 +1737,8 @@ export function startWorkerPollLoop(pi, workerStore, ackStore, indexStore, agent
                 readbackDelivered.add(entry.taskKey);
                 // Task dir from the queue row taskPath: works for keyed {key}/workers/<task-key>/ and legacy root paths.
                 const taskDir = path.dirname(entry.taskPath);
+                if (entry.status === "done")
+                    onTerminalReview?.(watch.key, entry.taskKey);
                 // AC-007/DD-08 residual risk: a contract-allowed write whose basename
                 // still names a deny-list artifact is only observable here (the guard
                 // wrote `blocked=false risk=deny-basename` and moved on). Reuses the
@@ -1760,9 +1774,21 @@ export function startWorkerPollLoop(pi, workerStore, ackStore, indexStore, agent
                 // processes the result, and runs the next step — the finish call
                 // of dispatch → monitor → finish call → pm run (AC-015).
                 const header = `[${entry.taskKey}] ${entry.status}${heartbeatStatsSuffix(taskDir, entry)}`;
+                const run = readRunState(taskDir);
+                const parentHint = run?.task_key === entry.taskKey && run.owner_key === watch.key && run.run_id
+                    ? run.stop_kind === "worker-deadline"
+                        ? `\nworker-deadline: ${run.run_id}。用 read_worker_progress 按 run ID 查看最后进度和活动，用 replan_tasks inspect 核对验收与产物。`
+                        : `\n延续本 run 的任务卡在头部使用 parent_worker_run: ${run.run_id}。`
+                    : "";
+                const goalAnchor = formatKeyGoalReanchor(agenticdocRoot, watch.key);
+                const continuation = (entry.status === "done"
+                    ? "[mw] worker 已完成：验收本次交付，按现有计划推进就绪工作。ack_worker_result（或 /mw ack all）只确认已读。"
+                    : `[mw] worker 终态回读（key=${watch.key}, task=${entry.taskKey}）。${PM_CONTINUE_HINT}`) +
+                    parentHint +
+                    (goalAnchor ? `\n\n${goalAnchor}` : "");
                 const body = readOutputBody(taskDir);
                 if (body) {
-                    deliverWorkerResult(pi, `${header}:\n\n${body}\n\n${PM_CONTINUE_HINT}`);
+                    deliverWorkerResult(pi, `${header}:\n\n${body}\n\n${continuation}`);
                 }
                 else {
                     // Terminal but no output.md summary — never stay silent. Prefer the
@@ -1772,7 +1798,7 @@ export function startWorkerPollLoop(pi, workerStore, ackStore, indexStore, agent
                     const spawnFailure = readSpawnFailure(taskDir);
                     deliverWorkerResult(pi, `${header} — ${spawnFailure
                         ? `${spawnFailure}。日志：${logPath}`
-                        : `无 output.md 摘要（worker 可能崩溃/超时）。日志：${logPath}`}\n\n${PM_CONTINUE_HINT}`);
+                        : `无 output.md 摘要（worker 可能崩溃/超时）。日志：${logPath}`}\n\n${continuation}`);
                 }
             }
             // Pending-gate reminders (appended last: the worker terminal-readback
@@ -1847,31 +1873,66 @@ export function startWorkerPollLoop(pi, workerStore, ackStore, indexStore, agent
         }
     }, pollIntervalMs);
 }
-/** Marker opening the injected parallel-protocol block, and the idempotency
+/** Marker opening the upfront/parallel plan protocol block, and the idempotency
  * guard: a handler that already sees it in the chained system prompt must not
  * append it a second time (two loaded bundle copies would otherwise duplicate
  * the text on every run). */
-export const PARALLEL_PROTOCOL_MARKER = "[mw] 并行优先协议";
-/** Static parallel-first rules appended to the PM window's system prompt once
- * per agent run (mw-parallel-protocol). Static on purpose: a constant suffix
- * keeps the system-prompt prefix cacheable, and `before_agent_start` costs no
- * session tokens (an injected message would accumulate one per run). The two
- * conflict surfaces are deliberately different: research/review workers are
- * read-only (worker-mode.ts TOOL_ALLOWLISTS), so research batches in the
- * spec/design phases parallelize freely and only need a unique note file per
- * research question; coding workers share files and must be split by
- * file/module boundary. PM-only by construction: pmActivate() runs only when
- * PI_WORKER_TASK is unset (index.ts). */
-export const PARALLEL_PROTOCOL = [
-    `${PARALLEL_PROTOCOL_MARKER}（PM 常驻规则）：`,
-    "1. 拆解任何 phase（spec/design/plan/tasks）之前，先做并行性分析：可并行单元 / 共享资源与文件冲突面 / 必须串行的理由。",
-    "2. spec/design 的调研与证据收集默认全并行：把调研拆成互不重叠的研究问题 RQ-1..N，一次性派发 N 个 type: research worker",
-    "   （只读角色，彼此无文件冲突），每个 RQ 只写唯一的 evidence/research/<phase>-<rq-slug>-<date>.md；禁止两个 worker 写同一文件。",
-    "3. 编码按文件/模块边界并行：同一文件同一时刻只允许一个 worker。",
-    "4. 相位文档（spec.md / design.md）由 PM 自己串行写，不派 worker。",
-    "5. 派发前先看 widget 上的 running worker 数：能并行就不要串行等待；worker 终态回读后立刻补派下一批。",
-    "6. 引用图片/截图/mockup 的任务用 type: vision 派发（视觉角色，worker 读取图片文件并受 image 能力门禁约束）。",
+export const PARALLEL_PLAN_PROTOCOL_MARKER = "[mw] 并行优先协议";
+export const GOAL_REANCHOR_ENTRY_TYPE = "agent-team-loop:goal-reanchor";
+/** Mode-independent PM discipline shared by both PARALLEL_PLAN_PROTOCOL and
+ * ROLLING_PLAN_PROTOCOL (vertical slice, spec_goal, pruning, FLOW table). */
+const PM_COMMON_PROTOCOL_BEFORE_PLAN = [
+    "一个 key 交付一个竖切。先定一条能在目标环境走通的用户路径，再在一页 spec 写可独立验收的结果、下游实际依赖的接口或产物和不超过 5 条 AC，然后写卡。预计超过 10 张卡就在 spec 阶段拆 key，并明确各自验收归属。",
+    `在 spec.md 的 §0 写 ### spec_goal，replan 沿用已确认的目标和 AC。${SPEC_GOAL_GUIDANCE}`,
+    GOAL_PRUNING_PROTOCOL,
+    "先执行最小验证，按观察结果推进。可直接读代码回答的问题由 PM 查证。确需独立调研时用 type: research，每卡写一份独立证据。用户仅要求讨论时按讨论范围回答，缺少授权时说明具体待决事项。",
+    "在 design.md 的 Function Flow 写“### 必要功能路径”表，列 | FLOW-001 | 真实入口或触发 | 可观察结果 | 逗号分隔的 VC |，覆盖必要的正常和失败路径。",
+];
+const PM_COMMON_PROTOCOL_CARD_RULE = "每张卡声明 type，写明首个可验证结果、取得它的命令或操作、可观察结果和命令退出码，并至少经真实入口调用一次；脚本或测试能触达就不拉真机，重型真机留证只在竖切收口做一次。中间 coding 卡只验编译通过、最小正例和必要的破坏性负例（中途取消、目标失效、底层不可用时不得报就绪），防伪留证走宿主工具，非 spec_goal 产品禁止要求自写证据一致性对账脚本。PM 先复核实际 diff，改动涉及异步、取消、绑定或失败态路径时另派独立评审。write_face 覆盖所有编辑目标。research/review 卡的 timeout 至少 30 分钟。修改与自验放在同一卡，图片或截图任务用 type: vision。";
+const PM_COMMON_PROTOCOL_TAIL = [
+    "只读任务有可核验的进展时，PM 可用 extend_worker_deadline 为本次运行续期一次。",
+    "正常接续 key、worker 成功或继续派发现有任务时沿用现有计划，不例行调用 replan_tasks。剩余计划确需变更时 inspect 具体任务，证据未变就复用 issue/snapshot。后继卡走原派发入口。",
+    PM_GATE_ROUTING_RULE,
+];
+/** Upfront full-plan + parallel batch dispatch protocol (mutually exclusive with
+ * ROLLING_PLAN_PROTOCOL). A static suffix keeps the PM prompt prefix cacheable. */
+export const PARALLEL_PLAN_PROTOCOL = [
+    `${PARALLEL_PLAN_PROTOCOL_MARKER}（PM 常驻规则）`,
+    "最大并行铁律：凡 depends_on 满足且 write_face 不重叠的就绪卡，同轮并发调用多个 dispatch_worker 一次全派，禁止只派 1 张就停等；research/review 默认全派，coding 按不重叠写面拆卡。",
+    ...PM_COMMON_PROTOCOL_BEFORE_PLAN,
+    "在 plan.md 用“## 计划裁剪”说明取舍；“## 保留任务”表列 | T-001-slug | 产出 |（注明依赖与并行波次）；“## 闭环覆盖”表为每条 AC/FLOW 列 | ID | 任务 ID 或 existing: evidence/文件 | VC |。复用先实测留证，按 docs/plan-closure.md 写 scope-review.json，过门禁后拆卡。",
+    PM_COMMON_PROTOCOL_CARD_RULE,
+    ...PM_COMMON_PROTOCOL_TAIL,
 ].join("\n");
+/** Rolling single-task protocol (mutually exclusive with PARALLEL_PLAN_PROTOCOL):
+ * preserves all common PM rules while replacing upfront full-plan & parallel
+ * batch dispatch with one-task-at-a-time rolling rules and live budget. */
+export function buildRollingPlanProtocol(budget) {
+    return [
+        `${ROLLING_PLAN_PROTOCOL_MARKER}（PM 常驻规则）`,
+        ...PM_COMMON_PROTOCOL_BEFORE_PLAN,
+        formatRollingPlanSection(budget),
+        PM_COMMON_PROTOCOL_CARD_RULE,
+        ...PM_COMMON_PROTOCOL_TAIL,
+    ].join("\n");
+}
+/** Build the PM turn system prompt: rolling keys get ROLLING_PLAN_PROTOCOL and
+ * upfront/unbound keys get PARALLEL_PLAN_PROTOCOL — strictly mutually exclusive,
+ * while both share the common PM discipline. */
+export function buildPmRolePrompt(base, agenticdocRoot, key, nowMs) {
+    const rollingBudget = key ? readRollingBudget(agenticdocRoot, key, nowMs) : null;
+    let withRole = base;
+    if (rollingBudget !== null) {
+        if (!base.includes(ROLLING_PLAN_PROTOCOL_MARKER)) {
+            const block = buildRollingPlanProtocol(rollingBudget);
+            withRole = base ? `${base}\n\n${block}` : block;
+        }
+    }
+    else if (!base.includes(PARALLEL_PLAN_PROTOCOL_MARKER)) {
+        withRole = base ? `${base}\n\n${PARALLEL_PLAN_PROTOCOL}` : PARALLEL_PLAN_PROTOCOL;
+    }
+    return appendKeyGoal(withRole, agenticdocRoot, key);
+}
 const STEER_NEXT = {
     narrow: "Continue the original deliverables within the prepared main-line scope.",
     split: "Dispatch independent approved work units through dispatch_worker after its claim and write-scope checks.",
@@ -1913,9 +1974,115 @@ function followupWorkerEvidence(doc, workers, key, task) {
         writeFace,
     });
 }
+function nonEmptyText(value) {
+    return typeof value === "string" && value.trim() !== "" && !value.includes("\0");
+}
+/** N1/N2/R4: a local child may be rewritten ONLY after RAW duplicate-member
+ *  detection, strict shape/source/owner/window/binding checks and a trusted
+ *  absence check from the frozen store's shape-only readers. Null
+ *  progress/evidence alone is not a history proof. The ONLY permitted changed
+ *  fields are `local_ref`, `restricted_executor` and the prior-association
+ *  marker in `local_action_evidence`; the new executor comes from a fresh
+ *  certificate or the current-window fallback, never from the stored row.
+ *  A locator correction MUST carry the old locator forward as coordination
+ *  evidence (frozen-store key absence is not host effect-history proof).
+ *  Malformed, duplicate, DP-mixed, wrong-owner, executing/unknown and
+ *  untrusted evidence-bearing bytes are preserved. */
+function strictLocalRecoveryPermitted(input) {
+    if (input.rawDuplicate || !input.claimCurrent || !input.sourceCurrent || !input.sharedHistoryCurrent)
+        return false;
+    const persisted = parseLocalIntentValue(input.persisted);
+    if (persisted === undefined)
+        return false;
+    const desired = input.desired;
+    // Non-null evidence is accepted ONLY when it is the prior-association marker
+    // this recovery path wrote; an untrusted evidence string must refuse.
+    const priorRefs = parsePriorLocalAssociation(persisted.local_action_evidence);
+    if (priorRefs === undefined)
+        return false;
+    const expectedRefs = persisted.local_ref === desired.local_ref ? priorRefs : [...priorRefs, persisted.local_ref];
+    const expectedEvidence = expectedRefs.length === 0 ? null : priorLocalAssociationEvidence(expectedRefs);
+    if (desired.local_action_evidence !== expectedEvidence)
+        return false;
+    if (persisted.local_progress !== null ||
+        persisted.owner_key !== input.key ||
+        persisted.owner_key !== desired.owner_key ||
+        desired.owner_key !== input.key ||
+        persisted.local_source !== "pm" ||
+        desired.local_source !== "pm" ||
+        persisted.source !== "local" ||
+        desired.source !== "local" ||
+        persisted.schema_version !== 1 ||
+        desired.schema_version !== 1)
+        return false;
+    const sameBoundPm = (value) => value.role === "pm" && value.key === input.boundPm.key && value.window_id === input.boundPm.window_id;
+    if (!sameBoundPm(persisted.prepared_by) ||
+        !sameBoundPm(desired.prepared_by) ||
+        input.boundPm.window_id !== input.windowId)
+        return false;
+    const frozenFields = [
+        "schema_version",
+        "source",
+        "local_source",
+        "parent_ref",
+        "parent_logical_id",
+        "parent_decision_id",
+        "parent_matter_version",
+        "target_dp",
+        "material_version",
+        "basis_version",
+        "owner_key",
+        "task_key",
+        "restricted_action",
+        "local_progress",
+    ];
+    if (frozenFields.some((field) => persisted[field] !== desired[field]))
+        return false;
+    if (!nonEmptyText(persisted.local_ref) ||
+        !nonEmptyText(desired.local_ref) ||
+        !nonEmptyText(persisted.restricted_executor) ||
+        !nonEmptyText(desired.restricted_executor))
+        return false;
+    if (input.currentExecutor !== undefined) {
+        const certificate = input.currentExecutor;
+        if (certificate.current !== true ||
+            certificate.local_ref !== desired.local_ref ||
+            !nonEmptyText(certificate.run_id) ||
+            !nonEmptyText(certificate.tool_call_id) ||
+            !nonEmptyText(certificate.executor) ||
+            certificate.executor !== desired.restricted_executor)
+            return false;
+    }
+    else if (desired.restricted_executor !== input.fallbackExecutor) {
+        return false;
+    }
+    // Existing trusted absence evidence: the frozen store's shape-only readers
+    // report no committed local selection/execution for BOTH the old locator and
+    // the new locator. This does NOT certify host effect history; a missing
+    // interface stays an explicit PM-retained gap.
+    const noCommittedHistory = (ref) => {
+        try {
+            const records = input.readRecords(ref, "pm", desired.task_key);
+            return (records.selection_status === "absent" &&
+                records.execution_status === "absent" &&
+                records.selection === undefined &&
+                records.execution === undefined);
+        }
+        catch {
+            return false;
+        }
+    };
+    return noCommittedHistory(persisted.local_ref) && noCommittedHistory(desired.local_ref);
+}
 /** Register only in a PM window. The tool coordinates a prepared request; the
  * normal task tools and the T10 writer remain the only authorities for work. */
-export function registerPmGateFollowup(pi, projectDir, workers, watch, decide = runAskDecision) {
+export function registerPmGateFollowup(pi, projectDir, workers, watch, decide = runAskDecision, 
+/** Optional host junctions for the discriminated LOCAL follow-up branch.
+ *  `submitHandle` supplies the real host-bound offer projection; `host`
+ *  supplies the independent runtime execution/result verifier. When either
+ *  is absent the local branch fails closed with a precise missing-interface
+ *  reason; it never fakes success and never stops the DP branch. */
+localHost) {
     const doc = resolveAgenticdocRoot(projectDir);
     const reply = (value) => ({
         content: [{ type: "text", text: JSON.stringify(value) }],
@@ -1938,6 +2105,10 @@ export function registerPmGateFollowup(pi, projectDir, workers, watch, decide = 
             preparation: ASK_DECISION_PARAMETERS.properties.preparation,
             action_event: Type.Optional(Type.String({ description: "An existing T10 executed event id" })),
             request_ref: Type.Optional(Type.String({ description: "The actual successor decision id for the action receipt" })),
+            local_ref: Type.Optional(Type.String({ description: "Host-bound local selection ref; selects the local follow-up branch" })),
+            sign_material: Type.Optional(Type.Record(Type.String(), Type.Unknown(), {
+                description: "Four-part sign-off material for a current offline stage with independent QG",
+            })),
         }, { additionalProperties: false }),
         executionMode: "sequential",
         execute: async (_id, params, signal) => {
@@ -1997,6 +2168,102 @@ export function registerPmGateFollowup(pi, projectDir, workers, watch, decide = 
                 return { ...decision, ...(stageNoteEvent ? { stageNoteEvent } : {}) };
             };
             try {
+                if (params.local_ref && localHost?.host && localHost.submitHandle && controlledPath(doc, gatePath)) {
+                    const gateBytes = fs.readFileSync(gatePath);
+                    const gate = parseGateFile(gateBytes.toString("utf8"), gatePath);
+                    const decision = gate.decision;
+                    if (decision && decision.transport !== "answered" && decision.decisionRef === null) {
+                        const stage = localHost.host.stageIdentity();
+                        const config = readConfig(projectDir);
+                        const gateDigest = createHash("sha256").update(gateBytes).digest("hex");
+                        if (!config.ok ||
+                            !config.config.enabled ||
+                            config.config.paused ||
+                            config.config.auto_gate_mode !== "live" ||
+                            gate.id !== params.gate_id ||
+                            gate.key !== key ||
+                            (gate.kind !== "stage-confirm" && gate.kind !== "stage-close") ||
+                            (decision.effect !== "not-started" && decision.effect !== "blocked") ||
+                            stage?.key !== key ||
+                            stage.claimId !== window ||
+                            stage.matterRef !== decision.matterRef ||
+                            stage.scopeRef !== `${gate.id}.${gateDigest}` ||
+                            params.action_event !== undefined ||
+                            params.request_ref !== undefined ||
+                            params.source_card !== undefined ||
+                            params.source_worker !== undefined ||
+                            params.task_key !== undefined)
+                            return refuse("offline-gate-scope-unbound");
+                        const offer = localHost.submitHandle.hostExpectedFor(params.local_ref);
+                        const digest = (value) => createHash("sha256").update(canonicalStateJson(value)).digest("hex");
+                        if (offer?.identity?.scopeRef !== stage.scopeRef ||
+                            offer.stage_matter_ref !== stage.matterRef ||
+                            offer.parent_decision_id !== undefined ||
+                            offer.material_digest !== digest({ material: params.material, context: null }) ||
+                            offer.basis_digest !== digest({ basis_catalog: preparation.basis_catalog }))
+                            return refuse("offline-gate-offer-unbound");
+                        const { host, submitHandle } = localHost;
+                        const localRef = params.local_ref;
+                        const readProof = () => {
+                            const currentOffer = submitHandle.hostExpectedFor(localRef);
+                            const currentConfig = readConfig(projectDir);
+                            if (watch.key !== key ||
+                                claimedPmKey(projectDir, key) !== key ||
+                                !currentConfig.ok ||
+                                !currentConfig.config.enabled ||
+                                currentConfig.config.paused ||
+                                currentConfig.config.auto_gate_mode !== "live" ||
+                                // After VERIFY the stage cannot offer new work. The host
+                                // only revalidates this already completed, pinned action.
+                                ((currentOffer !== undefined || host.stageIdentity() !== undefined) &&
+                                    canonicalStateJson(currentOffer ?? null) !== canonicalStateJson(offer)) ||
+                                !controlledPath(doc, gatePath) ||
+                                !fs.readFileSync(gatePath).equals(gateBytes))
+                                return undefined;
+                            const execution = host.currentOfflineGateExecution(localRef, { key, source: "pm", claim_id: window }, offer, params.restricted_action);
+                            if (!execution || !fs.readFileSync(gatePath).equals(gateBytes))
+                                return undefined;
+                            return {
+                                state: "executed",
+                                source: "local",
+                                verified_source: "local",
+                                local_progress: "verified",
+                                ref: execution.local_ref,
+                                action: params.restricted_action,
+                                evidence: execution.result_ref,
+                                gate_id: gate.id,
+                                gate_sha256: gateDigest,
+                                matter_ref: decision.matterRef,
+                                matter_version: decision.substantiveVersion,
+                                parent_released: false,
+                                run_id: execution.run_id,
+                                target_digest: execution.target_digest,
+                                qg_refs: execution.qg_refs,
+                                qg_sha256: execution.qg_sha256,
+                                review_run_id: execution.review_run_id,
+                                review_artifact_ref: execution.review_artifact_ref,
+                                review_artifact_sha256: execution.review_artifact_sha256,
+                                material_sha256: offer.material_digest,
+                                basis_sha256: offer.basis_digest,
+                            };
+                        };
+                        const followup = readProof();
+                        if (!followup)
+                            return refuse("offline-gate-execution-unverified");
+                        if (params.sign_material === undefined)
+                            return reply(followup);
+                        const material = structuredClone(params.sign_material);
+                        const signoff = await runOfflineSignoff(projectDir, key, () => {
+                            const current = readProof();
+                            if (!current)
+                                return undefined;
+                            return { key, claim_id: window, followup: current, material };
+                        }, signal);
+                        return reply({ ...followup, signoff });
+                    }
+                }
+                if (params.sign_material !== undefined)
+                    return refuse("offline-signoff-requires-local-gate");
                 const parent = readParent();
                 if (!parent?.decisionRef || !parent.modelBasis || !controlledPath(doc, ownerDir))
                     return refuse("gate-or-authority-unavailable");
@@ -2052,6 +2319,18 @@ export function registerPmGateFollowup(pi, projectDir, workers, watch, decide = 
                     restricted_action: params.restricted_action,
                     restricted_executor: `pm:${window}`,
                 };
+                // Shared authoritative parent/source currentness predicate. The DP
+                // branch aliases it below; the local branch calls it at every lock
+                // and verifier-await checkpoint instead of trusting a captured snapshot.
+                const sourceStillCurrent = () => {
+                    const now = readParent();
+                    return (now !== undefined &&
+                        canonicalStateJson(now) === canonicalStateJson(parent) &&
+                        (!sourceWorker ||
+                            followupWorkerEvidence(doc, workers, key, sourceWorker) === material.worker_execution) &&
+                        (!sourcePath ||
+                            (controlledPath(doc, sourcePath) && fs.readFileSync(sourcePath, "utf8") === originalTask)));
+                };
                 let dir = ownerDir;
                 for (const part of ["evidence", "decision-followups"]) {
                     dir = path.join(dir, part);
@@ -2062,6 +2341,302 @@ export function registerPmGateFollowup(pi, projectDir, workers, watch, decide = 
                 }
                 // A single path per owner/matter/version across gate ids and labels.
                 const file = path.join(dir, `${digest([key, parent.matterRef, parent.substantiveVersion])}.json`);
+                // Discriminated LOCAL follow-up (design.md §4.6). A `local_ref` is ONLY
+                // a locator to a real committed local selection/execution: never a DP
+                // decision id and never authority. The consumer reads the real frozen
+                // store records, the current host-bound offer projection and the live
+                // claim, and delegates final execution certification to the independent
+                // host verifier. A missing junction fails closed with a precise
+                // missing-interface reason; this branch NEVER releases the parent gate
+                // and NEVER writes to the DP lifecycle ledger.
+                if (params.local_ref !== undefined) {
+                    if (params.action_event !== undefined || params.request_ref !== undefined)
+                        return refuse("local-conflicts-with-action-receipt");
+                    const localRef = params.local_ref;
+                    if (localRef.length === 0 || localRef.length > 120 || localRef.includes("\0"))
+                        return refuse("invalid-local-ref");
+                    // F2: the original DP intent keeps `file`; local state is a strict
+                    // child under the SAME shared matter lock. Neither source erases
+                    // or rewrites the other's truthful bytes.
+                    const sharedIntentPath = file;
+                    const intentPath = localFollowupSidecarPath(sharedIntentPath);
+                    const sharedLockPath = sharedFollowupLockPath(sharedIntentPath);
+                    const offerScope = {
+                        key,
+                        source: "pm",
+                        claim_id: window,
+                        parent_ref: parent.matterRef,
+                        parent_decision_id: parentRef,
+                        parent_logical_id: binding.parent_logical_id,
+                        parent_matter_version: parent.substantiveVersion,
+                        target_dp: target,
+                        material_version: binding.material_version,
+                        basis_version: binding.basis_version,
+                        restricted_action: params.restricted_action,
+                    };
+                    const executionScope = {
+                        key,
+                        source: "pm",
+                        claim_id: window,
+                    };
+                    const productionCertificates = localHost?.host !== undefined && localHost.submitHandle !== undefined
+                        ? {
+                            readTrustedExecutor: (requestedRef) => {
+                                if (requestedRef !== localRef)
+                                    return undefined;
+                                const certificate = localHost.host?.currentExecutionCertificateFor(localRef, executionScope);
+                                if (certificate === undefined)
+                                    return undefined;
+                                return {
+                                    current: true,
+                                    local_ref: localRef,
+                                    run_id: certificate.run_id,
+                                    tool_call_id: certificate.tool_call_id,
+                                    executor: certificate.executor,
+                                };
+                            },
+                            readCurrentOffer: (requestedRef) => requestedRef === localRef
+                                ? localHost.submitHandle?.currentOfferCertificateFor?.(localRef, offerScope)
+                                : undefined,
+                        }
+                        : undefined;
+                    const certificates = localHost?.certificates ?? productionCertificates;
+                    const executorCertificate = certificates?.readTrustedExecutor(localRef);
+                    const localBinding = executorCertificate === undefined
+                        ? binding
+                        : { ...binding, restricted_executor: executorCertificate.executor };
+                    const initialProjection = localHost?.submitHandle?.hostExpectedFor(localRef);
+                    const initialProjectionJson = initialProjection === undefined ? null : canonicalStateJson(initialProjection);
+                    const initialOfferCertificate = certificates?.readCurrentOffer(localRef);
+                    const initialOfferJson = initialOfferCertificate === undefined ? null : canonicalStateJson(initialOfferCertificate);
+                    const initialExecutorJson = executorCertificate === undefined ? null : canonicalStateJson(executorCertificate);
+                    const readCurrentSource = (_checkpoint) => {
+                        if (!sourceStillCurrent())
+                            return false;
+                        const projection = localHost?.submitHandle?.hostExpectedFor(localRef);
+                        if ((projection === undefined ? null : canonicalStateJson(projection)) !== initialProjectionJson)
+                            return false;
+                        const offer = certificates?.readCurrentOffer(localRef);
+                        if ((offer === undefined ? null : canonicalStateJson(offer)) !== initialOfferJson)
+                            return false;
+                        const executor = certificates?.readTrustedExecutor(localRef);
+                        if ((executor === undefined ? null : canonicalStateJson(executor)) !== initialExecutorJson)
+                            return false;
+                        if (executor !== undefined && executor.executor !== localBinding.restricted_executor)
+                            return false;
+                        try {
+                            const raw = fs.readFileSync(intentPath, "utf8");
+                            if (hasDuplicateJsonMembers(raw))
+                                return false;
+                            const persisted = JSON.parse(raw);
+                            if (typeof persisted !== "object" || persisted === null || Array.isArray(persisted))
+                                return false;
+                            const row = persisted;
+                            return (row.local_ref === localRef &&
+                                row.local_source === "pm" &&
+                                row.owner_key === key &&
+                                row.prepared_by !== undefined &&
+                                row.prepared_by.window_id === window);
+                        }
+                        catch {
+                            return false;
+                        }
+                    };
+                    const store = new LocalSelectionStore({ agenticdoc_root: doc, key });
+                    const readRecords = (ref, source, taskKey) => {
+                        const readReq = { source, ref, ...(taskKey === null ? {} : { task_key: taskKey }) };
+                        const selection = store.readSelection(readReq);
+                        const execution = store.readExecution(readReq);
+                        return {
+                            selection: selection.status === "ok" ? selection.record : undefined,
+                            execution: execution.status === "ok" ? execution.record : undefined,
+                            selection_status: selection.status,
+                            execution_status: execution.status,
+                        };
+                    };
+                    const createUnlock = await acquireLock(sharedLockPath);
+                    try {
+                        // N1/N2: validate CURRENT source and the shared failed-DP bytes
+                        // UNDER the shared matter lock, BEFORE minting or rewriting an
+                        // authoritative child. A parent/config/watch/card/worker drift
+                        // while this lock was being waited on must never pin stale facts.
+                        const sourceCurrent = sourceStillCurrent();
+                        if (!sourceCurrent)
+                            return refuse("source-evidence-not-current:create-lock");
+                        const readSharedBytes = () => {
+                            try {
+                                return fs.existsSync(sharedIntentPath) ? fs.readFileSync(sharedIntentPath, "utf8") : null;
+                            }
+                            catch {
+                                return null;
+                            }
+                        };
+                        const sharedBytesBefore = readSharedBytes();
+                        if (!fs.existsSync(intentPath)) {
+                            const localIntent = {
+                                schema_version: 1,
+                                source: "local",
+                                local_ref: localRef,
+                                local_source: "pm",
+                                ...localBinding,
+                                prepared_by: bound,
+                                local_progress: null,
+                                local_action_evidence: null,
+                            };
+                            fs.writeFileSync(intentPath, `${JSON.stringify(localIntent)}\n`, { flag: "wx", mode: 0o600 });
+                        }
+                        if (!controlledPath(doc, intentPath))
+                            return refuse("intent-path-unbound");
+                        // N1 SAFE RECOVERY: only a strictly validated, current-owner,
+                        // no-progress placeholder may be re-initialized, and ONLY its
+                        // locator/executor may change. The executor comes from a
+                        // FRESH certificate or the current-window fallback, never the old
+                        // stored value. Frozen-store absent records for both locators are
+                        // the available trusted absence evidence; that is NOT a host effect
+                        // history certificate. Malformed/duplicate/DP-mixed/wrong-owner/
+                        // unknown, executing/verified/evidence-bearing rows and shared
+                        // failed-DP bytes are preserved without any blind rebinding or
+                        // erasure. R4: a locator correction records the old locator as
+                        // prior-association coordination evidence in the recovered child.
+                        let sidecarRaw;
+                        try {
+                            sidecarRaw = fs.readFileSync(intentPath, "utf8");
+                        }
+                        catch {
+                            sidecarRaw = undefined;
+                        }
+                        const sidecarDuplicateMembers = sidecarRaw === undefined || hasDuplicateJsonMembers(sidecarRaw);
+                        // H2: duplicated members are ambiguous RAW bytes. JSON.parse would
+                        // keep only the last value; refuse BEFORE any parse/locator rewrite
+                        // so the original bytes stay untouched.
+                        if (sidecarRaw === undefined || sidecarDuplicateMembers)
+                            return refuse("local-sidecar-duplicate-members");
+                        let persisted;
+                        try {
+                            persisted = JSON.parse(sidecarRaw);
+                        }
+                        catch {
+                            persisted = undefined;
+                        }
+                        const persistedRow = parseLocalIntentValue(persisted);
+                        const priorRefs = persistedRow === undefined
+                            ? []
+                            : (parsePriorLocalAssociation(persistedRow.local_action_evidence) ?? []);
+                        const oldRef = persistedRow?.local_ref;
+                        const carriedRefs = oldRef !== undefined && oldRef !== localRef ? [...priorRefs, oldRef] : priorRefs;
+                        const desiredEvidence = carriedRefs.length === 0 ? null : priorLocalAssociationEvidence(carriedRefs);
+                        const desired = {
+                            schema_version: 1,
+                            source: "local",
+                            local_ref: localRef,
+                            local_source: "pm",
+                            ...localBinding,
+                            prepared_by: bound,
+                            local_progress: null,
+                            local_action_evidence: desiredEvidence,
+                        };
+                        const desiredJson = JSON.stringify(desired);
+                        const currentWindow = windowClaimId();
+                        const claimCurrent = claimedPmKey(projectDir, key) === key && watch.key === key && currentWindow === window;
+                        const currentExecutor = certificates?.readTrustedExecutor(localRef);
+                        const sharedHistoryCurrent = readSharedBytes() === sharedBytesBefore;
+                        const recoveryPermitted = strictLocalRecoveryPermitted({
+                            persisted,
+                            desired,
+                            boundPm: bound,
+                            key,
+                            windowId: window,
+                            fallbackExecutor: binding.restricted_executor,
+                            currentExecutor,
+                            claimCurrent,
+                            sourceCurrent,
+                            sharedHistoryCurrent,
+                            rawDuplicate: sidecarDuplicateMembers,
+                            readRecords,
+                        });
+                        if (readSharedBytes() !== sharedBytesBefore)
+                            return refuse("shared-followup-history-changed");
+                        if (recoveryPermitted && JSON.stringify(persisted) !== desiredJson) {
+                            const temporary = `${intentPath}.${process.pid}.${Date.now()}.recover.tmp`;
+                            try {
+                                fs.writeFileSync(temporary, desiredJson, { flag: "wx", mode: 0o600 });
+                                fs.renameSync(temporary, intentPath);
+                            }
+                            finally {
+                                try {
+                                    fs.unlinkSync(temporary);
+                                }
+                                catch {
+                                    // The atomic rename consumed the temporary file.
+                                }
+                            }
+                        }
+                    }
+                    finally {
+                        createUnlock();
+                    }
+                    const hostVerifier = localHost?.host?.adapterHooks().verifyExecution;
+                    const readCurrentOwner = () => {
+                        const currentProjection = localHost?.submitHandle?.hostExpectedFor(localRef);
+                        if (currentProjection === undefined)
+                            return undefined; // missing interface -> fail closed
+                        const trustedOffer = certificates?.readCurrentOffer(localRef);
+                        const parentDecisionId = trustedOffer?.parent_decision_id ?? currentProjection.parent_decision_id;
+                        if (parentDecisionId === undefined)
+                            return undefined; // no inferred/fallback parent id
+                        return {
+                            owner_key: key,
+                            claim_id: window,
+                            window_id: window,
+                            unique_active: claimedPmKey(projectDir, key) === key,
+                            material_digest: currentProjection.material_digest,
+                            basis_digest: currentProjection.basis_digest,
+                            parent_decision_id: parentDecisionId,
+                        };
+                    };
+                    const outcome = await verifyLocalFollowupEvidence({
+                        intent_path: intentPath,
+                        lock_path: sharedLockPath,
+                        expected: localBinding,
+                        bound_pm: bound,
+                        source: "pm",
+                        local_ref: localRef,
+                        readRecords,
+                        readCurrentOwner,
+                        readCurrentSource,
+                        readTrustedExecutor: () => certificates?.readTrustedExecutor(localRef),
+                        readCurrentOffer: () => certificates?.readCurrentOffer(localRef),
+                        verifyExecution: async (execution) => {
+                            if (hostVerifier === undefined)
+                                return undefined; // missing interface -> fail closed
+                            let proof;
+                            try {
+                                proof = await hostVerifier({
+                                    key,
+                                    source: "pm",
+                                    local_ref: localRef,
+                                    action_ref: execution.action_ref,
+                                    result_ref: execution.result_ref,
+                                    executor: execution.executor,
+                                    observed_effect: execution.observed_effect,
+                                    binding: execution.host_binding,
+                                });
+                            }
+                            catch {
+                                return undefined;
+                            }
+                            if (proof === undefined)
+                                return undefined;
+                            return {
+                                verifier_ref: proof.verifier_ref,
+                                target_digest: proof.target_digest,
+                                observed_effect: proof.observed_effect,
+                                confirmed: proof.effect_state === "known",
+                            };
+                        },
+                    });
+                    return reply({ ...outcome, gate_id: params.gate_id, target, source: "local" });
+                }
                 const unlock = await acquireLock(`${file}.lock`);
                 try {
                     if (!fs.existsSync(file)) {
@@ -2097,15 +2672,7 @@ export function registerPmGateFollowup(pi, projectDir, workers, watch, decide = 
                         },
                     },
                 };
-                const stillCurrent = () => {
-                    const now = readParent();
-                    return (now !== undefined &&
-                        canonicalStateJson(now) === canonicalStateJson(parent) &&
-                        (!sourceWorker ||
-                            followupWorkerEvidence(doc, workers, key, sourceWorker) === material.worker_execution) &&
-                        (!sourcePath ||
-                            (controlledPath(doc, sourcePath) && fs.readFileSync(sourcePath, "utf8") === originalTask)));
-                };
+                const stillCurrent = sourceStillCurrent;
                 if (params.action_event && params.request_ref) {
                     if (!stillCurrent())
                         return refuse("gate-or-authority-changed");
@@ -2117,6 +2684,7 @@ export function registerPmGateFollowup(pi, projectDir, workers, watch, decide = 
                     return reply({ ...action, gate_id: params.gate_id, target });
                 }
                 let taskBefore;
+                let requestOutcome;
                 const outcome = await resumeDecisionFollowup({
                     ...common,
                     observe_task: () => {
@@ -2143,10 +2711,27 @@ export function registerPmGateFollowup(pi, projectDir, workers, watch, decide = 
                             taskBefore,
                             signal,
                         });
+                        requestOutcome = outcome;
                         if (!stillCurrent())
                             return { available: false, reason: "unauthorized" };
-                        if (!outcome.payload.available)
-                            return { available: false, reason: outcome.payload.unavailable };
+                        if (!outcome.payload.available) {
+                            // F2: retain ONLY the frozen native effect facts of this real
+                            // reply (never the model text). Missing facts stay unknown.
+                            const observed = outcome.observation?.raw;
+                            const rawFacts = typeof observed === "object" && observed !== null && !Array.isArray(observed)
+                                ? observed
+                                : undefined;
+                            return {
+                                available: false,
+                                reason: outcome.payload.unavailable,
+                                effect_facts: {
+                                    attempts: rawFacts?.attempts,
+                                    transport_attempts: rawFacts?.transport_attempts,
+                                    business_decisions: rawFacts?.business_decisions,
+                                    replayed: rawFacts?.replayed,
+                                },
+                            };
+                        }
                         const answer = outcome.payload.selection?.id;
                         return answer
                             ? { available: true, request_ref: outcome.payload.decision_id, answer }
@@ -2155,6 +2740,94 @@ export function registerPmGateFollowup(pi, projectDir, workers, watch, decide = 
                 });
                 if (!stillCurrent())
                     return refuse("gate-or-authority-changed");
+                // No model task/run/claim is promoted here. source_card is an exact
+                // locator into the host's dispatch observations, independently from
+                // the DP envelope's deliberately task-less meta.task_key.
+                let submitOffer;
+                // F2/P1-02: a FRESH failure and a later duplicate ingress must share ONE
+                // conservative effect verdict. Missing/effect-bearing/unknown facts are
+                // never recovery evidence — on the first reply exactly as on a re-read of
+                // the retained row — and `disabled` keeps its own separate semantics. The
+                // verdict comes from our own real reply or the retained+corroborated
+                // facts, never from the reason string.
+                const failureEffect = outcome.state === "failed" && outcome.reason !== "disabled" ? outcome.failure_effect : undefined;
+                if (outcome.state === "failed" &&
+                    !params.action_event &&
+                    sourcePath &&
+                    localHost?.host &&
+                    localHost.submitHandle?.runtimeHost === localHost.host &&
+                    (requestOutcome !== undefined ||
+                        (outcome.duplicate &&
+                            (outcome.reason === "disabled" ||
+                                failureEffect === "known-no-effect" ||
+                                failureEffect === "unknown")))) {
+                    const host = localHost.host;
+                    const sourceInput = { key, claimId: window, cardPath: `tasks/${params.source_card}.md` };
+                    const source = host.readPmDispatchSource(sourceInput);
+                    if (source.ok && source.value.identity !== undefined) {
+                        const identity = source.value.identity;
+                        const parentGateBytes = fs.readFileSync(gatePath, "utf8");
+                        const configSignature = () => canonicalStateJson({
+                            autopilot: readConfig(projectDir),
+                            decide: readRealDecideConfigFacts(target, projectDir),
+                        });
+                        const revalidate = () => {
+                            try {
+                                const current = host.readPmDispatchSource(sourceInput);
+                                return {
+                                    identity,
+                                    configSignature: configSignature(),
+                                    hostSignature: current.ok ? current.value.signature : "unavailable",
+                                    trustedStop: !current.ok ||
+                                        !sourceStillCurrent() ||
+                                        fs.readFileSync(gatePath, "utf8") !== parentGateBytes ||
+                                        !decisionFollowupParentCurrent(common.lifecycle, binding, bound),
+                                };
+                            }
+                            catch {
+                                return {
+                                    identity,
+                                    configSignature: "unavailable",
+                                    hostSignature: "unavailable",
+                                    trustedStop: true,
+                                };
+                            }
+                        };
+                        submitOffer = localHost.submitHandle.prepareOffer({
+                            dp: target,
+                            identity,
+                            matterRef: source.value.matterRef,
+                            material,
+                            preparation,
+                            parentDecisionId: parentRef,
+                            parentJoin: {
+                                decision_id: parentRef,
+                                logical_id: binding.parent_logical_id,
+                                matter_ref: parent.matterRef,
+                                matter_version: parent.substantiveVersion,
+                            },
+                            feedbackEffectUnknown: requestOutcome?.decision_feedback?.effect_state === "unknown" || failureEffect === "unknown",
+                            revalidate,
+                        }).metadata;
+                        // F2 negative: an unknown/missing effect fact is NOT recovery
+                        // evidence — on the first reply as on a re-read. The same matter's offer
+                        // keeps the sticky unknown marker above, so its commit stays refused;
+                        // this ingress reports a refusal (with BOTH the host's own gap and the
+                        // effect gap) instead of a fabricated submittable offer.
+                        if (failureEffect === "unknown" && submitOffer !== undefined) {
+                            const gaps = [...(submitOffer.gaps ?? [])];
+                            if (!gaps.includes("effect-unknown-no-replay"))
+                                gaps.push("effect-unknown-no-replay");
+                            submitOffer = { ...submitOffer, submittable: false, gaps };
+                        }
+                    }
+                    else
+                        submitOffer = {
+                            submittable: false,
+                            submit_tool: "submit_decision_handoff",
+                            gaps: source.ok ? ["host.identity"] : source.gaps,
+                        };
+                }
                 const branch = outcome.answer;
                 const choiceBasis = preparation.basis_catalog.find((item) => item.id === outcome.basis_id)?.text;
                 const next = target === "dp-pm-steer" && branch && Object.hasOwn(STEER_NEXT, branch)
@@ -2166,6 +2839,7 @@ export function registerPmGateFollowup(pi, projectDir, workers, watch, decide = 
                     target,
                     pm_note: parent.pmNote,
                     parent_model_basis: parent.modelBasis,
+                    ...(submitOffer === undefined ? {} : { submit_offer: submitOffer }),
                     ...(outcome.state === "answered" && choiceBasis ? { selected_basis: choiceBasis } : {}),
                     ...(next ? { next } : {}),
                 });
@@ -2176,7 +2850,7 @@ export function registerPmGateFollowup(pi, projectDir, workers, watch, decide = 
         },
     });
 }
-export function pmActivate(pi, projectDir = process.cwd()) {
+export function pmActivate(pi, projectDir = process.cwd(), host, submitHandle) {
     const agenticdocRoot = resolveAgenticdocRoot(projectDir);
     const workerStore = new WorkerStore(agenticdocRoot);
     const ackStore = new AckStore(agenticdocRoot);
@@ -2186,6 +2860,9 @@ export function pmActivate(pi, projectDir = process.cwd()) {
     // widget are scoped to it — replacing the old global active-keys matching
     // that made every window notify about every active key.
     const watch = { key: undefined };
+    // Every successful PM-window write is journaled for the key's change set.
+    // Registration is PM-only: worker windows keep their own trace.log records.
+    registerPmWriteJournal(pi, projectDir, () => watch.key);
     const ui = { ctx: undefined };
     const refreshWatch = (ctx) => {
         if (!watch.key) {
@@ -2197,11 +2874,11 @@ export function pmActivate(pi, projectDir = process.cwd()) {
     // Register commands and tools during loading (safe — not action methods)
     registerPmKeyCommands(pi, indexStore, watch, refreshWatch, agenticdocRoot);
     registerPmSaveCommand(pi, indexStore, workerStore, watch, agenticdocRoot);
-    registerMwCommands(pi, projectDir, workerStore, ackStore, watch, agenticdocRoot);
+    registerMwCommands(pi, projectDir, workerStore, ackStore, watch, agenticdocRoot, undefined, indexStore);
     registerMwTools(pi, projectDir);
     registerAdvancePhaseTool(pi, projectDir, indexStore);
-    registerWorkerTools(pi, workerStore, ackStore, indexStore, agenticdocRoot, watch, projectDir);
-    registerPmGateFollowup(pi, projectDir, workerStore, watch);
+    registerWorkerTools(pi, workerStore, ackStore, indexStore, agenticdocRoot, watch, projectDir, undefined, undefined, undefined, host);
+    registerPmGateFollowup(pi, projectDir, workerStore, watch, undefined, { submitHandle, host });
     registerSwitchKeyTool(pi, indexStore, watch, refreshWatch, agenticdocRoot);
     registerWorkerCommands(pi, workerStore, indexStore, agenticdocRoot, watch, projectDir);
     // RAG tool surface (D-002): registration is structural — an empty enabled
@@ -2235,17 +2912,41 @@ export function pmActivate(pi, projectDir = process.cwd()) {
     // hand-set to EXECUTE while _index.parallel stayed at SPEC), so the edit is
     // blocked at the tool layer and the agent is pointed at the script.
     registerPmStateGuard(pi, projectDir, agenticdocRoot);
-    // Parallel-first protocol (mw-parallel-protocol): append the constant block
-    // to this run's system prompt. Appending (never replacing) preserves what
+    registerRollingGuard(pi, {
+        projectDir,
+        agenticdocRoot,
+        workerStore,
+        getWatchKey: () => watch.key,
+    });
+    let pendingCompactReanchor = false;
+    pi.on("session_compact", () => {
+        pendingCompactReanchor = true;
+    });
+    // Parallel-first protocol (mw-parallel-protocol) vs Rolling protocol:
+    // rolling keys inject ROLLING_PROTOCOL (suppressing PARALLEL_PROTOCOL);
+    // upfront/unbound keys keep PARALLEL_PROTOCOL. Appending preserves what
     // other extensions chained in before us.
     pi.on("before_agent_start", (event) => {
         const base = typeof event.systemPrompt === "string" ? event.systemPrompt : "";
-        if (base.includes(PARALLEL_PROTOCOL_MARKER))
-            return undefined;
-        return { systemPrompt: base === "" ? PARALLEL_PROTOCOL : `${base}\n\n${PARALLEL_PROTOCOL}` };
+        const key = watch.key ? claimedPmKey(projectDir, watch.key) : undefined;
+        const systemPrompt = buildPmRolePrompt(base, agenticdocRoot, key);
+        let message;
+        if (pendingCompactReanchor) {
+            pendingCompactReanchor = false;
+            const anchor = formatKeyGoalReanchor(agenticdocRoot, key);
+            if (anchor) {
+                message = { customType: GOAL_REANCHOR_ENTRY_TYPE, content: anchor, display: false };
+            }
+        }
+        if (systemPrompt !== base || message) {
+            return {
+                ...(systemPrompt !== base ? { systemPrompt } : {}),
+                ...(message ? { message } : {}),
+            };
+        }
     });
     // Start worker status poll loop (setInterval is safe; displaySummary inside fires later)
-    const pollHandle = startWorkerPollLoop(pi, workerStore, ackStore, indexStore, agenticdocRoot, watch, ui, POLL_INTERVAL_MS);
+    const pollHandle = startWorkerPollLoop(pi, workerStore, ackStore, indexStore, agenticdocRoot, watch, ui, POLL_INTERVAL_MS, (key, taskKey) => host?.consumeTerminalLocalReview(key, taskKey));
     // Session teardown stops the loop (review m3): a fresh runtime re-runs
     // pmActivate and starts a new one, so this only removes the zombie that
     // would keep ticking against a disposed context after /reload or session
@@ -2269,6 +2970,7 @@ export function pmActivate(pi, projectDir = process.cwd()) {
     // (`orphanedWarned`), so a newly orphaned key is still reported immediately
     // while a key that stays orphaned is not re-reported every turn.
     const dispatchAlarmsSeen = new Set();
+    const deliveredRefusals = new Set();
     const orphanedWarned = new Set();
     // T-22: `out-of-scope` notice dedup is per KEY (not per kind): a key left
     // unregistered with undispatched work must be reported once per session, not
@@ -2283,7 +2985,15 @@ export function pmActivate(pi, projectDir = process.cwd()) {
             orphanedWarned,
             // Per-task write-face refusals are recorded by the scan itself (one
             // ledger row each, never deduped); this only delivers the human alert.
-            onRefusal: (text) => deliverPmAlert(pi, text),
+            onRefusal: (text) => {
+                if (deliveredRefusals.has(text))
+                    return;
+                deliveredRefusals.add(text);
+                deliverPmAlert(pi, text);
+            },
+            onDispatchObserved: (facts) => {
+                host?.registerPmDispatch(facts);
+            },
             unregisteredWarned,
             // AC-022 (T-20): the product decides. A candidate whose own run.json
             // already ended (or is still live) is refused before any queue write;
@@ -2352,6 +3062,8 @@ export function pmActivate(pi, projectDir = process.cwd()) {
     });
     // Defer action method calls to after runner.initialize() (session_start fires post-init)
     pi.on("session_start", async (_event, ctx) => {
+        if (host !== undefined && submitHandle?.runtimeHost !== host)
+            console.error("[mw] PM submit handle is not bound to this window's runtime host; controlled writes fail closed");
         // Capture the UI context so the poll loop can render the bottom widget.
         ui.ctx = ctx;
         // Autopilot progress panel: auto-show for enabled projects so a stalled
@@ -2375,6 +3087,9 @@ export function pmActivate(pi, projectDir = process.cwd()) {
                 return;
             }
         }
+        const gate = inspectPlanGate(projectDir);
+        if (!gate.ok)
+            ctx.ui.notify(gate.output, "warning");
         // Auto-start mw background service if not already running.
         // After spawning, poll for the PID file so the agent's first turn doesn't
         // race against Python startup and falsely report mw as not running.

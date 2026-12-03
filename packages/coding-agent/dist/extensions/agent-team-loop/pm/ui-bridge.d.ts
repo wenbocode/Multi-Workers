@@ -1,7 +1,7 @@
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "../../../core/extensions/types.ts";
 import type { ModelRegistry } from "../../../core/model-registry.ts";
 import type { AckStore } from "../shared/ack-store.ts";
-import type { DecisionPreparation } from "../shared/decide-policy.ts";
+import { type DecisionPreparation } from "../shared/decide-policy.ts";
 import { CLAIM_GATE_DEFAULT, type Claim } from "../shared/dispatch-card.ts";
 import { type IndexStore } from "../shared/index-store.ts";
 import type { DoctorJson, MwCliResult } from "../shared/mw-runner.ts";
@@ -12,21 +12,23 @@ import { type WriteTargetShape } from "../shared/write-surface.ts";
 export { classifyWriteTargetShape, type WriteTargetShape } from "../shared/write-surface.ts";
 import { captureDecisionTaskState, type TaskStateSnapshot } from "./decision-task-state.ts";
 import { type DecisionLifecycleEnvelope, type LifecycleRunner } from "./decision-tool.ts";
+import { type DispatchTaskOptions } from "./task-dispatcher.ts";
 import { type DecidePolicy, type DecideRunner, type DecisionEnvelopeMeta, type Dp1TaskMaterial, type TriageResult } from "./triage-client.ts";
 export { captureDecisionTaskState };
-/** Owner key for a worker task — this window's own claim first, the shared
- * active pointer second. Explicit key wins (deliberate choice — no warning).
- * Otherwise, when this window watches a key whose _index.parallel row it
- * holds (claimId === this window's host:pid), dispatches land under that key
- * even when another window's later takeover made a different row the
- * globally-latest active one: single-active demote flips the shared pointer
- * between windows, but ownership does not move. A stale or foreign watch
- * (no claim held) falls back to the global active row — but never one held
- * live by another window (injecting work into another window's key is the
- * cross-window dispatch bug this guards); that case degrades to _scratch
- * with a warning. Then the degraded _index.md `active:` pointer, then
- * _scratch. */
-export declare function resolveOwnerKeyWithSync(pi: ExtensionAPI, indexStore: IndexStore, watch: PmWatchState, explicit: string | undefined, agenticdocRoot: string): string;
+import { type IssueCommandStore } from "./issue-command.ts";
+/** Owner key for a worker task. Explicit key wins (deliberate choice — the
+ * caller's `foreignLiveClaimRefusal` remains the real write-permission check);
+ * _scratch stays an owner-only namespace. Every implicit decision reads the
+ * authoritative `_index.parallel` STRICTLY: unsupported legacy/malformed rows,
+ * an unreadable authority and duplicate normalized identity rows fail closed to
+ * _scratch, and a reserved/illegal active name can never become a namespace.
+ * A valid watch (its own UNIQUE active row claimed by this exact window) is an
+ * explicit choice even with several own active rows (D-003); without one,
+ * multiple own active rows are ambiguous. The old `active:` scalar and the
+ * `_index.md` active_keys array are never authorization. Pure projection
+ * (D-002) still normalizes duplicate SET rows — this path decides IDENTITY,
+ * not the active_keys collection. */
+export declare function resolveOwnerKeyWithSync(pi: ExtensionAPI, indexStore: IndexStore, watch: PmWatchState, explicit: string | undefined, _agenticdocRoot: string): string;
 export declare function displaySummary(pi: ExtensionAPI, summary: string): void;
 /** Deliver a message into the conversation AND trigger a PM turn — the
  * shared "wake the PM" channel (finish calls and mid-run escalations).
@@ -496,6 +498,9 @@ export declare function planDispatchFrontmatter(input: {
     description?: string;
     model: string;
     modelReason: string;
+    /** Skip `.mw/window-model` when resolving `model: "main"` (non-pi-window
+     * callers such as Codex PM / MW Lite where `.mw/window-model` can be stale). */
+    skipWindowModel?: boolean;
     registry: ModelRegistry | undefined;
     /** Test seam for the DP-1 child (T-03): production callers omit it and the
      * triage client spawns the real `mw decide run`. */
@@ -507,6 +512,8 @@ export declare function planDispatchFrontmatter(input: {
     frontmatter: string;
     echo: string;
     triage: DispatchTriage | null;
+    strictModel?: string;
+    resolvedModel?: string;
 } | {
     ok: false;
     message: string;
@@ -643,8 +650,19 @@ export declare const DISPATCH_CARD_CODE = "dispatch-card";
  * PM read the code to tell an incomplete envelope apart from a declared-but-
  * unusable claims table. */
 export declare const DISPATCH_CLAIMS_CODE = "dispatch-claims";
-/** One of the two refusal codes {@link dispatchCardRefusal} renders. */
-export type DispatchCardRefusalCode = typeof DISPATCH_CARD_CODE | typeof DISPATCH_CLAIMS_CODE;
+/** Machine-readable refusal code for a read-only card that orders the worker to
+ * read a path the workspace does not have (mw-dispatch-card-read-paths). Its own
+ * code, not `dispatch-card`: the PM and `card_audit` tell an incomplete envelope
+ * apart from a card naming a missing read target. */
+export declare const DISPATCH_CARD_PATHS_CODE = "dispatch-card-paths";
+/** One of the refusal codes {@link dispatchCardRefusal} renders. */
+export type DispatchCardRefusalCode = typeof DISPATCH_CARD_CODE | typeof DISPATCH_CLAIMS_CODE | typeof DISPATCH_CARD_PATHS_CODE;
+/** Card types whose read targets are judged hard (D-002 of
+ * mw-dispatch-card-read-paths): `review` / `research` run without a shell and
+ * on a read budget, and the T-008 review burned its whole run on three wrong
+ * paths. They can search (`find` / `grep` / `ls`), so only what the card
+ * explicitly orders to read is judged; every other type gets the advisory. */
+export declare const READ_PATH_STRICT_TYPES: ReadonlySet<string>;
 /** Claims-gate mode (D-006 grey release): the calibrated default from
  * `shared/dispatch-card.ts`, upgraded to `enforce` by `MW_CLAIM_GATE`. */
 export type ClaimGateMode = typeof CLAIM_GATE_DEFAULT | "enforce";
@@ -700,6 +718,8 @@ export interface CardExtraSection {
  * card's unclassified sections (the §1.2 type extras) so the derived task.md
  * passes the SAME extras judge the service layer (G-3) runs. */
 export interface CardSections {
+    timeoutMin?: number;
+    parentWorkerRun?: string;
     context: string;
     requirements: string;
     deliverables: string;
@@ -837,6 +857,17 @@ export interface DispatchCardGate {
      * apart from "a claims block that produced zero claims" (must shout: the
      * worker will otherwise run with no verdict scope and no read budget). */
     claimsDeclared: boolean;
+    /** Read targets the card orders that do not exist (`card-path:<section>:<path>`),
+     * a neutral fact of the card: `undefined` when every ordered target resolves
+     * (and for a card that orders nothing). The caller decides per the resolved
+     * role — `readPathsRefusal` refuses a read-only role before any write, any
+     * other role proceeds and the receipt names the same items. */
+    readPathGaps?: string[];
+    /** Human command that refreshes the frozen sha256 of this card when the
+     * owning key's scope-review.json reviews it (mw-card-freeze-repair-chain).
+     * `undefined` when the key has no review for this card; the read-path refusal
+     * then keeps its original bytes. */
+    scopeReviewRefresh?: string;
 }
 /**
  * G-1 tool-layer gate (design §4): resolve the card path, judge the envelope
@@ -869,6 +900,7 @@ export declare function readDispatchCard(input: {
     agenticdocRoot: string;
     projectDir: string;
 }): DispatchCardGate;
+export declare function readPathsRefusal(gate: DispatchCardGate, type: string): string | undefined;
 /** Refusal text for an incomplete card (AC-007 fail-closed): names the code,
  * the missing items and the exact card path; says nothing was written. A
  * claims verdict (T-02/design §3.2) keeps the same structure under its own
@@ -884,6 +916,10 @@ export declare function dispatchCardRefusal(gate: DispatchCardGate): string;
  * all. It therefore reports `claims=0(unparsed)` plus the row errors rather
  * than staying quiet. */
 export declare function claimsReceiptLine(gate: DispatchCardGate): string;
+/** The advisory read-target receipt line (mw-dispatch-card-read-paths): appended
+ * ONLY when the card orders a missing read target and the resolved `type` is not
+ * refused for it, so every other receipt stays byte-identical. */
+export declare function readPathsReceiptLine(gate: DispatchCardGate, type: string): string;
 /** Single write point for one dispatch's task.md (contract C4). Both dispatch
  * entries — the `dispatch_worker` tool and the `/worker` command — go through
  * here so the pipeline (frontmatter merge, contract-section injection, mkdir,
@@ -942,6 +978,15 @@ export declare function writeDispatchTaskMd(deps: {
     path: string;
     injected: boolean;
 };
+/** An application-installed workflow adapter; never a model-supplied tool
+ * argument. Success replaces only the ordinary owner/phase-document checks. */
+export type WorkerDispatchAdapter = (ownerKey: string) => {
+    ok: true;
+    phase: string;
+} | {
+    ok: false;
+    reason: string;
+};
 /**
  * Register agent-callable tools for worker dispatch and task listing.
  * These complement the slash commands in registerWorkerCommands.
@@ -951,7 +996,7 @@ export declare function registerWorkerTools(pi: ExtensionAPI, workerStore: Worke
 triageRun?: DecideRunner, 
 /** T-08 test seam for the dp1 feedback writer; production omits it (the real
  * `mw decide lifecycle` child is the single write face). */
-lifecycleRun?: LifecycleRunner): void;
+lifecycleRun?: LifecycleRunner, dispatchAdapter?: WorkerDispatchAdapter, budgetHost?: DispatchTaskOptions["budgetHost"]): void;
 /** Register the agent-callable switch_key tool: same takeover as
  * /pm-key switch, callable mid-conversation. Tool description + prompt
  * guidelines teach the agent when to call it (explicit user request, or
@@ -1014,6 +1059,8 @@ export declare function parseTargetSetFlags(parts: string[]): TargetSetFlags | n
  * is injectable for tests. set/clear remind that dual mode applies on the
  * NEXT worker spawn — no serve restart needed (launcher resolves per spawn). */
 export declare function runMwTargetCommand(ctx: ExtensionCommandContext, projectDir: string, argsText: string, runner?: (projectDir: string, args: string[]) => MwCliResult): Promise<void>;
+/** /mw ue-deploy — closed argv forwarding; only execute needs explicit consent. */
+export declare function runMwUeDeployCommand(ctx: ExtensionCommandContext, projectDir: string, argsText: string, runner?: (projectDir: string, args: string[]) => MwCliResult): Promise<void>;
 /** Parsed /mw partition set flags. `roots` keeps the raw NAME=DIR values in
  * command-line order (repeatable flag — order is forwarded verbatim). */
 export interface PartitionSetFlags {
@@ -1043,7 +1090,7 @@ export declare function runMwPartitionCommand(ctx: ExtensionCommandContext, proj
 export declare function runMwModelCommand(ctx: ExtensionCommandContext, projectDir: string, argsText: string, runner?: (projectDir: string, args: string[]) => MwCliResult): Promise<void>;
 /** /mw command description (exported so the registration test can assert the
  * RAG branch stays documented — VC-311). */
-export declare const MW_COMMAND_DESCRIPTION = "Control mw: context / concurrency / proxy / build / init / start / stop / restart / status / doctor / update / target / partition / model / thinking / decide / rag / stats / run-detached / ack";
+export declare const MW_COMMAND_DESCRIPTION = "Control mw: context / concurrency / proxy / build / init / start / stop / restart / status / version / runtime / doctor / update / target / ue-deploy / partition / ue-continue-develop-frame install / model / thinking / plan / decide / rag / stats / pm-state compact / run-detached / ack / trim [task] / replan [task] / issue (report|retry|status|update|reply|bind), dev inbox [id]";
 /** Lines of `mw rag` output shown before truncation (D-307): the notify channel
  * is narrow, and `rag list` / `rag audit` outputs can be long. */
 export declare const RAG_OUTPUT_MAX_LINES = 30;
@@ -1130,7 +1177,15 @@ export declare const DECIDE_CONCLUSIONS: readonly ["finalize", "continue", "user
  * `sign` takes no conclusion: the decision model produces it during the write,
  * so no caller-supplied positional remains to validate. The second line
  * documents the read-only forwards (T12a): they need no key and therefore split
- * off before the watched-key requirement. */
+ * off before the watched-key requirement. The five control faces (on/off/probe
+ * and dp on/off) are project-level too: no watched key, closed argv, and they
+ * require a TUI window (mode=tui) with an interactive UI. The four new writes
+ * (on/off, dp on/off) additionally await `ctx.ui.confirm === true`; a P0 OPEN
+ * needs a second, independent risk confirmation showing registry
+ * p0_consequences, and only then appends `--i-understand-p0` inside the window.
+ * `probe --json` is a read-only diagnostic (may send one paid request) and is
+ * never a business decision or QG verdict. Legacy show/sign keep their headless
+ * behavior and need no UI confirmation. */
 export declare const DECIDE_USAGE: string;
 /** The four closed read-only forwards of the window face (T12a/AC-001/AC-017).
  * Python stays the single source of parsing, rendering and of the (zero) writes. */
@@ -1152,9 +1207,27 @@ export type ParsedDecideArgs = {
 } | {
     action: "monitor";
 } | {
+    action: "on";
+} | {
+    action: "off";
+} | {
+    action: "probe";
+} | {
+    action: "dp-on";
+    dp: string;
+} | {
+    action: "dp-off";
+    dp: string;
+} | {
     action: "usage";
     error: string;
 };
+/** Registry tiers the Python `dp show <id> --json` payload may report. The
+ * window never hardcodes a dp id or its tier: the registry pre-check is the
+ * single authority for the P0 confirmation flag. */
+export declare const DECIDE_DP_TIERS: readonly ["P0", "P1", "P2"];
+export type DecideDpTier = (typeof DECIDE_DP_TIERS)[number];
+export declare function isSafeDecideDpId(id: string): boolean;
 /** One accepted read-only forward: the action plus the exact Python argv. */
 export interface DecideForward {
     action: DecideForwardAction;
@@ -1167,7 +1240,9 @@ export interface DecideForward {
  * returned vector verbatim, so `--write`, `--json`, `--live`, `--rows`, output
  * paths and monitor status/stop arguments are structurally unrepresentable —
  * a crafted tail can never reach Python (design §5.1: only dp list/show/export
- * and bare monitor are allowed in the window).
+ * and bare monitor are allowed in the window). The new control faces
+ * (on/off/probe, dp on/off) are deliberately NOT read-only forwards: they are
+ * handled earlier by their own fixed argv + confirmation path.
  */
 export declare function decideForwardArgs(parsed: ParsedDecideArgs): DecideForward | null;
 /**
@@ -1250,6 +1325,35 @@ export declare function parseDecideSignOutcome(output: string): DecideSignOutcom
 /** Human reason of an unsigned run: the JSON `note` (decision model unavailable)
  * or the plain line Python prints before the payload (`signoff: disable`). */
 export declare function parseDecideUnsignedReason(output: string, payload: DecidePreview | null): string;
+/** `mw decide probe --json` verdict. `exit 0` alone is NOT availability: every
+ * diagnostic row must be an object with verdict exactly `ok` and a 2xx numeric
+ * HTTP status, and the array must be non-empty. Anything else is a warning or
+ * an error, never a green light (and never a QG verdict). */
+export interface DecideProbeVerdict {
+    ok: boolean;
+    rows: number;
+    reason: string;
+    /** Raw JSON of each diagnostic row, kept verbatim for display. */
+    diagnostics: string[];
+}
+export declare function parseDecideProbeOutput(output: string): DecideProbeVerdict;
+/** Registry metadata of `mw decide dp show <id> --json`. The WHOLE output must
+ * be one top-level JSON object: no array wrapping, no banner/garbage prefix or
+ * suffix and no extraction of an inner `{...}`. The id must match the requested
+ * dp, the tier must be P0/P1/P2, and p0_consequences must be a string or null;
+ * a malformed payload fails closed before any write. */
+export interface DecideDpMetadata {
+    id: string;
+    tier: DecideDpTier;
+    p0_consequences: string;
+}
+export declare function parseDecideDpMetadata(output: string, dp: string): {
+    ok: true;
+    metadata: DecideDpMetadata;
+} | {
+    ok: false;
+    reason: string;
+};
 /**
  * `/mw decide show|sign` — the window face of the decision-model sign-off
  * (mw-signoff-decide-only: the decision model signs, nothing else does).
@@ -1272,10 +1376,52 @@ export declare function parseDecideUnsignedReason(output: string, payload: Decid
  * the control root. The runner is injectable so every branch is provable
  * without a spawn.
  *
+ * The five control faces (on/off/probe, dp on/off) are handled BEFORE these
+ * read-only forwards and BEFORE the watched-key guard: they are project-level,
+ * use fixed argv only, and require a TUI window + interactive UI before any
+ * spawn; the four writes additionally await `ui.confirm(true)`.
+ *
  * Every result is also returned as text: `ctx.ui.notify` is a no-op without a
  * UI (headless / `-p` / worker), so the `/mw` handler puts the return value into
  * the transcript instead (AC-007 — no silent loss).
  */
 export declare function runMwDecideCommand(ctx: ExtensionCommandContext, projectDir: string, argsText: string, deps?: DecideCommandDeps): Promise<string>;
-export declare function registerMwCommands(pi: ExtensionAPI, projectDir: string, workerStore: WorkerStore, ackStore: AckStore, watch: PmWatchState, agenticdocRoot: string): void;
+/** Visible text rows in the scrollable FULL preview overlay. */
+export declare const ISSUE_PREVIEW_VIEWPORT_LINES = 16;
+/** Injectable offline seam. Production leaves everything undefined: the store
+ * is createIssueCommandStore() (reads the REAL process env incl. PI_WORKER_TASK)
+ * and the dev-root locator reads the REAL machine pointer path. */
+export interface IssueWireDeps {
+    /** A real IssueStore over temp fixtures; default = production store. */
+    readonly store?: IssueCommandStore;
+    /** Explicit pointer path for offline dev-root fixtures; default = real. */
+    readonly pointerFile?: string;
+    /** Deterministic tz-aware window clock; default = new Date().toISOString(). */
+    readonly now?: () => string;
+}
+export interface IssueWindowFacts {
+    readonly role: "pm" | "unknown";
+    readonly trustedWindow: boolean;
+    readonly writeAuthorized: boolean;
+    readonly reason: string | null;
+}
+/** REAL provenance for the T-04 trusted-window gate: PM registration path
+ * (registerMwCommands), non-worker (PI_WORKER_TASK unset), mode=tui, hasUI.
+ * Nothing is read from command arguments or a model claim; no field defaults
+ * to true. RPC/print/json/unknown mode, no-UI and worker windows are refused. */
+export declare function issueWindowFacts(ctx: Pick<ExtensionCommandContext, "mode" | "hasUI">, env?: NodeJS.ProcessEnv): IssueWindowFacts;
+/** devRoot/dev actor ONLY when the real canonical current-project root equals
+ * the VALIDATED dev root (explicit pointer + repo markers). An ordinary project
+ * that merely holds a pointer to the dev repo resolves mode=external -> null,
+ * so update AND the dev-only inbox read are refused. bind is a first-time
+ * explicit candidate from the dev repo's OWN window (the binder still validates
+ * caller==candidate + markers + a real confirmation); it never declares the
+ * current project authoritative. T-09B: `inbox` uses the SAME validated local
+ * root as `update`, but only for a pure read of the authority events directory;
+ * the store re-checks the dev identity independently. */
+export declare function issueDevRootForSub(sub: string | null, projectRoot: string, pointerFile: string | undefined): string | null;
+/** /mw issue <args> pi-window entry. Returns the user-facing text so a headless
+ * caller can put it in the transcript (no silent loss). */
+export declare function runMwIssueCommand(ctx: ExtensionCommandContext, projectDir: string, argsText: string, deps?: IssueWireDeps): Promise<string>;
+export declare function registerMwCommands(pi: ExtensionAPI, projectDir: string, workerStore: WorkerStore, ackStore: AckStore, watch: PmWatchState, agenticdocRoot: string, issueDeps?: IssueWireDeps, indexStore?: IndexStore): void;
 //# sourceMappingURL=ui-bridge.d.ts.map

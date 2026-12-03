@@ -1375,7 +1375,30 @@ export function readWorkerReachability(taskDir, ownerKey, taskKey) {
                 typeof decisionId !== "string" ||
                 !/^dp-w-check-task:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(decisionId))
             return undefined;
-        return { taskKey, decisionId, choice, reason, completed, remaining, blockers, evidence };
+        const observed = run.local_reachability;
+        const local = observed?.source === "worker-local" &&
+            typeof observed.local_ref === "string" &&
+            observed.local_ref.trim() &&
+            ["continue", "investigate", "terminate"].includes(observed.choice) &&
+            typeof observed.activity === "boolean"
+            ? {
+                source: "worker-local",
+                localRef: observed.local_ref,
+                choice: observed.choice,
+                activity: observed.activity,
+            }
+            : undefined;
+        return {
+            taskKey,
+            decisionId,
+            choice,
+            reason,
+            completed,
+            remaining,
+            blockers,
+            evidence,
+            ...(local === undefined ? {} : { local }),
+        };
     }
     catch {
         return undefined;

@@ -694,7 +694,7 @@ export function validateDecisionMeta(meta) {
  * apply there), and no new client ceiling may be invented before the four-case
  * measurement. Shape validation still happens here, so a malformed material is
  * refused before any spawn. */
-export function prepareDecisionEnvelope(dpId, material, meta, maxBytes = 0, preparation, context, parentDecisionRef) {
+export function prepareDecisionEnvelope(dpId, material, meta, maxBytes = 0, preparation, context, parentDecisionRef, deferCandidateCoverage = false) {
     const refusal = decisionIdRefusal(dpId);
     if (refusal)
         return { ok: false, reason: refusal, missing: ["dp"] };
@@ -716,11 +716,24 @@ export function prepareDecisionEnvelope(dpId, material, meta, maxBytes = 0, prep
         return {
             ok: false,
             reason: TRIAGE_REASON_INPUT_INCOMPLETE,
-            missing: validated.issues.map((issue) => issue.field),
+            missing: validated.issues.filter((issue) => issue.code === "missing").map((issue) => issue.field),
+            material_issues: validated.issues,
         };
-    const problems = preparationProblems(dpId, validated.material, preparation, context);
-    if (!preparation || problems.length)
-        return { ok: false, reason: TRIAGE_REASON_INPUT_INCOMPLETE, missing: problems };
+    const materialRefIssues = [];
+    const choiceIssues = [];
+    const problems = preparationProblems(dpId, validated.material, preparation, context, materialRefIssues, choiceIssues);
+    const awaitingSourceDiagnostics = deferCandidateCoverage &&
+        problems.length === 1 &&
+        problems[0] === "preparation.basis_catalog" &&
+        choiceIssues.some((issue) => issue.code === "missing" && issue.field === problems[0]);
+    if (!preparation || (problems.length && !awaitingSourceDiagnostics))
+        return {
+            ok: false,
+            reason: TRIAGE_REASON_INPUT_INCOMPLETE,
+            missing: problems.filter((field) => !choiceIssues.some((issue) => issue.field === field && issue.code !== "missing")),
+            ...(choiceIssues.length ? { material_issues: choiceIssues } : {}),
+            ...(materialRefIssues.length ? { material_ref_issues: materialRefIssues } : {}),
+        };
     let bytes;
     try {
         bytes = canonicalStateBytes({ material, preparation, context });
@@ -807,8 +820,12 @@ export function triageDispatchEnvelope(input) {
         if (!policy.enabled || !policy.dp1Enabled)
             return unavailable("disabled");
         const prepared = prepareDecisionEnvelope(input.dpId, input.material, input.meta, input.maxBytes, input.preparation, input.context);
-        if (!prepared.ok)
-            return refused(prepared.reason, prepared.missing, []);
+        if (!prepared.ok) {
+            const result = refused(prepared.reason, prepared.missing, []);
+            if (prepared.material_issues?.length)
+                result.material_issues = prepared.material_issues;
+            return result;
+        }
         const run = input.run ?? runDecideMw;
         const request = {
             projectDir: input.projectDir,

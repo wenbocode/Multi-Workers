@@ -39,6 +39,7 @@
 import * as fs from "node:fs";
 import { type ProxyStatus } from "../shared/codex-proxy.ts";
 import { type ConcurrencySnapshot } from "../shared/concurrency-view.ts";
+import { type RollingBudgetSnapshot } from "../shared/rolling-budget.ts";
 import { type WorkerEntry } from "../shared/worker-store.ts";
 import { type BlockerClass, type ConfigResult, type GateReason, type RoadmapResult, type TimelineEvent } from "./status-model.ts";
 /** Widget id for the monitor panel (the watch widget is
@@ -206,6 +207,7 @@ export interface MonitorAutopilot {
 export interface MonitorSnapshot {
     proxy?: ProxyStatus;
     concurrency?: ConcurrencySnapshot;
+    rollingBudgets?: RollingBudgetSnapshot[];
     serve: MonitorServe;
     conductor: MonitorConductor;
     autopilot: MonitorAutopilot;

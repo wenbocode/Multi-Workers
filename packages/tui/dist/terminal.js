@@ -373,6 +373,15 @@ export class ProcessTerminal {
             }
         }
     }
+    waitForOutputDrain(onDrain) {
+        const output = process.stdout;
+        if (!output.writableNeedDrain)
+            return undefined;
+        output.once("drain", onDrain);
+        return () => {
+            output.removeListener("drain", onDrain);
+        };
+    }
     get columns() {
         return process.stdout.columns || Number(process.env.COLUMNS) || 80;
     }

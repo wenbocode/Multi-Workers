@@ -24,17 +24,34 @@ export declare const DISPATCH_ROLE_BY_TYPE: Record<string, string>;
 export declare const DISPATCHABLE_TYPES: readonly ["coding", "review", "research", "rag-research", "vision", "decide_prepare"];
 /** Role for a declared task type (unknown -> coding, same as the Python chain). */
 export declare function roleForTaskType(taskType: string): string;
+/** Whether the model can be applied without changing the worker's CLI. */
+export declare function modelValueCompatible(cli: string, value: string): boolean;
 /** Record the current window model for the launcher's inheritance chain
  * (.mw/window-model, "prefix/model-id", last writer wins). No-op outside
  * framework projects or for providers outside the mapped namespace (an
  * unmapped provider would be an inert value on the Python side anyway). */
 export declare function recordWindowModel(cwd: string, model: Model<any> | undefined): void;
-/** One role's value out of .mw/dispatch.yml, or null.
- * Hand-parses the narrow mw-model-owned format (flat `models:` mapping
- * written by `mw model set`) — the file is machine-written, so a strict
- * reader keeps the bundle yaml-free. Missing file, missing role, and a role
- * outside the `models:` block all return null (the chain just falls through). */
+/** Read the same worker model settings and role values as the launcher. */
+export declare function readDispatchModelConfig(cwd: string): {
+    models: Record<string, string>;
+    strict: boolean;
+};
+/** One configured role's model, or null when unset. */
 export declare function readRoleModel(cwd: string, role: string): string | null;
+/** Last model recorded by a non-worker pi window (.mw/window-model,
+ * "prefix/model-id", last writer wins). "" when absent/unreadable. */
+export declare function readWindowModel(cwd: string): string;
+/** Resolve the dispatch alias `main`: current PM window model (.mw/window-model)
+ * first, then dispatch.yml `models.main` fallback. When `skipWindowModel` is
+ * set (e.g. Codex PM / non-pi-window dispatch), only `models.main` is consulted
+ * so a stale pi `.mw/window-model` is never inherited. Only values compatible
+ * with `cli` qualify; returns empty value/source when neither applies. */
+export declare function resolveMainModelAlias(cwd: string, cli: string, models?: Record<string, string>, options?: {
+    skipWindowModel?: boolean;
+}): {
+    value: string;
+    source: "window" | "config" | "";
+};
 /** The configured `main` role from .mw/dispatch.yml, or null. */
 export declare function readMainModelConfig(cwd: string): string | null;
 /** Result of dispatch-time model-value validation. */

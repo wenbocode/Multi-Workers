@@ -247,7 +247,9 @@ export function matchesWriteScopeEntry(projectRoot, entry, absoluteTarget) {
     if (normalized === "")
         return false;
     if (GLOB_MAGIC_RE.test(normalized)) {
-        const relative = path.relative(projectRoot, absoluteTarget).replaceAll("\\", "/");
+        const relative = path
+            .relative(normalizeForCompare(projectRoot, projectRoot), absoluteTarget)
+            .replaceAll("\\", "/");
         const forward = absoluteTarget.replaceAll("\\", "/");
         const glob = normalized.replaceAll("\\", "/");
         if (minimatch(relative, glob) || minimatch(forward, glob))

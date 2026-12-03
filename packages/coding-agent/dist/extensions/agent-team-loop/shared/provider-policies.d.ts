@@ -13,6 +13,7 @@ export interface ProviderPolicyHooks {
     controller?: ProviderContextPolicy;
     nativeSummarySignals?: WeakSet<AbortSignal>;
     automaticNativeSummarySignals?: WeakSet<AbortSignal>;
+    nativeSummaryModel?: (signal: AbortSignal) => Model<Api> | undefined;
     policyFailure?: (model: Model<Api>, error: unknown) => AssistantMessage | undefined;
     nativeSummaryFailure?: (model: Model<Api>, response: AssistantMessage, signal: AbortSignal | undefined, failure?: unknown, report?: NativeSummaryReport) => AssistantMessage | undefined;
     nativeSummaryComplete?: (model: Model<Api>, report: NativeSummaryReport, signal: AbortSignal | undefined) => void;

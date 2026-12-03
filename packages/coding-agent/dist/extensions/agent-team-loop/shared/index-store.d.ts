@@ -142,11 +142,34 @@ export interface IndexEntry {
     desc: string;
     updated: string;
 }
+/** Raised when the ORIGINAL `_index.parallel` cannot be interpreted without
+ * dropping data. Callers holding the index lock refuse with ZERO writes: there
+ * is no legacy 5-column migration and no "parse what we can, rewrite the rest"
+ * path (T-07 / F-01). */
+export declare class IndexAuthorityError extends Error {
+    readonly code: string;
+    constructor(code: string, message: string);
+}
 export declare class IndexStore {
     private readonly filePath;
+    private readonly mdPath;
     private readonly lockPath;
     constructor(agenticdocRoot: string);
+    /** Set-level tolerant read: unsupported legacy/malformed lines are ignored,
+     * never migrated. It is NOT an identity/permission source — see
+     * {@link readAuthorityRows} and {@link authorityRefusalFor}. */
     readAll(): IndexEntry[];
+    /** Strict identity read of the ORIGINAL authority. For a mutation this MUST
+     * run inside the shared lock and BEFORE the first write: an unsupported row
+     * then refuses with zero writes instead of being discovered after the
+     * authority rename. */
+    readAuthorityRows(): IndexEntry[];
+    private readRawAuthority;
+    /** Identity-level verdict for ONE target key, used by the cross-key write
+     * guard before it may look at a claim. A duplicate normalized target is
+     * ambiguous and corrupt authority is unusable: both refuse (stable code),
+     * so no caller can act on an arbitrary first matching row. */
+    authorityRefusalFor(key: string): string | null;
     upsert(entry: IndexEntry): Promise<void>;
     /** Atomically claim `key` for `self`: liveness check, optional demote of
      * other active rows, upsert, and a post-write disk verification — all
@@ -155,17 +178,21 @@ export declare class IndexStore {
      * claim blocks us (ui-bridge claimState; injected to keep this store free
      * of host/os dependencies). */
     claim(key: string, self: string, heldLive: (claimId: string) => boolean, opts?: ClaimOptions): Promise<ClaimOutcome>;
-    /** Serialize rows back to _index.parallel, preserving AgenticTask header
-     * lines. Callers must hold the index lock. */
+    /** Serialize rows back to _index.parallel and project EVERY active key to
+     * _index.md. Callers must hold the index lock: both replacements share one
+     * locked mutation. The ORIGINAL bytes are re-validated here (defence in
+     * depth) BEFORE the authority rename, so an unsupported row can never be
+     * discovered after a write. The projection is prepared first so bad
+     * authority data also fails with zero writes; a filesystem failure after the
+     * authority rename is reported as a partial write rather than a success. */
     private writeRows;
     findByKey(key: string): IndexEntry | undefined;
-    /** The currently active row, if any (single-active discipline).
-     * Legacy divergence can leave several active rows; the most recently
-     * updated one wins (ties: the later row in file order). TS rows carry
-     * ISO-UTC `updated` while update_index.py writes local "YYYY-MM-DD HH:MM",
-     * so compare via Date.parse rather than lexicographic order. Exposes the
-     * full row so callers can also read its claimId (owner resolution must
-     * distinguish "our" active row from another live window's). */
+    /** Legacy global display helper: the most recently updated active row wins
+     * (ties: the later row in file order). It is NOT an owner/permission source.
+     * Multi-window owner resolution must filter authoritative active rows by the
+     * exact current-window ClaimId instead. TS rows carry ISO-UTC `updated`
+     * while update_index.py writes local "YYYY-MM-DD HH:MM", so compare via
+     * Date.parse rather than lexicographic order. */
     activeEntry(): IndexEntry | undefined;
     activeKey(): string | undefined;
 }
@@ -173,9 +200,10 @@ export interface ClaimOutcome {
     ok: boolean;
     /** Present when ok=false: the claim that blocked or beat us. */
     blockedBy?: string;
-    /** Present when ok=false and the refusal was the key NAME itself (AC-006):
-     * stable {@link keyNameRefusal} code (`reserved-key-name`,
-     * `key-illegal-shape`, `key-path-escape`, `empty-key`). */
+    /** Present when ok=false and the refusal happened before any write: a stable
+     * {@link keyNameRefusal} code (`reserved-key-name`, `key-illegal-shape`,
+     * `key-path-escape`, `empty-key`), or T-07's `unsupported-authority-row` /
+     * `authority-unreadable` / `duplicate-target-key` authority codes. */
     refusal?: string;
     /** Present when ok=true and the request hit an existing row that differs
      * from it only by case (A6): the stored, first-written spelling. The claim
@@ -196,8 +224,9 @@ export interface ClaimOptions {
     /** Flip the target row to "active". Quiet re-claims keep the row's status. */
     activate?: boolean;
 }
-/** Read the degraded-mode `active:` pointer from `_index.md`. Fallback for
- * owner-key resolution when `_index.parallel` has no active row. Returns
- * undefined when the file or the line is missing. */
-export declare function readIndexMdActive(agenticdocRoot: string): string | undefined;
+/** Read the complete `_index.md` active_keys collection. The Markdown file is
+ * a projection, never an identity/authorization source. Missing files, the old
+ * `active:` scalar, bad/non-canonical JSON, reserved/illegal names and duplicate
+ * normalized keys all fail closed. */
+export declare function readIndexMdActiveKeys(agenticdocRoot: string): string[];
 //# sourceMappingURL=index-store.d.ts.map

@@ -105,6 +105,7 @@ export class TuiBase extends Container {
     onDebug;
     renderRequested = false;
     renderTimer;
+    cancelOutputDrain;
     lastRenderAt = 0;
     static MIN_RENDER_INTERVAL_MS = 16;
     showHardwareCursor = process.env.PI_HARDWARE_CURSOR === "1";
@@ -474,6 +475,9 @@ export class TuiBase extends Container {
     }
     stop(options = {}) {
         this.stopped = true;
+        this.renderRequested = false;
+        this.cancelOutputDrain?.();
+        this.cancelOutputDrain = undefined;
         if (this.renderTimer) {
             clearTimeout(this.renderTimer);
             this.renderTimer = undefined;
@@ -487,12 +491,18 @@ export class TuiBase extends Container {
         this.afterTerminalStop(options);
     }
     renderNow(force = false) {
+        if (this.stopped)
+            return;
         if (force)
             this.resetRenderState();
         this.renderRequested = false;
         if (this.renderTimer) {
             clearTimeout(this.renderTimer);
             this.renderTimer = undefined;
+        }
+        if (this.deferRenderForOutput()) {
+            this.renderRequested = true;
+            return;
         }
         this.lastRenderAt = performance.now();
         this.doRender();
@@ -509,6 +519,8 @@ export class TuiBase extends Container {
                 if (this.stopped || !this.renderRequested) {
                     return;
                 }
+                if (this.deferRenderForOutput())
+                    return;
                 this.renderRequested = false;
                 this.lastRenderAt = performance.now();
                 this.doRender();
@@ -524,6 +536,8 @@ export class TuiBase extends Container {
         if (this.stopped || this.renderTimer || !this.renderRequested) {
             return;
         }
+        if (this.deferRenderForOutput())
+            return;
         const elapsed = performance.now() - this.lastRenderAt;
         const delay = Math.max(0, TuiBase.MIN_RENDER_INTERVAL_MS - elapsed);
         this.renderTimer = setTimeout(() => {
@@ -531,6 +545,8 @@ export class TuiBase extends Container {
             if (this.stopped || !this.renderRequested) {
                 return;
             }
+            if (this.deferRenderForOutput())
+                return;
             this.renderRequested = false;
             this.lastRenderAt = performance.now();
             this.doRender();
@@ -538,6 +554,15 @@ export class TuiBase extends Container {
                 this.scheduleRender();
             }
         }, delay);
+    }
+    deferRenderForOutput() {
+        if (!this.cancelOutputDrain) {
+            this.cancelOutputDrain = this.terminal.waitForOutputDrain?.(() => {
+                this.cancelOutputDrain = undefined;
+                this.scheduleRender();
+            });
+        }
+        return this.cancelOutputDrain !== undefined;
     }
     handleTerminalInput(data) {
         if (this.consumeOsc11BackgroundResponse(data)) {

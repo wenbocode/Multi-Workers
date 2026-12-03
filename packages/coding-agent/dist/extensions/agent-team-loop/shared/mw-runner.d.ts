@@ -268,6 +268,9 @@ export type MwCliResult = {
 };
 /** `mw.py target <args...>` — dual-workspace config (show / set / clear / on / off). */
 export declare function targetMw(projectDir: string, args: string[]): MwCliResult;
+/** `mw.py ue-deploy <args...>` — execute may include bounded toolchain validation. */
+export declare function ueDeployMw(projectDir: string, args: string[]): MwCliResult;
+export declare function pmStateMw(projectDir: string, args: string[], summary?: string): MwCliResult;
 /** `mw.py partition <args...>` — partition-workspace config (set / show / clear / on / off). */
 export declare function partitionMw(projectDir: string, args: string[]): MwCliResult;
 /** `mw.py model <args...>` — dispatch model defaults (show / set / clear) and the
@@ -291,6 +294,7 @@ export declare function thinkingMw(projectDir: string, args: string[]): MwCliRes
  * `--project=<control root>` is appended once so the dp table, the archive tail
  * and the monitor identity resolve against this window's project. */
 export declare function decideMw(projectDir: string, args: string[]): MwCliResult;
+export declare function prepareDecisionMw(projectDir: string, input: object): MwCliResult;
 /** `mw.py stats [args...]` — token + wall-clock attribution over a time window
  * (mw-usage-monitor T-04/AC-006). Thin wrapper: Python owns the ledger scan,
  * the window/filter semantics and the rendering; the TS side only forwards the

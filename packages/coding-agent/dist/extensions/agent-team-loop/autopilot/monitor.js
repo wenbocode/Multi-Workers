@@ -42,6 +42,7 @@ import { formatProxyStatus, proxySnapshot } from "../shared/codex-proxy.js";
 import { readConcurrencySnapshot, renderConcurrencyLines, taskQueueStatus, } from "../shared/concurrency-view.js";
 import { IndexStore } from "../shared/index-store.js";
 import { getMwStatus, readServeMeta, serveStaleness } from "../shared/mw-runner.js";
+import { formatRollingBudgetLine, readActiveRollingBudgets, } from "../shared/rolling-budget.js";
 import { WorkerStore, workerBelongsToKey, workerOwnerKey } from "../shared/worker-store.js";
 import { BEAT_EV, blockedOnHuman, blockerClassOf, configPath, DEFAULT_CONFIG, deriveGateReason, GATE_SCOPE_UNRESOLVED, gatesDir, isStageTerminal, readConfig, readGateReminders, readRoadmap, reminderCountForGate, TERMINAL_WORKER_STATUSES, timelinePath, } from "./status-model.js";
 /** Widget id for the monitor panel (the watch widget is
@@ -412,6 +413,8 @@ export function readMonitorState(projectDir, nowMs, deps) {
         gateKeys: gates.map((g) => g.key),
         nonTerminalByKey,
     });
+    const agenticdocDir = path.join(projectDir, ".agenticdoc");
+    const rollingBudgets = readActiveRollingBudgets(agenticdocDir, new IndexStore(agenticdocDir), nowMs);
     // G4 AC-015 (D-017): stamp the frame here so ANY caller of readMonitorState
     // gets a self-attesting snapshot; startMonitor then advances `tickCount`
     // and re-stamps `collectedAtMs` with its own (possibly injected) clock.
@@ -419,6 +422,7 @@ export function readMonitorState(projectDir, nowMs, deps) {
         serve,
         proxy: proxySnapshot(projectDir),
         concurrency: readConcurrencySnapshot(),
+        ...(rollingBudgets.length > 0 ? { rollingBudgets } : {}),
         conductor,
         autopilot,
         workers,
@@ -995,6 +999,11 @@ export function renderMonitorLines(s) {
     lines.push(...formatProxyStatus(s.proxy).map((line) => trunc(line, MONITOR_LINE_MAX)));
     if (s.concurrency) {
         lines.push(...renderConcurrencyLines(s.concurrency, s.collectedAtMs ?? 0).map((line) => trunc(line, MONITOR_LINE_MAX)));
+    }
+    if (s.rollingBudgets && s.rollingBudgets.length > 0) {
+        for (const budget of s.rollingBudgets) {
+            lines.push(trunc(formatRollingBudgetLine(budget, { prefix: "rolling: ", includeKey: true }), MONITOR_LINE_MAX));
+        }
     }
     // G4 AC-017 (D-018): a degraded frame says so on its own line — the payload
     // below stays the last known truth, the diagnostic is explicit and in-frame

@@ -6,11 +6,13 @@ import { createLocalCodexPayload } from "./codex-local.js";
 import { LOCAL_CODEX_PROVIDER } from "./codex-proxy.js";
 import { ContextBudgetError, computeContextBudget } from "./context-budget.js";
 import { ContextController, contextPolicyFailureMessage, MwContextPolicyError, } from "./context-controller.js";
+import { projectFileHistoryMessages, projectNativeFileHistory } from "./context-file-history.js";
 import { CONTEXT_POLICY_FIELDS, DELEGATED_CONTEXT_FIELDS, resolveContextPolicy, updateContextPolicy, } from "./context-policy.js";
 import { NATIVE_SUMMARY_POLICY } from "./native-summary-policy.js";
 import { installProviderPolicies } from "./provider-policies.js";
 const policyFailures = new WeakMap();
 const nativeSummarySignalsByRegistry = new WeakMap();
+const windowCompactModels = new WeakMap();
 /** Native core cancellation may never become an assistant message; preserve its signal identity. */
 export function consumeNativeContextAbort(registry) {
     const signal = nativeSummarySignalsByRegistry.get(registry);
@@ -34,9 +36,11 @@ export function registerContextPolicy(pi, options = {}) {
     const nativeSummarySignals = new WeakSet();
     const automaticNativeSummarySignals = new WeakSet();
     const nativeAttempts = new WeakMap();
+    const compactModelsBySignal = new WeakMap();
     const contextFor = (ctx, pending) => {
         const active = new Set(pi.getActiveTools());
-        const messages = convertToLlm(buildSessionContext(ctx.sessionManager.getBranch()).messages);
+        const branch = ctx.sessionManager.getBranch();
+        const messages = convertToLlm(projectFileHistoryMessages(buildSessionContext(branch).messages, branch, resolveContextPolicy(location).compaction.fileHistoryMaxBytes));
         return {
             systemPrompt: ctx.getSystemPrompt(),
             messages: pending ? [...messages, pending] : messages,
@@ -73,6 +77,17 @@ export function registerContextPolicy(pi, options = {}) {
             controller: state.controller,
             nativeSummarySignals,
             automaticNativeSummarySignals,
+            nativeSummaryModel: (signal) => {
+                if (!nativeAttempts.has(signal))
+                    return undefined;
+                const selected = compactModelsBySignal.get(signal);
+                if (!selected)
+                    return undefined;
+                const model = ctx.modelRegistry.find(selected.provider, selected.id);
+                if (!model)
+                    throw new MwContextPolicyError("SUMMARY_MODEL_UNAVAILABLE");
+                return model;
+            },
             policyFailure: (model, error) => {
                 if (!(error instanceof MwContextPolicyError))
                     return undefined;
@@ -221,8 +236,12 @@ export function registerContextPolicy(pi, options = {}) {
         if (event.toolResults.length || ctx.hasPendingMessages())
             await plan(ctx);
     });
-    pi.on("context", (_event, ctx) => {
+    pi.on("context", (event, ctx) => {
         install(ctx);
+        if (event.messages)
+            return {
+                messages: projectFileHistoryMessages(event.messages, ctx.sessionManager.getBranch(), resolveContextPolicy(location).compaction.fileHistoryMaxBytes),
+            };
     });
     pi.on("model_select", (_event, ctx) => {
         install(ctx);
@@ -251,9 +270,24 @@ export function registerContextPolicy(pi, options = {}) {
                 return { cancel: true };
             }
         }
+        if (event.preparation && event.branchEntries) {
+            const previous = event.branchEntries
+                .slice()
+                .reverse()
+                .find((entry) => entry.type === "compaction");
+            if (previous?.type === "compaction" && event.preparation.previousSummary === previous.summary)
+                event.preparation.previousSummary = projectNativeFileHistory(previous, 0);
+            // This preparation is transient; native generation still owns full fileOps and persistence.
+            event.preparation.messagesToSummarize = projectFileHistoryMessages(event.preparation.messagesToSummarize, event.branchEntries, 0);
+            event.preparation.turnPrefixMessages = projectFileHistoryMessages(event.preparation.turnPrefixMessages, event.branchEntries, 0);
+        }
         nativeSummarySignals.add(event.signal);
         if (states.get(ctx.modelRegistry)?.pending)
             automaticNativeSummarySignals.add(event.signal);
+        // Pin this compaction's selection, including retries; edits apply to the next compaction.
+        const selected = windowCompactModels.get(ctx.modelRegistry);
+        if (selected)
+            compactModelsBySignal.set(event.signal, selected);
         nativeAttempts.set(event.signal, { attemptId: randomUUID(), attemptStartedAt: new Date().toISOString() });
         nativeSummarySignalsByRegistry.set(ctx.modelRegistry, event.signal);
         return undefined;
@@ -261,17 +295,57 @@ export function registerContextPolicy(pi, options = {}) {
     pi.on("session_before_tree", (event, ctx) => {
         install(ctx);
         if (event.preparation.userWantsSummary) {
+            const entries = event.preparation.entriesToSummarize;
+            for (let index = 0; index < (entries?.length ?? 0); index++) {
+                const entry = entries[index];
+                if (entry.type === "compaction" || entry.type === "branch_summary")
+                    entries[index] = { ...entry, summary: projectNativeFileHistory(entry, 0) };
+            }
             nativeSummarySignals.add(event.signal);
             nativeSummarySignalsByRegistry.set(ctx.modelRegistry, event.signal);
         }
     });
 }
-export const CONTEXT_COMMAND_USAGE = "Usage: /mw context show [--type TYPE] [--json] | set <field> <value> --global|--project [--type TYPE] | clear <field|type> --global|--project [--type TYPE]";
+export const CONTEXT_COMMAND_USAGE = "Usage: /mw context compact-model [provider/model|clear] | show [--type TYPE] [--json] | set-file-history-max-bytes <bytes> --global|--project [--type TYPE] | clear-file-history-max-bytes --global|--project [--type TYPE] | set <field> <value> --global|--project [--type TYPE] | clear <field|type> --global|--project [--type TYPE]";
 /** User-command only: workers may inspect their policy, but cannot change it. */
 export async function runContextCommand(pi, ctx, controlRoot, args, options = {}) {
     try {
         const tokens = args.trim().split(/\s+/).filter(Boolean);
-        const action = tokens.shift() ?? "show";
+        let action = tokens.shift() ?? "show";
+        if (action === "set-file-history-max-bytes" || action === "clear-file-history-max-bytes") {
+            action = action === "set-file-history-max-bytes" ? "set" : "clear";
+            tokens.unshift("compaction.fileHistoryMaxBytes");
+        }
+        if (action === "compact-model") {
+            const [value, extra] = tokens;
+            if (extra || value?.startsWith("--"))
+                throw new Error(CONTEXT_COMMAND_USAGE);
+            if (value) {
+                if (options.taskFile || process.env.PI_WORKER_TASK)
+                    throw new Error("Workers may only show the compact model");
+                if (value === "clear")
+                    windowCompactModels.delete(ctx.modelRegistry);
+                else {
+                    const separator = value.indexOf("/");
+                    const model = separator > 0
+                        ? ctx.modelRegistry.find(value.slice(0, separator), value.slice(separator + 1))
+                        : undefined;
+                    if (!model)
+                        throw new Error("Unknown compact model; use an exact provider/model from the model list");
+                    const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
+                    if (!auth.ok)
+                        throw new Error("Compact model authentication unavailable");
+                    windowCompactModels.set(ctx.modelRegistry, { provider: model.provider, id: model.id });
+                }
+            }
+            const override = windowCompactModels.get(ctx.modelRegistry);
+            const model = override ?? ctx.model;
+            const text = `Compact model=${model ? `${model.provider}/${model.id}` : "unselected"} source=${override ? "window" : "task"}; window memory only`;
+            ctx.ui.notify(text, "info");
+            if (!ctx.hasUI)
+                pi.sendMessage({ customType: "mw-context", content: text, display: true });
+            return;
+        }
         const positional = [];
         let scope;
         let type;
@@ -354,9 +428,18 @@ export async function runContextCommand(pi, ctx, controlRoot, args, options = {}
         }
         const report = {
             ...policy,
-            compaction: { enabled: policy.compaction.enabled, triggerRatio: policy.compaction.triggerRatio },
+            compaction: {
+                enabled: policy.compaction.enabled,
+                triggerRatio: policy.compaction.triggerRatio,
+                fileHistoryMaxBytes: policy.compaction.fileHistoryMaxBytes,
+            },
             generationOwner: "pi-native-compaction",
             summaryGeneration: NATIVE_SUMMARY_POLICY,
+            compactModel: {
+                ...(windowCompactModels.get(ctx.modelRegistry) ??
+                    (ctx.model ? { provider: ctx.model.provider, id: ctx.model.id } : {})),
+                source: windowCompactModels.has(ctx.modelRegistry) ? "window" : "task",
+            },
             delegatedLegacy: {
                 active: false,
                 message: "pi owns compaction generation parameters; legacy MW values below are not applied",
@@ -384,6 +467,7 @@ export async function runContextCommand(pi, ctx, controlRoot, args, options = {}
                     ? [`Budget unavailable: ${budgetError.code} ${JSON.stringify(budgetError.details)}`]
                     : []),
                 `Summary thinking=${NATIVE_SUMMARY_POLICY.thinking} minimumOutput=${NATIVE_SUMMARY_POLICY.minimumOutputTokens} maxAttempts=${NATIVE_SUMMARY_POLICY.maxAttempts}; output remains capped by model and current request budget`,
+                `Compact model=${report.compactModel.provider ?? "unselected"}/${report.compactModel.id ?? "unselected"} source=${report.compactModel.source}`,
                 ...CONTEXT_POLICY_FIELDS.map((field) => {
                     const source = policy.sources[field];
                     const value = field === "maxTokens"

@@ -485,6 +485,13 @@ export interface WorkerReachabilityReport {
     remaining: string;
     blockers: string;
     evidence: string;
+    /** Optional display observation, never authority or a DP receipt. */
+    local?: {
+        source: "worker-local";
+        localRef: string;
+        choice: "continue" | "investigate" | "terminate";
+        activity: boolean;
+    };
 }
 /** Project only a terminal observation from the worker's own run. Legacy
  * outputs and progress snapshots cannot supply a missing conclusion. */

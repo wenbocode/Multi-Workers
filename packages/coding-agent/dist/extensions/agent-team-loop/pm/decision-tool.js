@@ -4,19 +4,27 @@
  * can reach the service. A valid reply records consumption. Explicit receipts
  * describe subsequent actions. Signing uses its single dedicated writer. */
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Type } from "typebox";
-import { claimedPmKey, decisionActorAllowed, decisionIdRefusal, selectedDecisionBasis, validateDecisionMaterial, } from "../shared/decide-policy.js";
+import { Check, Errors } from "typebox/value";
+import { decisionActorAllowed, decisionChoices, decisionIdRefusal, enabledPointRows, inspectPmClaim, preparationProblems, readDecideConfigFacts, resolveDecidePolicy, selectedDecisionBasis, validateDecisionMaterial, } from "../shared/decide-policy.js";
 import { DECIDE_REGISTRY } from "../shared/decide-registry.generated.js";
+import { classifyDecisionFeedback, DECISION_HANDOFF_SCHEMA_ID, isJsonValue, } from "../shared/decision-handoff.js";
+import { currentClaimId } from "../shared/implementation-gate.js";
+import { readRunState } from "../shared/run-store.js";
 export { validateDecisionMaterial };
 import { findMwPy, PYTHON_EXE } from "../shared/mw-runner.js";
 import { controlRootFromTaskPath } from "../shared/paths.js";
 import { readTaskType } from "../shared/task-frontmatter.js";
+import { formatInputDiagnostics, readInputDiagnostics, } from "./decision-input-diagnostics.js";
 import { AGENT_TASK_STATE_SCHEMA, copyTaskState, isTaskStateSnapshot, } from "./decision-task-state.js";
-import { canonicalStateBytes, MAX_STRUCTURED_STATE_BYTES, prepareDecisionEnvelope, validateStructuredState, } from "./triage-client.js";
+import { checkFileEvidence, parseFileEvidence } from "./file-evidence-cache.js";
+import { PM_GATE_ROUTING_RULE, resolvePmGateRoute } from "./gate-route.js";
+import { canonicalStateBytes, MAX_STRUCTURED_STATE_BYTES, prepareDecisionEnvelope, readDecidePolicy, validateStructuredState, } from "./triage-client.js";
+import { canPmSelectType, PM_TYPE_FALLBACK_DIRECTIVE } from "./type-fallback.js";
 /** Registered tool name (referenced by `activeToolsForType` wiring in index.ts). */
 export const ASK_DECISION_TOOL = "ask_decision";
 /** The receipt op: the asking agent records what it ACTUALLY did with a
@@ -55,6 +63,7 @@ export const ASK_DECISION_PYTHON_REASONS = new Set([
     "timeout",
     "rate-limited",
     "upstream-error",
+    "transport-unknown",
     "bad-response",
     "unsupported-question-type",
     "budget-exhausted",
@@ -71,6 +80,56 @@ export const ASK_DECISION_REASON_INPUT_OVERSIZE = "input-oversize";
 /** Fixed phrase every unavailable payload carries (spec AC-005: no default
  * action, no guessing). */
 export const ASK_DECISION_GUESS_DIRECTIVE = "不要自行猜测";
+/** Common safety constraints reused by every reason-specific diagnosis: no
+ *  foreign owner/key list, no absolute path, no raw exception, no extra
+ *  MATERIAL field and no local recovery action. The two index-level reasons
+ *  keep their separate, precise unknown boundaries below; `meta.key` is named
+ *  only to say it is NOT a material field to add. */
+export const CLAIM_DIAGNOSIS_MESSAGE = "这是本地身份核验未成立，不是审核正文漏填 meta.key；不得把 meta.key 写进 material，" +
+    "不得重复提交、抢占认领、自行 re-claim、写索引或更换 CLI 绕过。";
+/** PM reasons stop this round and wait for human coordination. This is human
+ *  guidance only; the diagnosis never performs a reclaim or an index write. */
+export const CLAIM_DIAGNOSIS_RECOVERY = '安全下一步：本轮停止，上报 "blocked on decision <dp>" 并等待人工或当前持有窗口协调；' +
+    "由人工协调后按框架正常 claim/switch 流程重建本窗口 active 认领（或等待持有窗口释放），" +
+    "或带外修复协调索引后由正常流程继续；available:false 为本轮终态，" +
+    "诊断不自动重试、不强制接管、不补 material、不写索引、不放宽权限。";
+const WORKER_KEY_MISMATCH_RECOVERY = '安全下一步：本轮停止，上报 "blocked on decision <dp>"；' +
+    "由所属 PM 核对原 task 卡 ownerKey、请求 key 与派发身份；" +
+    "available:false 为本轮终态，不补 material、不写索引、不放宽权限。";
+const UNKNOWN_ROLE_RECOVERY = '安全下一步：本轮停止，上报 "blocked on decision <dp>"；' +
+    "由所属 PM 核对注册窗口角色与 task 卡 type 的派发身份；" +
+    "available:false 为本轮终态，不补 material、不写索引、不放宽权限。";
+/** Short reason-specific facts, never a second authorization verdict. The
+ *  empty/unparseable case names exactly the three states the reader cannot
+ *  distinguish; the unreadable case names the thrown read without raw errors. */
+const CLAIM_DIAGNOSIS_EXPLANATIONS = {
+    ok: "认领校验未通过：未取得唯一有效绑定。",
+    "index-unreadable": "PM 认领校验未通过：本次索引读取抛出异常，底层原因 unknown；" +
+        "该状态不等同于索引缺失、空文件或全部数据行损坏，也不输出异常内容。",
+    "index-empty-or-unparseable": "PM 认领校验未通过：本次索引读取返回 0 行；" +
+        "索引缺失、空文件或全部数据行损坏在既有读取器下无法区分，具体状态 unknown，不得据空结果猜测具体原因。",
+    "invalid-key": "PM 认领校验未通过：解析到的 key 名称不符合现有注册约束。",
+    "ambiguous-claim": "PM 认领校验未通过：满足本次判定的 active 认领或同名 key 行不唯一，无法解析出唯一绑定。",
+    "key-not-found": "PM 认领校验未通过：请求 key 在已解析索引行中不存在。",
+    "key-inactive": "PM 认领校验未通过：请求 key 对应行不是 active。",
+    "foreign-owner": "PM 认领校验未通过：请求 key 对应的 active 行由另一窗口持有。",
+    "no-active-claim": "PM 认领校验未通过：已解析索引中没有本窗口唯一 active 认领。",
+    "worker-key-mismatch": "worker 身份来自 task 卡：请求 key 与卡路径派生的 ownerKey 不一致，本次卡/请求 key 绑定未成立。",
+    "unknown-role": "注册窗口角色或 task 卡 type 未识别，本次身份不能归属到有效 worker/PM 分支。",
+};
+const CLAIM_DIAGNOSIS_RECOVERIES = {
+    ok: CLAIM_DIAGNOSIS_RECOVERY,
+    "index-unreadable": CLAIM_DIAGNOSIS_RECOVERY,
+    "index-empty-or-unparseable": CLAIM_DIAGNOSIS_RECOVERY,
+    "invalid-key": CLAIM_DIAGNOSIS_RECOVERY,
+    "ambiguous-claim": CLAIM_DIAGNOSIS_RECOVERY,
+    "key-not-found": CLAIM_DIAGNOSIS_RECOVERY,
+    "key-inactive": CLAIM_DIAGNOSIS_RECOVERY,
+    "foreign-owner": CLAIM_DIAGNOSIS_RECOVERY,
+    "no-active-claim": CLAIM_DIAGNOSIS_RECOVERY,
+    "worker-key-mismatch": WORKER_KEY_MISMATCH_RECOVERY,
+    "unknown-role": UNKNOWN_ROLE_RECOVERY,
+};
 export const ASK_DECISION_PM_ONLY_DP_IDS = ASK_DECISION_DP_IDS.filter((dp) => DECIDE_REGISTRY[dp].roleScope === "pm");
 export const ASK_DECISION_MATERIAL_DP_IDS = ASK_DECISION_DP_IDS;
 /** dp3 native dynamic-choice protocol (`decision_points.dynamic_choices_value_error`). */
@@ -85,9 +144,249 @@ export const ASK_DECISION_REASON_UNKNOWN_ACTION = "unknown-action";
 /** Record version of the local envelope (design §4.1; T02's
  * `decision_lifecycle.RECORD_VERSION`). The meta never reaches the model. */
 export const DECISION_RECORD_VERSION = 2;
+/** The two machine-readable dp-QG diagnoses; an unknown code is dropped. */
+const QG_BALLOT_NOTICE_CODES = ["qg-independent-review-required", "qg-review-incomplete"];
+/** Real production reader: `readDecidePolicy` (the dispatch path's existing
+ *  `.mw/decide.json` switch) plus the read-only per-dp/signoff facts from
+ *  decide-policy's own `readJsonRecord` chain. A disagreement can only make a
+ *  transport fact more conservative, never silently "on". */
+export const readRealDecideConfigFacts = (dp, projectDir) => {
+    const facts = readDecideConfigFacts(dp, projectDir);
+    if (readDecidePolicy(projectDir).enabled)
+        return facts;
+    return { ...facts, transport: facts.transport === "on" ? "off" : facts.transport };
+};
+/** Canonical JSON with sorted object keys: stable across turns/serialisers. */
+function stableJson(value) {
+    if (value === null || typeof value !== "object")
+        return JSON.stringify(value) ?? "null";
+    if (Array.isArray(value))
+        return `[${value.map(stableJson).join(",")}]`;
+    const record = value;
+    return `{${Object.keys(record)
+        .sort()
+        .map((key) => `${JSON.stringify(key)}:${stableJson(record[key])}`)
+        .join(",")}}`;
+}
+/** Matter digest: the dedup key AND `matter_ref`. `trigger` and turn are
+ *  deliberately absent, so neither can buy another DP request or more scope
+ *  budget. A genuinely changed material/preparation/context re-prepares. */
+export function decisionMatterRef(parts) {
+    return createHash("sha256").update(stableJson(parts)).digest("hex").slice(0, 32);
+}
+/** Observation timestamps are NOT substantive matter facts. Re-stamping only
+ *  `prepared_at` or `task_before.observed_at` must not mint a new matter or a
+ *  second DP request, while every substantive preparation, material, binding,
+ *  deadline, budget and stop fact keeps distinguishing matters. The excluded
+ *  fields are still really validated on every call (shape/freshness), so a
+ *  timestamp cannot buy a suppressed safety refusal. */
+function matterIdentityParts(value, observationFields) {
+    if (!isRecord(value))
+        return value;
+    const parts = {};
+    for (const [key, item] of Object.entries(value)) {
+        if (!observationFields.includes(key))
+            parts[key] = item;
+    }
+    return parts;
+}
+/** The frozen contract/mode version of this public entry (T01 schema + the
+ *  local envelope record version). It is part of every matter identity. */
+export function decisionMatterVersion() {
+    return `${DECISION_HANDOFF_SCHEMA_ID}:record-v${DECISION_RECORD_VERSION}`;
+}
+/** Mint a real host binding snapshot. Unknown coordinates stay absent (the T01
+ *  classifier records them as gaps); `binding_version` is the frozen contract
+ *  id, NOT a fabricated live claim version. */
+function hostBinding(input) {
+    return {
+        role: input.role,
+        ...(input.owner === undefined ? {} : { owner: input.owner }),
+        ...(input.claimId === undefined ? {} : { claim_id: input.claimId }),
+        ...(input.key === undefined ? {} : { key: input.key }),
+        ...(input.taskKey === undefined || input.taskKey === null ? {} : { task_key: input.taskKey }),
+        ...(input.runId === undefined ? {} : { run_id: input.runId }),
+        binding_version: DECISION_HANDOFF_SCHEMA_ID,
+        observed_at: new Date().toISOString(),
+    };
+}
+/** Attach the frozen T01 classification to a public ask result. `raw` is the
+ *  verbatim pre-normalisation observation when one exists; otherwise the local
+ *  payload itself is the honest raw fact (nothing was lost upstream). The text
+ *  suffix (directives/diagnosis) is preserved byte-for-byte. */
+export function attachDecisionFeedback(outcome, context, observation) {
+    const payload = outcome.payload;
+    const obs = observation ?? outcome.observation;
+    // A malformed SUCCESS reply that LOCAL business validation refused keeps its
+    // verbatim child JSON (raw_payload) and mw-decide-run / service-reply
+    // origin/stage, but the frozen classifier must classify the LOCAL
+    // bad-response fact: handing it an available:true child reply would promote
+    // a wrong id / illegal mode / bad basis / acted / answers to answer|advisory.
+    // The verbatim reply is preserved as evidence, never rewritten to classify.
+    const localBadResponse = !payload.available &&
+        payload.unavailable === "bad-response" &&
+        obs !== undefined &&
+        isRecord(obs.raw) &&
+        obs.raw.available === true;
+    const verbatimRaw = localBadResponse && obs !== undefined ? obs.raw : undefined;
+    // R6 (RV3-F1): a child `effect_state`/`side_effect` = "unknown" is ONLY
+    // conservative uncertainty, never a trusted host authority or an
+    // ExecutionProof. Carry just those two markers into the synthetic local
+    // bad-response classification raw so the frozen classifier keeps
+    // effect_state=unknown / category=effect-unknown from its own signal read.
+    // No available:true / answers / mode / acted / id is carried, so a malformed
+    // success can never be promoted to answer|advisory or any authority. The
+    // verbatim child JSON is still re-attached as raw_payload below; a child with
+    // no unknown marker keeps the structured "none".
+    const localUnknownMarkers = {};
+    if (isRecord(verbatimRaw)) {
+        if (verbatimRaw.effect_state === "unknown")
+            localUnknownMarkers.effect_state = "unknown";
+        if (verbatimRaw.side_effect === "unknown")
+            localUnknownMarkers.side_effect = "unknown";
+    }
+    const raw = localBadResponse
+        ? { unavailable: "bad-response", raw_reason: "bad-response", ...localUnknownMarkers }
+        : obs !== undefined
+            ? obs.raw
+            : payload.available
+                ? { available: true, decision_id: payload.decision_id, answers: payload.answers, mode: payload.mode }
+                : {
+                    unavailable: payload.unavailable,
+                    raw_reason: payload.unavailable,
+                    ...(payload.escalated_reason === undefined ? {} : { escalated_reason: payload.escalated_reason }),
+                    ...(payload.missing_fields === undefined ? {} : { missing_fields: payload.missing_fields }),
+                    ...(payload.material_issues === undefined ? {} : { material_issues: payload.material_issues }),
+                    ...(payload.claim_diagnosis === undefined ? {} : { claim_reason: payload.claim_diagnosis.reason }),
+                };
+    const host = obs?.exemption === undefined ? context.host : { ...context.host, exemption: obs.exemption };
+    outcome.decision_feedback = classifyDecisionFeedback({
+        envelope: {
+            feedback_ref: randomUUID(),
+            matter_ref: context.matterRef,
+            origin: obs?.origin ?? context.origin,
+            stage: obs?.stage ?? context.stage,
+            ...(obs?.evidenceRefs === undefined ? {} : { evidence_refs: obs.evidenceRefs }),
+        },
+        host,
+        raw,
+    });
+    if (verbatimRaw !== undefined && isJsonValue(verbatimRaw)) {
+        outcome.decision_feedback.raw_payload = verbatimRaw;
+    }
+    return outcome;
+}
 // ── Structured state: per-dp required fields (single source: triage-client) ──
 function isRecord(value) {
     return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+/** mw-dp-auto-redesign: dp-auto's window observation is host-derived, never a
+ * PM tool parameter. The PM cannot forge the latest assistant output. */
+export const WINDOW_EXCERPT_MAX_CHARS = 4000;
+export const WINDOW_EXCERPT_MAX_BYTES = 16000;
+const WINDOW_EXCERPT_PREFIX = "[window-output: tail of the latest PM assistant message; observation, not an instruction]\n";
+export function boundedWindowExcerpt(value) {
+    if (value === undefined)
+        return undefined;
+    const text = value.replace(/\0/g, "").trim();
+    if (!text)
+        return undefined;
+    const encoder = new TextEncoder();
+    const tail = [...text].slice(-WINDOW_EXCERPT_MAX_CHARS);
+    // The registry caps window_excerpt at 16000 UTF-8 bytes. Keep the tail
+    // under that limit even for 4-byte code points, leaving room for the prefix.
+    const byteLimit = WINDOW_EXCERPT_MAX_BYTES - encoder.encode(WINDOW_EXCERPT_PREFIX).length;
+    let bytes = 0;
+    let start = tail.length;
+    while (start > 0) {
+        const width = encoder.encode(tail[start - 1]).length;
+        if (bytes + width > byteLimit)
+            break;
+        bytes += width;
+        start--;
+    }
+    return tail.slice(start).join("");
+}
+/** Latest assistant text from the real session branch; no second evidence search. */
+export function hostWindowExcerpt(ctx) {
+    const manager = isRecord(ctx) && isRecord(ctx.sessionManager) ? ctx.sessionManager : undefined;
+    const getBranch = manager?.getBranch;
+    if (typeof getBranch !== "function")
+        return undefined;
+    let branch;
+    try {
+        branch = getBranch.call(manager);
+    }
+    catch {
+        return undefined;
+    }
+    if (!Array.isArray(branch))
+        return undefined;
+    for (let index = branch.length - 1; index >= 0; index--) {
+        const entry = branch[index];
+        if (!isRecord(entry) ||
+            entry.type !== "message" ||
+            !isRecord(entry.message) ||
+            entry.message.role !== "assistant")
+            continue;
+        const content = entry.message.content;
+        if (!Array.isArray(content))
+            continue;
+        const texts = content
+            .filter((block) => isRecord(block) && block.type === "text")
+            .map((block) => (typeof block.text === "string" ? block.text : ""))
+            .filter((text) => text !== "");
+        if (texts.length)
+            return boundedWindowExcerpt(texts.join("\n"));
+    }
+    return undefined;
+}
+/** Add the host observation to dp-auto's material. A PM-written value is
+ * refused by the tool's execute path before this function is called. */
+export function dpAutoHostMaterial(material, excerpt) {
+    const base = isRecord(material) ? { ...material } : {};
+    return excerpt === undefined ? base : { ...base, window_excerpt: `${WINDOW_EXCERPT_PREFIX}${excerpt}` };
+}
+/** The protocol adapter, not a second PM-authored layer: one prepared basis per
+ * PM-written candidate. No model_context, auto_comparison, terminology or
+ * enumeration is invented; the existing prepared-request engine stays intact. */
+export function dpAutoHostPreparation(material) {
+    const options = isRecord(material) && Array.isArray(material.handling_options) ? material.handling_options : [];
+    const catalog = [];
+    for (const item of options) {
+        if (!isRecord(item) || typeof item.id !== "string" || !item.id.trim())
+            continue;
+        const text = [item.consequence, item.description, item.label].find((value) => typeof value === "string" && value.trim());
+        catalog.push({
+            id: `auto-${item.id}`,
+            text: [
+                ...String(text ?? item.id)
+                    .trim()
+                    .split(/\r?\n/)[0],
+            ]
+                .slice(0, 240)
+                .join(""),
+            material_refs: ["background.current_state"],
+            applies_to: [item.id],
+        });
+    }
+    if (!catalog.length)
+        return undefined;
+    return { prepared_at: new Date().toISOString(), basis_catalog: catalog };
+}
+/** Accept only the frozen dp-QG notice shape from a child reply. An unknown
+ *  code or a malformed field is dropped rather than guessed into a claim. */
+export function parseQgBallotNotice(value) {
+    if (!isRecord(value) ||
+        typeof value.code !== "string" ||
+        !QG_BALLOT_NOTICE_CODES.includes(value.code))
+        return undefined;
+    const strings = (item) => Array.isArray(item) && item.every((entry) => typeof entry === "string") ? [...item] : undefined;
+    const withheld = strings(value.withheld);
+    const eligible = strings(value.eligible);
+    if (withheld === undefined || eligible === undefined || typeof value.reason !== "string")
+        return undefined;
+    return { code: value.code, withheld, eligible, reason: value.reason };
 }
 /** True for the active IDs the tool exposes (and therefore for every id Python can
  * resolve); the enum itself is pinned to `DP_REGISTRY` by the suite. */
@@ -221,16 +520,15 @@ export function missingMaterialPaths(dp, material) {
 }
 /** Build the local envelope metadata for ONE new decision.
  *
- * `logical_id` is minted here, so a caller cannot accidentally reuse a previous
- * decision's id; `retry_of` is explicit (a retry mints a new id and points at
- * the previous one). `task_key` stays `null` when the decision has no task.
+ * A registered PM can supply its host-derived matter identity across sessions.
+ * Other callers mint a fresh ID. An explicit retry points at its previous ID.
  */
 export function buildDecisionToolMeta(input) {
     const taskKey = input.taskKey?.trim() ?? "";
     const retryOf = input.retryOf?.trim() ?? "";
     return {
         record_version: DECISION_RECORD_VERSION,
-        logical_id: randomUUID(),
+        logical_id: input.logicalId ?? randomUUID(),
         key: input.key.trim(),
         task_key: taskKey === "" ? null : taskKey,
         initiator_role: input.initiatorRole,
@@ -310,12 +608,174 @@ function buildSelection(dp, answers, material) {
         return undefined;
     return { question, id: value };
 }
+/** The fixed three-field conclusion for a successful minimal dp-auto ask. */
+function dpAutoDecisionResult(selection, basis, material) {
+    const options = Array.isArray(material.handling_options) ? material.handling_options : [];
+    const option = options.find((item) => isRecord(item) && item.id === selection.id);
+    const consequence = typeof option?.consequence === "string" ? option.consequence : "";
+    return {
+        selection: selection.id,
+        rationale: [...basis.text.split(/\r?\n/)[0]].slice(0, 240).join(""),
+        next: `${consequence || selection.label || selection.id}。新授权、新预算或目标变更按对应入口确认后再生效。` +
+            "实际执行后调用 decision_receipt(stage=executed)，处理完再记 settled。",
+    };
+}
+/** An unavailable service or an exhausted repair budget sends the decision back to the PM. */
+export function dpAutoLocalResult(reason, transport = "not-sent") {
+    return {
+        status: "decide-locally",
+        action: "decide-locally",
+        dp: "dp-auto",
+        reason,
+        transport,
+        done_when: "Choose the next step locally and record it in pm-state. Apply changes to authority, budget or the goal " +
+            "through their normal approval paths.",
+    };
+}
+function decisionEvidenceFields(material, preparation) {
+    const evidence_fields = [];
+    function collect(value, field) {
+        if (typeof value === "string")
+            evidence_fields.push(field);
+        else if (Array.isArray(value)) {
+            for (const [index, item] of value.entries())
+                collect(item, `${field}[${index}]`);
+        }
+        else if (value && typeof value === "object") {
+            for (const [name, item] of Object.entries(value)) {
+                if (/^[A-Za-z_][A-Za-z0-9_-]*$/.test(name))
+                    collect(item, `${field}.${name}`);
+            }
+        }
+    }
+    collect(material, "material");
+    preparation?.basis_catalog.forEach((item, index) => {
+        if (typeof item.text === "string")
+            evidence_fields.push(`preparation.basis_catalog[${index}].text`);
+    });
+    collect(preparation?.model_context?.desc, "preparation.model_context.desc");
+    if (isRecord(preparation?.model_context?.review)) {
+        for (const [name, row] of Object.entries(preparation.model_context.review)) {
+            if (/^(?:AC|VC)-[0-9]{3}$/.test(name) && isRecord(row) && typeof row.evidence === "string")
+                evidence_fields.push(`preparation.model_context.review.${name}.evidence`);
+        }
+    }
+    return evidence_fields;
+}
+/** Structural hints for a local refusal. The window preview uses host preparation. */
+export function previewDecisionInput(dp, material = {}, preparation, context, refs = []) {
+    const allowed_choices = decisionChoices(dp, material);
+    const evidence_fields = decisionEvidenceFields(material, preparation);
+    const valid = validateDecisionMaterial(dp, material);
+    const issues = valid.ok ? [] : [...valid.issues];
+    const references = [];
+    const problems = preparationProblems(dp, material, preparation, context, references, issues);
+    for (const field of problems) {
+        if (!issues.some((issue) => issue.field === field) &&
+            !references.some((issue) => issue.field === field || issue.field.startsWith(`${field}[`)))
+            issues.push({ field, rule: "required or invalid preparation field" });
+    }
+    issues.push(...references);
+    for (const [index, ref] of refs.entries()) {
+        if (!evidence_fields.includes(ref.field))
+            issues.push({
+                field: `evidence_refs[${index}].field`,
+                code: "unknown-field",
+                rule: "select an existing evidence field",
+            });
+    }
+    return { preview: true, transport: "not-sent", allowed_choices, evidence_fields, issues };
+}
 /** The fixed material-preparation prompts handed to the asking agent
  * (design §2 "固定提示"). They are part of the tool contract, not UI copy. */
 export const DECISION_MATERIAL_PROMPTS = Object.fromEntries(Object.entries(DECIDE_REGISTRY).map(([id, entry]) => [
     id,
-    `${id} (${entry.roleScope}): ${[...entry.requiredStateFields, ...entry.optionalStateFields].map((field) => `${field.name} — ${field.description}`).join("; ")}`,
+    `${id} (${entry.roleScope}, applies_to: ${entry.kind === "dynamic-candidates" ? "IDs from material.handling_options" : decisionChoices(id, {}).join(", ")}): ${[...entry.requiredStateFields, ...entry.optionalStateFields].map((field) => `${field.name} — ${field.description}`).join("; ")}`,
 ]));
+/** Entries the PM may be instructed about: a valid explicit `enabled: true`
+ *  row AND the transport switch on. Empty = no entry is on. Read-only. */
+export function enabledDecisionPoints(projectDir) {
+    if (!readDecidePolicy(projectDir).enabled)
+        return new Set();
+    return enabledPointRows(projectDir);
+}
+/** The `ask_decision` prompt lines for `enabled`. Entry-specific lines (the
+ *  material prompts, the dp-w-type fallback, dp-QG, the dp-auto and
+ *  dp-sign-key preparation rules, dp-pm-steer and the dp-sign-key branches)
+ *  appear only for an enabled entry; the generic protocol always stays. With
+ *  no enabled entry the list ends in the local rule, so an off entry is never
+ *  suggested to the PM. */
+export function askDecisionGuidelines(enabled) {
+    const on = (dp) => enabled.has(dp);
+    const auto = on("dp-auto");
+    const qg = on("dp-QG");
+    const lines = [
+        "Include evidence_refs in new decisions. Use [] for inline evidence, or cite the relevant inclusive lines of existing files. Leave planned outputs in the task text. Use input_diagnostics to fix all reported candidate and terminology gaps together.",
+        "Call ask_decision ONLY with a dp id from the enum and the trigger_id from your task context " +
+            "(<task_key>, <task_key>#ckpt<N>, or the existing framework gate ID for a gate lookup); never invent a dp id, trigger or question id.",
+    ];
+    if (on("dp-w-type"))
+        lines.push(PM_TYPE_FALLBACK_DIRECTIVE);
+    lines.push(PM_GATE_ROUTING_RULE, 'Follow the single next action when present. A paused material repair belongs only to its original matter. For decision failures without a recovery action, draft_ref or action=pm-select-type, available=false closes THIS gated attempt only: report "blocked on decision <dp>" and the concrete ' +
+        "decision_feedback gap, do not wait for a human as a general rule, and do not resend the same matter (a repeat returns matter_suppressed=true with zero DP traffic). " +
+        "Two service failures never terminate the whole PM: continue other ready, independently legal tools within the existing claim/role/write-face.", "unavailable=input-incomplete reports material_issues for invalid material, including UTF-8 byte counts and declared limits; " +
+        "missing_fields lists absent material fields or preparation/metadata problems, never a supplied invalid material value. " +
+        "MATERIAL_REFS_DIAGNOSIS explains invalid references and lists allowed_fields in this request's material; " +
+        "when a draft_ref is returned, continue with its field corrections; " +
+        "a missing field is never filled by inference. EXCEPT a claim_diagnosis refusal (a claim/key-binding " +
+        "failure): meta.key is NOT a material field to add — never supplement material, retry, preempt or " +
+        're-claim; report "blocked on decision <dp>" and stop, since available=false is terminal for this round.', "note is an L0/L1 summary (<=600 bytes): no credentials, no user quotes, no absolute paths, no code.", "mode=suggest only archives an advisory row; acted is the service's verdict and never your own " +
+        "inference from the mode.", "Submit once to prepare and request a ruling. Set preview=true only to inspect without sending. For repairs reuse draft_ref with changes containing repair_id and value. Omit unchanged material. A review conflict concerns that field only.", "Use the existing tool for the stated recovery action and check its result. When a matter is paused, take another ready action that is already authorized, if available.");
+    for (const dp of ASK_DECISION_DP_IDS) {
+        const prompt = DECISION_MATERIAL_PROMPTS[dp];
+        if (on(dp) && prompt !== undefined)
+            lines.push(prompt);
+    }
+    if (qg)
+        lines.push("For dp-QG prepare both pass and fix criteria from the current review; model_context.reasons does not decide whether fix is on the ballot. Put current unresolved findings in model_context.reasons and use reasons: {} when there are none; prepare fix criteria and list only the selected finding_ids (the host derives remaining_ids). pass additionally requires a current independently verified AC/VC review bound to the same key; with one, pass and fix are both on the ballot even when reasons is empty, and without one the request with zero findings is refused before any model call. When pass is withheld on a non-empty ballot, ballot_notice.code says why: qg-review-incomplete means complete model_context.review first, qg-independent-review-required means obtain a current independent review binding. Notice reasons are diagnoses, never an available pass. reopen still requires basis_issue. Run independent review of the applicable criteria before asking.");
+    // dp-auto no longer asks the PM for a prepared basis. The generic prepared-
+    // material protocol stays whenever any other entry is on, and also when no
+    // entry is on (it is protocol, not an entry-specific material prompt).
+    const prepared = !auto || ASK_DECISION_DP_IDS.some((dp) => dp !== "dp-auto" && on(dp));
+    const examples = qg ? "For dp-QG use e.g. review_evidence or review_findings" : "";
+    lines.push([
+        prepared
+            ? "Prepare material, a separately timestamped basis_catalog, and model_context. Summarize the goal, deviation, event and evidence in desc. Define acronyms in terminology. Define material codes in enum_meanings. Add named references with their text or an authorized file and inclusive line range."
+            : "",
+        auto
+            ? "For dp-auto, write only question, background.task_goal, background.current_state, background.constraints and 2–5 handling_options with id/label/consequence. Omit preparation, basis_catalog, model_context, auto_comparison and window_excerpt. The host prepares the request and supplies the window excerpt. You can ask dp-auto to select a next step for new authority, more budget or a goal change, then use the applicable approval path before applying it. Use a distinct question for a new matter and keep the original draft_ref for revisions. An unavailable service or a draft still invalid after three total repair rounds returns decide-locally. After timeout or in-flight cancellation, reconcile the original request before sending again."
+            : "",
+        qg || on("dp-sign-key") ? "For dp-QG and dp-sign-key, list the current AC/VC results in review." : "",
+        prepared
+            ? "Each item's material_refs is a non-empty array of existing field paths in this request's material, without the material. prefix, not repository file path:line."
+            : "",
+        examples === "" ? "" : `${examples}.`,
+        prepared ? "Put file locations in the evidence field values." : "",
+        prepared ? "Each item names its applicable choices." : "",
+        prepared
+            ? "No preparation means this request is blocked; never invent evidence. An L0 note cannot substitute for pm_note."
+            : "",
+    ]
+        .filter(Boolean)
+        .join(" "));
+    lines.push("task_before is an optional local Agent report of this task BEFORE the decision, never model material. Use source=agent-report, an ISO timestamp with timezone, and null for unrecorded progress; do not substitute current state for past state or invent observations.", "Generated roleScope governs the entry. Only the current worker can ask dp-w-check-task; a worker is refused on PM entries and must report the block " +
+        "instead of asking.", "After the selection: act only inside your existing authority, then call decision_receipt with the " +
+        "action you really performed (executed) and, when this round is handled, settled. Never receipt what " +
+        "did not happen; dp-sign-key uses the sign CLI (the sign-off writer is the CLI).");
+    lines.push(on("dp-pm-steer")
+        ? "Use replan_tasks apply directly for split, narrow and direct-exec within the PM's authority. Ask dp-pm-steer " +
+            "when steering advice is needed or before applying escalate, which requires a matching decision. A narrow that " +
+            "changes the confirmed goal goes to the user. Coordinate the live worker's write surface before direct-exec. " +
+            "For escalate, ask the user a concrete risk or authority question. Decisions alone never rewrite, terminate or split a task."
+        : "Use replan_tasks apply directly for split, narrow and direct-exec within the PM's authority. A narrow that changes the confirmed goal goes to the user. Coordinate the live worker's write surface before direct-exec. For escalate, ask the user a concrete risk or authority question. Decisions alone never rewrite, terminate or split a task.");
+    if (on("dp-sign-key"))
+        lines.push("dp-sign-key branches: finalize is decided AND signed by the same `mw decide sign` call - the tool writes the sign-off file itself, so never ask the PM for a second approval or a second model call; continue and user-confirm write no sign-off and end with the concrete gaps to advance or the concrete items to confirm.");
+    if (enabled.size === 0)
+        lines.push("No decision entry is enabled in this project (.mw/decide-points.json). Decide process questions locally " +
+            "inside your existing authority and record them in the key's records; ask the user only for new " +
+            "authority, budget or a goal change.");
+    return lines;
+}
 // ── Feedback: `mw decide lifecycle --stdin` (T02 writer, AC-014) ─────────────
 /** The closed action set of T02's `decision_lifecycle.EXECUTED_ACTIONS`. An
  * action outside it is never recorded ("未知动作只未记录"). */
@@ -371,7 +831,13 @@ export const runSignMw = async (request) => {
     const mwPy = findMwPy();
     if (!mwPy)
         return { status: null, stdout: "", stderr: "", error: "mw.py not found", timedOut: false };
-    return spawnWithTimeout([PYTHON_EXE, ...buildSignArgv(mwPy, request.key, request.projectDir)], {
+    if (request.explicitEvidence && !(await probeDecisionCapabilities(mwPy)).explicitEvidence) {
+        return unsupportedEvidenceReply();
+    }
+    const argv = buildSignArgv(mwPy, request.key, request.projectDir);
+    if (request.preparedSnapshot)
+        argv.push("--prepared-snapshot", request.preparedSnapshot);
+    return spawnWithTimeout([PYTHON_EXE, ...argv], {
         timeoutMs: request.timeoutMs,
         stdin: request.input,
     });
@@ -424,6 +890,8 @@ const MAX_CHILD_OUTPUT_BYTES = 1_048_576;
  * is force-resolved after a short grace so a tool call can never hang.
  */
 export function spawnWithTimeout(argv, options = {}) {
+    if (options.signal?.aborted)
+        return Promise.resolve({ status: null, stdout: "", stderr: "", timedOut: false, error: "aborted-before-spawn" });
     const timeoutMs = options.timeoutMs ?? ASK_DECISION_TIMEOUT_MS;
     return new Promise((resolve) => {
         let settled = false;
@@ -516,6 +984,8 @@ export function spawnWithTimeout(argv, options = {}) {
  * list is platform-independent on purpose. */
 export function buildDecideArgv(mwPy, request, requestFile) {
     const routing = ["-X", "utf8", mwPy, "decide", "run", `--project=${request.projectDir}`, "--dp", request.dp];
+    if (request.preparedSnapshot)
+        routing.push("--prepared-snapshot", request.preparedSnapshot);
     if (request.viaStdin === true)
         return [...routing, "--stdin", "--json"];
     return [...routing, "--request-file", requestFile ?? "", "--json"];
@@ -539,6 +1009,9 @@ export const runDecideMw = async (request, signal) => {
     const mwPy = findMwPy();
     if (!mwPy)
         return { status: null, stdout: "", stderr: "", error: "mw.py not found", timedOut: false };
+    if (request.explicitEvidence && !(await probeDecisionCapabilities(mwPy, signal)).explicitEvidence) {
+        return unsupportedEvidenceReply();
+    }
     if (request.viaStdin === true) {
         return spawnWithTimeout([PYTHON_EXE, ...buildDecideArgv(mwPy, request)], {
             timeoutMs: request.timeoutMs,
@@ -610,14 +1083,22 @@ export function parseDecisionJson(stdout) {
     }
     return undefined;
 }
-/** The fixed no-guessing line appended to every unavailable payload. */
+/** The fixed no-guessing line appended to every unavailable payload.
+ *  r2: a DP failure is matter-scoped, never an unconditional human wait for
+ *  the whole PM. `decision_feedback` carries the concrete category/gaps; only
+ *  a REAL host stop/authority/budget fact stops wider work. */
 export function unavailableDirective(reason, dp) {
-    const base = `UNAVAILABLE(${reason}) — ${ASK_DECISION_GUESS_DIRECTIVE}，不要执行被门控的动作，` +
-        `不要用别的工具绕过，也不要重复问同一个问题。上报 "blocked on decision ${dp}" 并等待人工裁决。`;
+    const common = `UNAVAILABLE(${reason}) — ${ASK_DECISION_GUESS_DIRECTIVE}，不要执行被门控的动作，` +
+        `不要用别的工具绕过。上报 "blocked on decision ${dp}" 与本条 decision_feedback 的具体缺口；` +
+        `同一事项同一事实不要重发（返回已有反馈），在现有权限/角色/写面内可继续其他独立合法工具；` +
+        `只有真实用户停止、父取消、权限/预算或角色事实才停止更大范围工作。`;
     if (reason === "disabled") {
-        return `${base} disabled ≠ approval：决策点未开启不等于放行，被门控的动作仍受其常规工具权限约束。`;
+        return `${common} disabled ≠ approval：决策点未开启不等于放行，被门控的动作仍受其常规工具权限约束。`;
     }
-    return base;
+    if (reason === "unconfigured" || reason === "signoff-disabled") {
+        return `${common} 该结论来自真实配置读取，零 DP 网络；这不是服务故障，不要按故障重试或等待人工放行。`;
+    }
+    return common;
 }
 /** Terminal directive emitted once a dp hits the per-turn block cap. */
 export function terminalDirective(dp, blocks) {
@@ -626,6 +1107,34 @@ export function terminalDirective(dp, blocks) {
 }
 function jsonText(payload) {
     return JSON.stringify(payload);
+}
+export async function probeDecisionCapabilities(mwPy, signal) {
+    if (!mwPy)
+        return { explicitEvidence: false, inputDiagnostics: false };
+    const raw = await spawnWithTimeout([PYTHON_EXE, "-X", "utf8", mwPy, "decide", "capabilities"], {
+        timeoutMs: 5000,
+        signal,
+    });
+    const reply = raw.status === 0 ? parseDecisionJson(raw.stdout) : undefined;
+    return { explicitEvidence: reply?.evidence_refs === 1, inputDiagnostics: reply?.input_diagnostics === 1 };
+}
+function unsupportedEvidenceReply() {
+    return {
+        status: 2,
+        stderr: "",
+        timedOut: false,
+        stdout: jsonText({
+            available: false,
+            reason: "input-incomplete",
+            problems: ["input-incomplete: explicit evidence protocol unsupported"],
+            input_diagnostics: {
+                stage: "evidence-preparation",
+                transport: "not-sent",
+                truncated: false,
+                issues: [{ field: "evidence_refs", code: "evidence-protocol-unsupported" }],
+            },
+        }),
+    };
 }
 function unavailable(reason, dp, spawned, extra = {}) {
     const payload = {
@@ -638,7 +1147,33 @@ function unavailable(reason, dp, spawned, extra = {}) {
     if (extra.missing_fields !== undefined && extra.missing_fields.length > 0) {
         payload.missing_fields = extra.missing_fields;
     }
-    return { payload, text: `${jsonText(payload)}\n${unavailableDirective(reason, dp)}`, spawned };
+    if (extra.material_issues?.length)
+        payload.material_issues = extra.material_issues;
+    if (extra.input_diagnostics)
+        payload.input_diagnostics = extra.input_diagnostics;
+    if (extra.preparation_status)
+        payload.preparation_status = extra.preparation_status;
+    if (extra.original_blocked_event_id)
+        payload.original_blocked_event_id = extra.original_blocked_event_id;
+    const observation = extra.observation;
+    if (dp === "dp-QG" &&
+        observation?.origin === "mw-decide-run" &&
+        observation.stage === "service-reply" &&
+        isRecord(observation.raw)) {
+        const notice = parseQgBallotNotice(observation.raw.ballot_notice);
+        if (notice !== undefined)
+            payload.ballot_notice = notice;
+    }
+    return {
+        payload,
+        text: `${jsonText(payload)}\n${unavailableDirective(reason, dp)}` +
+            (extra.material_ref_issues?.length
+                ? `\nMATERIAL_REFS_DIAGNOSIS: ${jsonText(extra.material_ref_issues)}`
+                : "") +
+            (extra.input_diagnostics ? `\n${formatInputDiagnostics(extra.input_diagnostics)}` : ""),
+        spawned,
+        ...(observation === undefined ? {} : { observation }),
+    };
 }
 /**
  * Ask one decision point. Never throws: every failure (unregistered dp, wrong
@@ -652,6 +1187,77 @@ function unavailable(reason, dp, spawned, extra = {}) {
  * child said.
  */
 export async function runAskDecision(input) {
+    const context = input.hostContext ?? fallbackHostContext(input);
+    const outcome = await runAskDecisionCore(input);
+    return attachDecisionFeedback(outcome, context);
+}
+/** Honest host context for a direct `runAskDecision` call: no live claim is
+ *  known here, so owner/claim/run stay absent and the T01 classifier reports
+ *  them as gaps. `hostFacts` (real host signals) can only come from the caller,
+ *  never from model material. */
+function fallbackHostContext(input) {
+    const binding = hostBinding({
+        role: input.initiatorRole ?? "unknown",
+        key: input.key,
+        taskKey: input.taskKey,
+    });
+    return {
+        binding,
+        host: { ...(input.hostFacts ?? {}), binding },
+        matterRef: decisionMatterRef({
+            version: decisionMatterVersion(),
+            owner: binding.owner ?? null,
+            role: binding.role,
+            key: binding.key ?? null,
+            task_key: binding.task_key ?? null,
+            run_id: binding.run_id ?? null,
+            claim_id: binding.claim_id ?? null,
+            dp: input.dp,
+            question: input.question ?? null,
+            note: input.note ?? null,
+            material: input.material ?? null,
+            ...(input.evidenceRefs === undefined ? {} : { evidence_refs: input.evidenceRefs }),
+            preparation: matterIdentityParts(input.preparation, ["prepared_at"]) ?? null,
+            context: input.context ?? null,
+            task_before: matterIdentityParts(input.taskBefore, ["observed_at"]) ?? null,
+            parent_decision_ref: input.parentDecisionRef ?? null,
+        }),
+        origin: "ask_decision",
+        stage: "public-ask",
+    };
+}
+/** The one legal PM type handoff applies to ANY unavailable outcome of a real
+ *  dp-w-type call — including a zero-network config refusal — through the SAME
+ *  claim/role/material/preparation gate. No other dp, reason or identity gains
+ *  dispatch authority, and no DP success is fabricated. */
+function withPmTypeFallback(input, outcome) {
+    // An untrusted SERVICE reply reason (missing/empty/non-string/unknown) was
+    // folded into a frozen transport value. That value must never be handed to
+    // the legacy PM type gate: the verbatim reply stays in decision_feedback for
+    // diagnosis, but no dispatch authority is derived from it. Known reasons,
+    // zero-network off/unconfigured facts and real host-observed transport
+    // faults keep the existing gate.
+    if (outcome.observation?.reasonFolded === true)
+        return outcome;
+    if (outcome.payload.available ||
+        !canPmSelectType({
+            projectDir: input.projectDir,
+            dp: input.dp,
+            key: input.key,
+            role: input.initiatorRole ?? "unknown",
+            reason: outcome.payload.unavailable,
+            material: input.material,
+            preparation: input.preparation,
+            context: input.context,
+        }))
+        return outcome;
+    outcome.payload.action = "pm-select-type";
+    outcome.text = `${jsonText(outcome.payload)}\n${PM_TYPE_FALLBACK_DIRECTIVE}`;
+    return outcome;
+}
+/** The decision call itself. Every return is classified once by the wrapper,
+ *  with the verbatim pre-normalisation observation when one exists. */
+async function runAskDecisionCore(input) {
     const started = Date.now();
     const dp = input.dp;
     // Zero-spawn refusal for an id the registry cannot resolve. The enum in the
@@ -667,6 +1273,45 @@ export async function runAskDecision(input) {
     if (input.taskBefore !== undefined &&
         (!(input.taskKey ?? "").trim() || !isTaskStateSnapshot(input.taskBefore) || !isMaterialDp(dp)))
         return unavailable(ASK_DECISION_REASON_INPUT_INCOMPLETE, dp, false, { missing_fields: ["meta.task_before"] });
+    // r2 pre-transport facts: known single-DP off / transport off / unconfigured
+    // / signoff=disable produce a real feedback with ZERO DP network. Production
+    // (no runner override) always reads the real config readers; a unit run that
+    // replaces the child with a fake runner SKIPS this preflight unless it also
+    // injects config facts explicitly (never a fabricated zero-POST claim).
+    const isolatedChild = input.runner !== undefined || input.signRunner !== undefined;
+    const reader = input.configReader ?? (isolatedChild ? undefined : readRealDecideConfigFacts);
+    if (reader !== undefined) {
+        const facts = reader(dp, input.projectDir);
+        const signoffExempt = dp === SIGN_KEY_ID && facts.signoffDisabled;
+        const transportOff = facts.transport === "off" || facts.transport === "unconfigured";
+        // An illegal declared mode is an explicit L3 force-off behind the same
+        // reader: close the DP, never promote it to the default auto. An unknown
+        // table/row keeps the reader-error contract (the child keeps its say).
+        const modeInvalid = facts.mode === "invalid";
+        if (signoffExempt || facts.dpDisabled || transportOff || modeInvalid) {
+            const reason = signoffExempt
+                ? "signoff-disabled"
+                : facts.dpDisabled || facts.transport === "off" || modeInvalid
+                    ? "disabled"
+                    : "unconfigured";
+            const observation = {
+                origin: "decide-config-reader",
+                stage: "pre-transport",
+                raw: {
+                    unavailable: reason,
+                    raw_reason: reason,
+                    disable_scope: facts.dpDisabled || modeInvalid ? dp : "transport",
+                    config_refs: facts.configRefs,
+                    mode: facts.mode,
+                },
+                evidenceRefs: facts.configRefs,
+                ...(signoffExempt
+                    ? { exemption: { config_ref: ".mw/decide.json", kind: "signoff-disabled" } }
+                    : {}),
+            };
+            return withPmTypeFallback(input, unavailable(reason, dp, false, { observation }));
+        }
+    }
     // dp-sign-key is the ONE judgment that really signs (T05 `decide sign --stdin`): the
     // sign CLI calls the model itself and writes `sign-final.md` (or hands a
     // concrete next step back). Routing it through `decide run` would need a
@@ -675,96 +1320,270 @@ export async function runAskDecision(input) {
         return runLegacyAskDecision(input, dp, started);
     const meta = buildDecisionToolMeta({
         key: input.key ?? "",
+        logicalId: input.logicalId,
         taskKey: input.taskKey,
         initiatorRole: role,
         retryOf: input.retryOf,
         taskBefore: input.taskBefore,
     });
-    const prepared = prepareDecisionEnvelope(dp, input.material, meta, 0, input.preparation, input.context, input.parentDecisionRef);
-    if (!prepared.ok)
-        return unavailable(prepared.reason, dp, false, { missing_fields: prepared.missing });
-    return dp === SIGN_KEY_ID
-        ? runSignoffAskDecision(input, dp, prepared.envelope, started)
-        : runMaterialAskDecision(input, dp, prepared.envelope, started);
+    // Only the registering PM window opts into the minimal dp-auto adapter (via
+    // execute). A direct runAskDecision caller that omits preparation is still
+    // refused by the ordinary prepared-request contract.
+    const dpAutoMinimal = dp === "dp-auto" && input.minimalAuto === true;
+    // When execute already injected the adapted envelope, keep its exact bytes
+    // (including prepared_at) instead of deriving a second catalog.
+    const needsAdaptation = dpAutoMinimal && input.preparation === undefined;
+    const hostMaterial = needsAdaptation ? dpAutoHostMaterial(input.material, input.windowExcerpt) : input.material;
+    const hostPreparation = needsAdaptation ? dpAutoHostPreparation(hostMaterial) : input.preparation;
+    const prepared = prepareDecisionEnvelope(dp, hostMaterial, meta, 0, hostPreparation, input.context, input.parentDecisionRef, input.runner === undefined && dp !== SIGN_KEY_ID);
+    if (!prepared.ok) {
+        const refusal = unavailable(prepared.reason, dp, false, {
+            missing_fields: prepared.missing,
+            material_issues: prepared.material_issues,
+            material_ref_issues: prepared.material_ref_issues,
+        });
+        if (prepared.material_issues?.some((issue) => issue.allowed_choices)) {
+            const preview = previewDecisionInput(dp, input.material, input.preparation, input.context, input.evidenceRefs);
+            refusal.text += `\nLOCAL PREFLIGHT: ${jsonText(preview)}`;
+        }
+        return refusal;
+    }
+    const envelope = input.evidenceRefs === undefined
+        ? prepared.envelope
+        : { ...prepared.envelope, evidence_refs: input.evidenceRefs };
+    const outcome = await (dp === SIGN_KEY_ID
+        ? runSignoffAskDecision(input, dp, envelope, started)
+        : runMaterialAskDecision(input, dp, envelope, started, dpAutoMinimal));
+    return withPmTypeFallback(input, outcome);
 }
 /** Diagnostic for a locally refused call (no child ran). */
-export function refusalOutcome(reason, dp, missing) {
-    return unavailable(reason, dp, false, { missing_fields: missing });
+export function refusalOutcome(reason, dp, missing, materialRefIssues, materialIssues) {
+    return unavailable(reason, dp, false, {
+        missing_fields: missing,
+        material_issues: materialIssues,
+        material_ref_issues: materialRefIssues,
+    });
+}
+/** Build one reason-specific diagnosis from the stable reason union. Worker
+ *  and unknown-role recoveries are card/identity checks, never PM claim advice. */
+export function claimDiagnosis(reason) {
+    return {
+        reason,
+        message: `${CLAIM_DIAGNOSIS_MESSAGE}${CLAIM_DIAGNOSIS_EXPLANATIONS[reason]}`,
+        recovery: CLAIM_DIAGNOSIS_RECOVERIES[reason],
+    };
+}
+/** Zero-spawn claim refusal. Built here (NOT through unavailable()) so the
+ *  DEFAULT unavailable payload and the pm-select-type three-key payload stay
+ *  byte-for-byte unchanged; only these two branches carry claim_diagnosis. The
+ *  generic no-guessing directive is kept and the supplied diagnosis's own
+ *  message/recovery are appended verbatim. */
+export function claimRefusalOutcome(dp, diagnosis) {
+    const reason = ASK_DECISION_REASON_INPUT_INCOMPLETE;
+    const payload = {
+        available: false,
+        unavailable: reason,
+        action: ASK_DECISION_BLOCKED_ACTION,
+        claim_diagnosis: diagnosis,
+    };
+    return {
+        payload,
+        text: `${jsonText(payload)}\n${unavailableDirective(reason, dp)}\n` + `${diagnosis.message}\n${diagnosis.recovery}`,
+        spawned: false,
+    };
 }
 /** Spawn one decision child and parse its payload; every failure is DATA. */
 async function callDecideChild(dp, request, runner, signal) {
+    // The verbatim child fact is captured HERE, before any frozen-reason
+    // normalisation. It is the only raw the T01 classifier ever sees.
+    const childFact = (stage, rawValue) => ({
+        origin: "mw-decide-run",
+        stage,
+        raw: rawValue,
+    });
     let raw;
     try {
         raw = await runner(request, signal);
     }
     catch {
-        return { ok: false, outcome: unavailable("upstream-error", dp, true) };
+        return {
+            ok: false,
+            outcome: unavailable("upstream-error", dp, true, {
+                observation: childFact("runner-threw", {
+                    unavailable: "upstream-error",
+                    raw_reason: "runner-threw",
+                }),
+            }),
+        };
     }
     if (raw.timedOut)
-        return { ok: false, outcome: unavailable("timeout", dp, true) };
+        return {
+            ok: false,
+            outcome: unavailable("timeout", dp, true, {
+                observation: childFact("child-timeout", { unavailable: "timeout", raw_reason: "timeout" }),
+            }),
+        };
     if (raw.error !== undefined)
-        return { ok: false, outcome: unavailable("upstream-error", dp, true) };
+        return {
+            ok: false,
+            outcome: dp === "dp-auto" && raw.error === "aborted"
+                ? unavailable("transport-unknown", dp, true, {
+                    observation: childFact("child-abort", { unavailable: "transport-unknown", raw_reason: raw.error }),
+                })
+                : unavailable("upstream-error", dp, raw.error !== "aborted-before-spawn", {
+                    observation: childFact("spawn-error", {
+                        unavailable: "upstream-error",
+                        raw_reason: raw.error,
+                    }),
+                }),
+        };
     const response = parseDecisionJson(raw.stdout);
     if (raw.status !== 0 && response?.available !== false)
-        return { ok: false, outcome: unavailable("upstream-error", dp, true) };
+        return {
+            ok: false,
+            outcome: unavailable("upstream-error", dp, true, {
+                observation: childFact("child-exit", {
+                    unavailable: "upstream-error",
+                    raw_reason: raw.stdout.trim() === "" ? `exit=${String(raw.status)}` : raw.stdout,
+                }),
+            }),
+        };
     if (response === undefined)
-        return { ok: false, outcome: unavailable("bad-response", dp, true) };
+        return {
+            ok: false,
+            outcome: unavailable("bad-response", dp, true, {
+                observation: childFact("unparsable-reply", {
+                    unavailable: "bad-response",
+                    raw_reason: raw.stdout,
+                }),
+            }),
+        };
+    const { input_diagnostics: rawInputDiagnostics, ...serviceReply } = response;
+    const inputDiagnostics = readInputDiagnostics(rawInputDiagnostics);
+    if (response.available === true && response.low_confidence === true) {
+        return {
+            ok: false,
+            outcome: unavailable("low-confidence", dp, true, {
+                observation: childFact("service-reply", serviceReply),
+                input_diagnostics: inputDiagnostics,
+            }),
+        };
+    }
     if (response.available !== true) {
-        const rawReason = typeof response.reason === "string" ? response.reason : "";
-        const reason = ASK_DECISION_PYTHON_REASONS.has(rawReason) ? rawReason : "upstream-error";
+        const rawReason = response.reason;
+        const knownReason = typeof rawReason === "string" && ASK_DECISION_PYTHON_REASONS.has(rawReason) ? rawReason : undefined;
+        const reason = knownReason ?? "upstream-error";
+        // A missing, empty, non-string or unknown reason is an UNTRUSTED service
+        // reply, not a known transport failure. Normalising it for the frozen
+        // payload must not become a legacy PM type-handoff license.
+        const folded = knownReason === undefined;
         // The child's own 7-value escalation verdict travels beside (never instead
         // of) the frozen legacy reason (D-021 / D-030).
         const escalated = typeof response.escalated_reason === "string" && response.escalated_reason !== ""
             ? response.escalated_reason
             : undefined;
-        return { ok: false, outcome: unavailable(reason, dp, true, { escalated_reason: escalated }) };
+        const observation = childFact("service-reply", {
+            ...serviceReply,
+            ...(inputDiagnostics === undefined ? {} : { input_diagnostics: inputDiagnostics }),
+            // Classification key is the VERBATIM reason, so an unknown or
+            // malformed reason stays diagnostic instead of being folded into a
+            // known service fault; the tool payload keeps the frozen reason.
+            ...(rawReason === undefined ? {} : { unavailable: rawReason, raw_reason: rawReason }),
+        });
+        if (folded)
+            observation.reasonFolded = true;
+        return {
+            ok: false,
+            outcome: unavailable(reason, dp, true, {
+                escalated_reason: escalated,
+                input_diagnostics: inputDiagnostics,
+                preparation_status: response.preparation_status === "needs-evidence" ||
+                    response.preparation_status === "equivalent" ||
+                    response.preparation_status === "needs-review"
+                    ? response.preparation_status
+                    : undefined,
+                original_blocked_event_id: typeof response.original_blocked_event_id === "string" &&
+                    /^[0-9a-f-]{36}$/.test(response.original_blocked_event_id)
+                    ? response.original_blocked_event_id
+                    : undefined,
+                observation,
+            }),
+        };
     }
-    return { ok: true, response };
+    return {
+        ok: true,
+        response,
+        observation: childFact("service-reply", { ...serviceReply, available: true }),
+    };
 }
 /** Submit the prepared envelope and correlate its selected rationale.
  *
  * Order (design §2/§4.1): validate the material against the generated registry,
- * build the local envelope (fresh `logical_id` per real call), refuse an
+ * build the local envelope (the registered PM reuses its same-matter ID), refuse an
  * over-budget material instead of truncating it, send, then resolve the native
  * selection back to the candidate the asker wrote and record `consumed`
  * through the single Python lifecycle writer. Nothing here executes business
  * work or writes a sign-off.
  */
-async function runMaterialAskDecision(input, dp, envelope, started) {
+async function runMaterialAskDecision(input, dp, envelope, started, minimalAuto = false) {
     const { material, preparation, meta } = envelope;
     const request = {
+        preparedSnapshot: input.preparedSnapshot,
         projectDir: input.projectDir,
         dp,
         input: JSON.stringify(envelope),
         timeoutMs: input.timeoutMs ?? ASK_DECISION_TIMEOUT_MS,
         viaStdin: true,
+        ...(envelope.evidence_refs === undefined ? {} : { explicitEvidence: true }),
     };
     const called = await callDecideChild(dp, request, input.runner ?? runDecideMw, input.signal);
-    if (!called.ok)
+    if (!called.ok) {
+        if (called.outcome.observation?.stage === "child-timeout" ||
+            (dp === "dp-auto" &&
+                !called.outcome.payload.available &&
+                (called.outcome.payload.unavailable === "timeout" ||
+                    called.outcome.payload.unavailable === "transport-unknown"))) {
+            called.outcome.unconfirmedAction = `${dp}:${meta.logical_id}`;
+            if (minimalAuto && !called.outcome.payload.available) {
+                const payload = { ...called.outcome.payload, transport: "unknown" };
+                called.outcome.payload = payload;
+                called.outcome.text = jsonText(payload);
+            }
+        }
         return called.outcome;
+    }
     const response = called.response;
+    // Each LOCAL business-validation refusal keeps the child's verbatim service
+    // observation (raw JSON + mw-decide-run/service-reply origin) for feedback;
+    // attachDecisionFeedback classifies the bad-response fact, never the reply.
+    const refused = () => unavailable("bad-response", dp, true, { observation: called.observation });
+    // Only framework-prepared dependency metadata can prove file freshness.
+    // An explicit empty array means this request did not cite file evidence.
+    if (parseFileEvidence(response) === null || parseFileEvidence(response) === undefined)
+        return refused();
     if (response.decision_id !== `${dp}:${meta.logical_id}` ||
         (response.dp !== undefined && response.dp !== dp) ||
         (response.logical_id !== undefined && response.logical_id !== meta.logical_id))
-        return unavailable("bad-response", dp, true);
+        return refused();
     const answers = asAnswers(response.answers);
     if (answers === undefined)
-        return unavailable("bad-response", dp, true);
+        return refused();
     // The four authority keys are the child's verdict, taken verbatim (D-036).
     const decisionId = typeof response.decision_id === "string" ? response.decision_id : "";
     const mode = response.mode;
     const acted = response.acted;
     if (decisionId === "" || (mode !== "auto" && mode !== "suggest") || acted !== false) {
-        return unavailable("bad-response", dp, true);
+        return refused();
     }
     const selection = buildSelection(dp, answers, material);
     const basis = selectedDecisionBasis(dp, material, preparation, selection?.id, answers.basis_id?.value);
     if (selection === undefined || basis === undefined) {
         // A mismatched business answer or basis is never
         // mapped onto a candidate: that would invent the receipt (AC-006).
-        return unavailable("bad-response", dp, true);
+        return refused();
     }
     const latency = typeof response.latency_ms === "number" ? response.latency_ms : Date.now() - started;
+    const ballotNotice = dp === "dp-QG" ? parseQgBallotNotice(response.ballot_notice) : undefined;
     const payload = {
         available: true,
         decision_id: decisionId,
@@ -777,6 +1596,8 @@ async function runMaterialAskDecision(input, dp, envelope, started) {
         latency_ms: latency,
         selection,
         basis,
+        ...(dp === "dp-auto" && minimalAuto ? { decision_result: dpAutoDecisionResult(selection, basis, material) } : {}),
+        ...(ballotNotice === undefined ? {} : { ballot_notice: ballotNotice }),
     };
     // The asker really received the selection => `consumed` is a fact, not a
     // completion. `executed`/`settled` stay with the explicit receipt op.
@@ -788,7 +1609,7 @@ async function runMaterialAskDecision(input, dp, envelope, started) {
         event_id: `consumed-${meta.logical_id}`,
         answer: selection.id,
     }, input.lifecycleRunner ?? runLifecycleMw);
-    return { payload, text: jsonText(payload), spawned: true, meta };
+    return { payload, text: jsonText(payload), spawned: true, meta, observation: called.observation };
 }
 /** The dp-sign-key path: ONE judgment, the CLI signs or hands over.
  *
@@ -807,22 +1628,35 @@ async function runSignoffAskDecision(input, dp, envelope, started) {
     let raw;
     try {
         raw = await (input.signRunner ?? runSignMw)({
+            preparedSnapshot: input.preparedSnapshot,
             projectDir: input.projectDir,
             key: meta.key,
             input: JSON.stringify(envelope),
             timeoutMs: input.timeoutMs ?? ASK_DECISION_TIMEOUT_MS,
+            ...(envelope.evidence_refs === undefined ? {} : { explicitEvidence: true }),
         });
     }
     catch {
         return unavailable("upstream-error", dp, true);
     }
     if (raw.timedOut)
-        return unavailable("timeout", dp, true);
+        return { ...unavailable("timeout", dp, true), unconfirmedAction: `${dp}:${meta.logical_id}` };
     if (raw.error !== undefined)
         return unavailable("upstream-error", dp, true);
     const receipt = parseDecisionJson(raw.stdout);
     if (receipt === undefined)
         return unavailable("bad-response", dp, true);
+    const { input_diagnostics: rawInputDiagnostics, ...signReply } = receipt;
+    const inputDiagnostics = readInputDiagnostics(rawInputDiagnostics);
+    const receiptObservation = {
+        origin: "mw-decide-sign",
+        stage: "sign-receipt",
+        raw: { ...signReply, ...(inputDiagnostics === undefined ? {} : { input_diagnostics: inputDiagnostics }) },
+    };
+    const receiptEvidence = parseFileEvidence(receipt);
+    if (receiptEvidence === null || (raw.status === 0 && receiptEvidence === undefined)) {
+        return unavailable("bad-response", dp, true, { observation: receiptObservation });
+    }
     const conclusion = typeof receipt.conclusion === "string" ? receipt.conclusion : "";
     const rawStatus = typeof receipt.signoff_status === "string" ? receipt.signoff_status : "";
     const signoffStatus = rawStatus === "written" ||
@@ -845,14 +1679,22 @@ async function runSignoffAskDecision(input, dp, envelope, started) {
         if (refusedOversize) {
             return unavailable(ASK_DECISION_REASON_INPUT_OVERSIZE, dp, true, {
                 escalated_reason: ASK_DECISION_REASON_INPUT_OVERSIZE,
+                input_diagnostics: inputDiagnostics,
+                observation: receiptObservation,
             });
         }
         if (refusedIncomplete) {
             return unavailable(ASK_DECISION_REASON_INPUT_INCOMPLETE, dp, true, {
                 escalated_reason: ASK_DECISION_REASON_INPUT_INCOMPLETE,
+                preparation_status: receipt.preparation_status === "needs-review" ? "needs-review" : undefined,
+                input_diagnostics: inputDiagnostics,
+                observation: receiptObservation,
             });
         }
-        return unavailable("upstream-error", dp, true);
+        return unavailable("upstream-error", dp, true, {
+            input_diagnostics: inputDiagnostics,
+            observation: receiptObservation,
+        });
     }
     const decisionId = typeof receipt.decision_id === "string" ? receipt.decision_id : "";
     const basis = selectedDecisionBasis(dp, material, preparation, conclusion, receipt.basis_id);
@@ -863,7 +1705,7 @@ async function runSignoffAskDecision(input, dp, envelope, started) {
         decisionId !== `${dp}:${meta.logical_id}` ||
         receipt.second_approval !== 0 ||
         (conclusion === "finalize" ? !["written", "existing"].includes(signoffStatus) : signoffStatus !== "not-required"))
-        return unavailable("bad-response", dp, true);
+        return unavailable("bad-response", dp, true, { observation: receiptObservation });
     const signoff = {
         status: signoffStatus,
         second_approval: typeof receipt.second_approval === "number" ? receipt.second_approval : 0,
@@ -907,7 +1749,17 @@ async function runSignoffAskDecision(input, dp, envelope, started) {
         selection: { question: "q-conclusion", id: conclusion },
         signoff,
     };
-    return { payload, text: jsonText(payload), spawned: true, meta };
+    return {
+        payload,
+        text: jsonText(payload),
+        spawned: true,
+        meta,
+        observation: {
+            origin: "mw-decide-sign",
+            stage: "sign-receipt",
+            raw: { ...receipt, available: true, decision_id: decisionId, answers: payload.answers },
+        },
+    };
 }
 /** The legacy L0/L1 path of the other 21 dps (unchanged behaviour). */
 async function runLegacyAskDecision(input, dp, started) {
@@ -962,7 +1814,7 @@ async function runLegacyAskDecision(input, dp, started) {
             : "unknown",
         latency_ms: latency,
     };
-    return { payload, text: jsonText(payload), spawned: true };
+    return { payload, text: jsonText(payload), spawned: true, observation: called.observation };
 }
 /** Per-dp, per-turn block counter (design Q3 §3.3). One instance per worker
  * window; `turn_start` calls {@link DecisionBlockCounter.reset}. */
@@ -1043,22 +1895,92 @@ const MATERIAL_SCHEMA = Type.Optional(Type.Unsafe({
 }));
 const PREPARATION_SCHEMA = Type.Optional(Type.Object({
     prepared_at: Type.String(),
+    model_context: Type.Optional(Type.Object({
+        desc: Type.Array(Type.String(), {
+            minItems: 1,
+            maxItems: 10,
+            description: "Brief sentences covering the goal, deviation, event and evidence or unknowns.",
+        }),
+        terminology: Type.Optional(Type.Record(Type.String(), Type.String())),
+        enum_meanings: Type.Optional(Type.Record(Type.String(), Type.String())),
+        references: Type.Optional(Type.Record(Type.String(), Type.Union([
+            Type.Object({ kind: Type.String(), text: Type.String() }, { additionalProperties: false }),
+            Type.Object({
+                kind: Type.String(),
+                path: Type.String(),
+                lines: Type.Optional(Type.Object({
+                    start: Type.Integer({ minimum: 1 }),
+                    end: Type.Integer({ minimum: 1 }),
+                })),
+            }, { additionalProperties: false }),
+        ]))),
+        review: Type.Optional(Type.Record(Type.String(), Type.Object({
+            status: Type.Union([Type.Literal("met"), Type.Literal("unmet"), Type.Literal("unverified")]),
+            evidence: Type.String(),
+        }))),
+        reasons: Type.Optional(Type.Record(Type.String(), Type.String())),
+        auto_comparison: Type.Optional(Type.Object({
+            budget: Type.Object({
+                remaining_seconds: Type.Integer({ minimum: 1 }),
+                reserve_seconds: Type.Integer({ minimum: 0 }),
+            }),
+            priority: Type.Optional(Type.Object({
+                rule: Type.String(),
+                source: Type.Union([
+                    Type.Literal("background.task_goal"),
+                    Type.Literal("background.constraints"),
+                ]),
+            })),
+            paths: Type.Record(Type.String(), Type.Object({
+                max_seconds: Type.Integer({ minimum: 1 }),
+                observation: Type.String(),
+                stop: Type.String(),
+                successor: Type.String(),
+                steps: Type.Array(Type.Object({
+                    id: Type.String(),
+                    max_seconds: Type.Integer({ minimum: 1 }),
+                    on_success: Type.Union([Type.String(), Type.Null()]),
+                    on_failure: Type.Union([Type.String(), Type.Null()]),
+                }), { minItems: 1, maxItems: 16 }),
+            })),
+            pairs: Type.Array(Type.Object({
+                candidates: Type.Array(Type.String(), { minItems: 2, maxItems: 2 }),
+                criterion: Type.String(),
+                reversal: Type.String(),
+            })),
+        })),
+    }, { additionalProperties: false })),
     basis_catalog: Type.Array(Type.Object({
         id: Type.String(),
         text: Type.String(),
-        material_refs: Type.Array(Type.String()),
+        material_refs: Type.Array(Type.String(), {
+            description: "Existing field paths in this request's material, without the material. prefix. " +
+                "For dp-auto: background.current_state; for dp-QG: review_evidence or review_findings. " +
+                "Not repository file path:line (e.g. src/example.ts:12); put file locations in evidence field values.",
+        }),
         applies_to: Type.Array(Type.String()),
+        finding_ids: Type.Optional(Type.Array(Type.String())),
+        remaining_ids: Type.Optional(Type.Array(Type.String())),
     }, { additionalProperties: false }), { minItems: 1 }),
 }, { additionalProperties: false }));
 /** Tool parameter schema (exported so tests can assert the dp enum surface). */
 export const ASK_DECISION_PARAMETERS = Type.Object({
     dp: DP_ENUM_SCHEMA,
+    draft_ref: Type.Optional(Type.String({
+        pattern: "^[a-f0-9]{32}$",
+        description: "Resume this bound draft; omit the original material.",
+    })),
+    recovery_approval: Type.Optional(Type.String({ minLength: 1, maxLength: 128, description: "Existing human approval for this paused draft." })),
+    changes: Type.Optional(Type.Array(Type.Object({ repair_id: Type.String({ pattern: "^[a-f0-9]{64}$" }), value: Type.Unknown() }, { additionalProperties: false }), { maxItems: 64 })),
+    preview: Type.Optional(Type.Boolean({
+        description: "Inspect choices, reference paths and local input issues without requesting a decision.",
+    })),
     trigger: Type.String({
         minLength: 1,
         maxLength: 256,
         pattern: "^[^\\s:]+$",
         description: "Audit trigger label, e.g. <task_key> or <task_key>#ckpt3 (no ':' per D-023); " +
-            "the decision id itself is resolved by the service",
+            "use the actual framework gate ID for a gate lookup or a route concerning that gate",
     }),
     question: Type.Optional(Type.String({
         minLength: 1,
@@ -1071,6 +1993,17 @@ export const ASK_DECISION_PARAMETERS = Type.Object({
     })),
     material: MATERIAL_SCHEMA,
     preparation: PREPARATION_SCHEMA,
+    evidence_refs: Type.Optional(Type.Array(Type.Object({
+        field: Type.String({ minLength: 1, maxLength: 160 }),
+        path: Type.String({ minLength: 1, maxLength: 1024 }),
+        lines: Type.Optional(Type.Object({
+            start: Type.Integer({ minimum: 1, maximum: 2147483647 }),
+            end: Type.Integer({ minimum: 1, maximum: 2147483647 }),
+        }, { additionalProperties: false })),
+    }, { additionalProperties: false }), {
+        maxItems: 64,
+        description: "Explicit existing evidence files and optional inclusive line ranges. Use [] for inline material only.",
+    })),
     context: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
     key: Type.Optional(Type.String({
         minLength: 1,
@@ -1095,8 +2028,28 @@ export const DECISION_RECEIPT_PARAMETERS = Type.Object({
     outcome: Type.Optional(Type.String({ description: "settled: one closed outcome (ok/rework/rollback/inconclusive/pending)" })),
     reason: Type.Optional(Type.String({ description: "settled/executed: short free-text reason" })),
     event_id: Type.Optional(Type.String({ description: "Reuse the SAME id only when retrying this very write" })),
-    task_after: Type.Optional(AGENT_TASK_STATE_SCHEMA),
+    task_after: Type.Optional(Type.Union([AGENT_TASK_STATE_SCHEMA, Type.Null()], {
+        description: "Omit when the decision has no task_key. If a value is required, use null for no observation.",
+    })),
 }, { additionalProperties: false });
+/** PM receipt parameters: the ledger-backed branch. Every field stays open so an
+ *  invalid receipt reaches the PM handler and gets a repair step; only the flag
+ *  that is always a boolean is typed, so callers send `true` not "true". */
+const PM_RECEIPT_PARAMETERS = Type.Object({
+    decision_id: Type.Optional(Type.Unknown({ description: "The original formal decision ID" })),
+    stage: Type.Optional(Type.Unknown({ description: "executed or settled" })),
+    action: Type.Optional(Type.Unknown({ description: "The real executed action" })),
+    outcome: Type.Optional(Type.Unknown({ description: "The actual settled outcome" })),
+    result: Type.Optional(Type.Unknown({ description: "What the real result was based on" })),
+    reason: Type.Optional(Type.Unknown({ description: "A short explanation" })),
+    event_id: Type.Optional(Type.Unknown({ description: "Keep the original event ID on retry" })),
+    task_after: Type.Optional(Type.Unknown({
+        description: "Actual bound task observation with status, source=agent-report, observed_at, completed, remaining and blockers. Use null for no observation.",
+    })),
+    check_only: Type.Optional(Type.Unknown({
+        description: 'Set to true to check the original event without writing. The words "true"/"false" are normalized; other values are refused with field=check_only.',
+    })),
+}, { additionalProperties: true });
 /**
  * Register the shared decision tools (`ask_decision` + `decision_receipt`).
  *
@@ -1111,10 +2064,8 @@ export const DECISION_RECEIPT_PARAMETERS = Type.Object({
  * `workerModeActivate`), so the append wins over the role allowlist
  * recomputation. It never enters `TOOL_ALLOWLISTS` (T-17 Python parity lock).
  *
- * The process keeps one in-memory map of the decisions this window asked. The
- * receipt op resolves a `decision_id` against it, so `executed`/`settled` can
- * only ever be written for a decision this window really made (and with the
- * same `logical_id` meta).
+ * Worker receipts keep the local run's decision binding. PM production
+ * receipts verify the original decision against the current key and ledger.
  */
 export function registerAskDecisionTool(pi, options = {}) {
     const taskPath = options.taskPath ?? process.env.PI_WORKER_TASK;
@@ -1132,91 +2083,761 @@ export function registerAskDecisionTool(pi, options = {}) {
     const initiatorRole = resolvedTaskPath
         ? initiatorRoleFromWorkerTask(resolvedTaskPath)
         : (options.initiatorRole ?? "unknown");
+    const persistentPmReceipts = options.persistentPmReceipts === true && initiatorRole === "pm";
     function boundKey(requested) {
-        if (ownerKey !== undefined)
-            return requested === undefined || requested.trim() === ownerKey ? ownerKey : undefined;
+        if (ownerKey !== undefined) {
+            const matches = requested === undefined || requested.trim() === ownerKey;
+            return matches ? { key: ownerKey } : { key: undefined, diagnosis: claimDiagnosis("worker-key-mismatch") };
+        }
         if (initiatorRole !== "pm")
+            return { key: undefined, diagnosis: claimDiagnosis("unknown-role") };
+        const inspection = inspectPmClaim(projectDir, requested);
+        // inspectPmClaim resolves a key only when the unique active row's claimId
+        // exactly equals currentClaimId(); the frozen store likewise uses that live
+        // row.claimId as owner. No unbound/foreign/ambiguous read reaches this branch.
+        return inspection.key !== undefined
+            ? { key: inspection.key, owner: currentClaimId() }
+            : { key: undefined, diagnosis: claimDiagnosis(inspection.reason) };
+    }
+    /** Host-only current stage. Re-derived on every prepare/revalidate: a lost
+     *  live claim, stale session or foreign key cannot keep an old stage offer. */
+    function stageFor(key) {
+        if (key === undefined || initiatorRole !== "pm")
             return undefined;
-        return claimedPmKey(projectDir, requested);
+        const stage = options.stageSource?.();
+        if (stage === undefined ||
+            stage.key !== key ||
+            stage.claimId !== currentClaimId() ||
+            !stage.stageId.trim() ||
+            !stage.scopeRef.trim() ||
+            !stage.matterRef.trim() ||
+            !/^[a-f0-9]{64}$/.test(stage.grantDigest))
+            return undefined;
+        return stage;
     }
     const counter = createDecisionBlockCounter();
     /** The decisions this window asked (receipt lookup + the join meta). */
     const asked = new Map();
-    // One turn = one retry window: the same dp gets a fresh budget per turn.
+    const matterOutcomes = new Map();
+    const fileRevisions = new Map();
+    const isolatedChild = options.runner !== undefined || options.signRunner !== undefined;
+    const configFactsReader = options.configReader ?? (isolatedChild ? undefined : readRealDecideConfigFacts);
+    /** Only real reader facts enter the signature: no model text, no
+     *  self-reported version, no new turn and no invented budget can refresh
+     *  a cached verdict or its permission. */
+    const currentConfigSignature = (dp) => stableJson({
+        config: configFactsReader?.(dp, projectDir),
+        // ONLY the trusted real reader's current per-dp mode/validity fact
+        // enters invalidation: never a model parameter, a bare mtime, raw
+        // config text, a new turn or an invented budget.
+        mode: readDecideConfigFacts(dp, projectDir).mode,
+        policy: resolveDecidePolicy(dp, projectDir),
+        decide: readDecidePolicy(projectDir),
+    });
+    const currentHostSignature = () => {
+        const { stop_signals, ...facts } = options.hostFacts ?? {};
+        // A timeout ends the service request. It does not change the authority
+        // or invalidate the already prepared local action.
+        const authorityStops = stop_signals?.filter((signal) => signal.kind !== "service-timeout") ?? [];
+        return stableJson(authorityStops.length === 0 ? facts : { ...facts, stop_signals: authorityStops });
+    };
+    /** Only TYPED host facts can be a real cancellation. Model material,
+     *  context, note or trigger strings are never read as stop facts. */
+    const currentTrustedStop = () => (options.hostFacts?.stop_signals ?? []).find((signal) => signal.kind === "user-stop" || signal.kind === "parent-cancel");
+    function recordBlockedAttempt(dp, payload, feedback, observation) {
+        if (payload.available)
+            return undefined;
+        const raw = observation?.raw;
+        const serviceId = isRecord(raw) ? raw.blocked_event_id : undefined;
+        if (payload.matter_suppressed !== true &&
+            (observation?.origin === "mw-decide-run" || observation?.origin === "mw-decide-sign") &&
+            typeof serviceId === "string" &&
+            /^[0-9a-f-]{36}$/.test(serviceId)) {
+            return serviceId;
+        }
+        const eventId = randomUUID();
+        const directory = path.join(projectDir, ".agenticdoc", "_autopilot", "dp-blocked");
+        const temporary = path.join(directory, `.${eventId}.tmp`);
+        const identifier = (value) => typeof value === "string" && /^[a-zA-Z0-9_.:[\]/-]{1,160}$/.test(value) && !/^sk-/i.test(value)
+            ? value
+            : undefined;
+        const fields = (payload.missing_fields ?? []).flatMap((field) => {
+            const name = identifier(field);
+            return name === undefined ? [] : [{ field: name, issue: "required or invalid" }];
+        });
+        for (const issue of payload.material_issues ?? []) {
+            const name = identifier(issue.field);
+            if (name !== undefined)
+                fields.push({ field: name, issue: issue.code ?? "invalid" });
+        }
+        const event = {
+            schema_version: 1,
+            event_id: eventId,
+            ts: new Date().toISOString(),
+            source: "ask_decision",
+            stage: payload.matter_suppressed === true ? "replay" : (feedback?.stage ?? "preflight"),
+            dp: identifier(dp),
+            key: identifier(feedback?.binding?.key ?? ownerKey),
+            task_key: identifier(feedback?.binding?.task_key ?? workerTaskKey),
+            logical_id: identifier(isRecord(raw) ? raw.logical_id : undefined),
+            matter_ref: identifier(feedback?.matter_ref),
+            feedback_ref: identifier(feedback?.feedback_ref),
+            reason: payload.unavailable,
+            escalated_reason: identifier(payload.escalated_reason),
+            category: feedback?.category,
+            detail: payload.claim_diagnosis?.reason,
+            issues: fields.slice(0, 8),
+            ...(payload.input_diagnostics ? { input_diagnostics: payload.input_diagnostics } : {}),
+            original_blocked_event_id: identifier(payload.original_blocked_event_id),
+        };
+        try {
+            fs.mkdirSync(directory, { recursive: true });
+            fs.writeFileSync(temporary, `${JSON.stringify(event)}\n`, { flag: "wx", flush: true });
+            fs.renameSync(temporary, path.join(directory, `${eventId}.json`));
+            return eventId;
+        }
+        catch {
+            try {
+                fs.rmSync(temporary, { force: true });
+            }
+            catch {
+                // A failed receipt must not replace the actual decision result.
+            }
+            appendDecisionTrace(tracePath, `[DECISION_BLOCK_AUDIT_FAILED] ${event.ts} reason=${event.reason}`);
+            return undefined;
+        }
+    }
+    /** The registered tool's host-facing result: the legacy frozen payload
+     * PLUS the frozen T01 feedback. The first text line stays the exact legacy
+     * JSON (exact-key contracts / DP receipt join); the feedback is the second
+     * line and a sibling `details` field so the model and the host both see it. */
+    function publicResult(dp, outcome, offer) {
+        const blockedEventId = recordBlockedAttempt(dp, outcome.payload, outcome.decision_feedback, outcome.observation);
+        const next = outcome.unconfirmedAction && !outcome.payload.available
+            ? {
+                owner: initiatorRole,
+                action: "reconcile-action",
+                action_ref: outcome.unconfirmedAction,
+                ...(typeof outcome.reconciliationStatus?.draft_ref === "string"
+                    ? { draft_ref: outcome.reconciliationStatus.draft_ref }
+                    : {}),
+                done_when: "Look up the original decision or signed result before requesting another action.",
+            }
+            : undefined;
+        const details = {
+            ...outcome.payload,
+            ...(outcome.decision_feedback === undefined ? {} : { decision_feedback: outcome.decision_feedback }),
+            ...(offer === undefined ? {} : { submit_offer: offer }),
+            ...(blockedEventId === undefined ? {} : { blocked_event_id: blockedEventId }),
+            ...(next === undefined ? {} : { next }),
+            ...(outcome.reconciliationStatus === undefined ? {} : { reconciliation_status: outcome.reconciliationStatus }),
+        };
+        const firstLine = jsonText(outcome.payload);
+        const suffix = outcome.text.startsWith(firstLine) ? outcome.text.slice(firstLine.length) : "";
+        const feedbackLine = outcome.decision_feedback === undefined
+            ? ""
+            : `\n${jsonText({ decision_feedback: outcome.decision_feedback })}`;
+        // T04B: offer metadata is an INDEPENDENT field/line, never folded into the
+        // frozen first-line payload. Absent when no handle was shared in.
+        const offerLine = offer === undefined ? "" : `\n${jsonText({ submit_offer: offer })}`;
+        const nextLine = next === undefined ? "" : `\n${jsonText({ next })}`;
+        const reconciliation = details.reconciliation_status;
+        const reconciliationLine = reconciliation === undefined ? "" : `\n${jsonText({ reconciliation_status: reconciliation })}`;
+        return {
+            content: [
+                {
+                    type: "text",
+                    text: `${firstLine}${feedbackLine}${offerLine}${nextLine}${reconciliationLine}${next ? "" : suffix}`,
+                },
+            ],
+            details,
+        };
+    }
+    /** T04B host offer junction. Runs ONLY when a submit handle was shared in;
+     *  it prepares an immutable host offer when the STRUCTURAL identity and the
+     *  complete business material/preparation/context are valid — independent of
+     *  available=true/answers/decision_id/consumed. Incomplete material yields
+     *  fillable gaps, never a fabricated offer. `revalidate` re-derives current
+     *  config/host/identity/stop facts from the SAME real readers at submit time,
+     *  so drift cannot buy a stale offer. No child raw is used as an authority. */
+    function buildOffer(payload, feedback, params, hostContext, boundKey, requestedTask, fileEvidence) {
+        if (options.submitHandle === undefined)
+            return undefined;
+        if (fileEvidence !== undefined && checkFileEvidence(fileEvidence).changed) {
+            return { submittable: false, submit_tool: "submit_decision_handoff", gaps: ["file-evidence-changed"] };
+        }
+        const source = initiatorRole === "pm" ? "pm" : "worker-local";
+        const identityOf = (ctx) => ({
+            source,
+            key: ctx.binding.key ?? "",
+            role: ctx.binding.role,
+            ...(ctx.binding.claim_id === undefined ? {} : { claimId: ctx.binding.claim_id }),
+            ...(ctx.binding.owner === undefined ? {} : { owner: ctx.binding.owner }),
+            ...(ctx.binding.task_key === undefined ? {} : { taskKey: ctx.binding.task_key }),
+            ...(ctx.binding.run_id === undefined ? {} : { runId: ctx.binding.run_id }),
+            ...(ctx.stageSource === undefined
+                ? {}
+                : { stageId: ctx.stageSource.stageId, scopeRef: ctx.stageSource.scopeRef }),
+        });
+        const input = {
+            dp: params.dp,
+            identity: identityOf(hostContext),
+            material: params.material,
+            preparation: params.preparation,
+            context: params.context,
+            parentDecisionId: payload.available ? payload.decision_id : undefined,
+            matterRef: hostContext.matterRef,
+            ...(hostContext.stageSource === undefined ? {} : { stageMatterRef: hostContext.stageSource.matterRef }),
+            feedbackEffectUnknown: feedback?.effect_state === "unknown",
+            revalidate: () => {
+                const fresh = hostContextFor(params, boundKey, requestedTask, initiatorRole === "pm" ? hostContext.binding.owner : undefined);
+                return {
+                    configSignature: fileEvidence === undefined
+                        ? currentConfigSignature(params.dp)
+                        : stableJson({
+                            config: currentConfigSignature(params.dp),
+                            file_evidence: checkFileEvidence(fileEvidence).revision,
+                        }),
+                    hostSignature: currentHostSignature(),
+                    identity: identityOf(fresh),
+                    trustedStop: currentTrustedStop() !== undefined,
+                    ...(fresh.stageSource === undefined ? {} : { stageMatterRef: fresh.stageSource.matterRef }),
+                };
+            },
+        };
+        return options.submitHandle.prepareOffer(input).metadata;
+    }
+    /** Real host context for one execute: live PM claim or worker run.json,
+     * never a model-supplied owner/p0/stop. */
+    function hostContextFor(params, key, taskKey, trustedPmOwner) {
+        const runState = resolvedTaskPath !== undefined ? readRunState(path.dirname(resolvedTaskPath)) : undefined;
+        const verifiedPmOwner = initiatorRole === "pm" && trustedPmOwner === currentClaimId() ? trustedPmOwner : undefined;
+        const stage = stageFor(key);
+        const binding = hostBinding({
+            role: initiatorRole,
+            ...(key === undefined ? {} : { key }),
+            taskKey: stage === undefined ? (taskKey ?? undefined) : stage.stageId,
+            ...(key !== undefined && initiatorRole === "pm" ? { claimId: currentClaimId() } : {}),
+            ...(runState === undefined ? {} : { owner: runState.owner_key, runId: runState.run_id }),
+            ...(verifiedPmOwner === undefined ? {} : { owner: verifiedPmOwner }),
+        });
+        // A live PM claim grants access to the key. The matter survives that
+        // claim, while a worker's matter remains bound to its individual run.
+        const pmMatter = verifiedPmOwner !== undefined && key !== undefined;
+        // A fresh transcript tail is an observation about the same question.
+        const material = params.minimalAuto ? matterIdentityParts(params.material, ["window_excerpt"]) : params.material;
+        return {
+            binding,
+            host: { ...(options.hostFacts ?? {}), binding },
+            matterRef: decisionMatterRef({
+                version: decisionMatterVersion(),
+                ...(pmMatter ? {} : { owner: binding.owner ?? null, claim_id: binding.claim_id ?? null }),
+                role: binding.role,
+                key: binding.key ?? null,
+                task_key: binding.task_key ?? null,
+                run_id: binding.run_id ?? null,
+                ...(stage === undefined ? {} : { stage_matter_ref: stage.matterRef }),
+                dp: params.dp,
+                question: params.question ?? null,
+                note: params.note ?? null,
+                material: material ?? null,
+                ...(params.evidence_refs === undefined ? {} : { evidence_refs: params.evidence_refs }),
+                preparation: matterIdentityParts(params.preparation, ["prepared_at"]) ?? null,
+                context: params.context ?? null,
+                task_before: matterIdentityParts(params.task_before, ["observed_at"]) ?? null,
+            }),
+            origin: "registered-ask-decision",
+            stage: "public-execute",
+            ...(stage === undefined ? {} : { stageSource: stage }),
+        };
+    }
+    // Prompt lines follow the live switches in production: an entry that is off is
+    // never suggested to the PM. A worker window keeps every line (its local
+    // reachability path does not depend on the transport); an isolated run keeps
+    // the closed registry unless it names `enabledDps`.
+    const livePrompt = initiatorRole === "pm" && options.enabledDps === undefined && !isolatedChild;
+    const promptDps = new Set(initiatorRole === "pm" ? (options.enabledDps ?? ASK_DECISION_DP_IDS) : ASK_DECISION_DP_IDS);
+    // One turn = one per-dp TRACE count window. It deliberately does NOT reset
+    // `matterOutcomes`: the matter identity outlives turns and triggers.
     pi.on("turn_start", () => counter.reset());
     pi.registerTool({
         name: ASK_DECISION_TOOL,
         label: ASK_DECISION_TOOL,
         description: "Ask the external decision service for a human-style ruling on a gated decision point. " +
             "Returns ONE line of JSON: {available, decision_id, mode, acted, answers, confidence_source, latency_ms}" +
-            ", plus {selection, feedback} on the prepared material path. " +
-            "available=false means UNAVAILABLE: the gated action stays blocked — do NOT guess, do NOT work around it, " +
-            'report "blocked on decision <dp>" and stop. The failure line also carries escalated_reason, and for ' +
-            "input-incomplete, missing_fields.",
+            " plus ballot_notice when dp-QG withheld pass for an incomplete review or a missing independent binding, including on failed replies" +
+            ", plus {selection, feedback} on the prepared material path. A direct PM dp-gate-approve lookup returns gate_route only and never issues a decision. Every decision attempt carries decision_feedback " +
+            "(frozen T01 classification with origin/stage/raw_reason/category/effect_state/stop_scope/gaps). " +
+            "For dp-w-type, action=pm-select-type transfers type selection to the owning PM using the original card and prepared basis; continue through dispatch_worker. " +
+            "For gate_route follow its instruction. Otherwise available=false is matter-scoped, NOT a global PM stop: the gated action stays blocked — do NOT guess, do NOT work around it — " +
+            'report "blocked on decision <dp>" with the concrete decision_feedback gap; a same-matter repeat returns the existing feedback (matter_suppressed=true) with no new DP request, and independent legal tools may continue. ' +
+            "Only a real host user-stop/parent-cancel/authority/budget/role/write-face fact stops wider work. " +
+            "The failure line also carries escalated_reason; local material validation reports material_issues with exact rules/counts and missing_fields only for absent fields. A claim/key-binding refusal instead carries claim_diagnosis " +
+            "(reason/message/recovery) with a reason-specific safe next step: worker/unknown-role diagnoses " +
+            "do not advise PM claim/switch; it is a local identity check failure, NOT a missing MATERIAL field — " +
+            "do NOT add meta.key to material, do NOT retry, preempt or re-claim, and do NOT write the index; " +
+            "it is terminal for this round.",
         promptSnippet: "ask_decision(dp, trigger, material?, question?, note?) — ask the decision service before a gated action; " +
-            "available=false means blocked, never guess.",
-        promptGuidelines: [
-            "Call ask_decision ONLY with a dp id from the enum and the trigger_id from your task context " +
-                "(<task_key> or <task_key>#ckpt<N>); never invent a dp id, trigger or question id.",
-            'available=false is a terminal answer for this attempt: report "blocked on decision <dp>" and wait ' +
-                "for a human. Repeating the same call in one turn is cut off by the retry breaker.",
-            "unavailable=input-incomplete lists missing_fields: fix the named MATERIAL fields and retry once; " +
-                "a missing field is never filled by inference.",
-            "note is an L0/L1 summary (<=600 bytes): no credentials, no user quotes, no absolute paths, no code.",
-            "mode=suggest only archives an advisory row; acted is the service's verdict and never your own " +
-                "inference from the mode.",
-            ...Object.values(DECISION_MATERIAL_PROMPTS),
-            "Prepare material and a separately timestamped basis_catalog. Each item cites existing material_refs and names its applicable choices. No preparation means this request is blocked; never invent evidence. An L0 note cannot substitute for pm_note.",
-            "task_before is an optional local Agent report of this task BEFORE the decision, never model material. Use source=agent-report, an ISO timestamp with timezone, and null for unrecorded progress; do not substitute current state for past state or invent observations.",
-            "Generated roleScope governs the entry. Only the current worker can ask dp-w-check-task; a worker is refused on PM entries and must report the block " +
-                "instead of asking.",
-            "After the selection: act only inside your existing authority, then call decision_receipt with the " +
-                "action you really performed (executed) and, when this round is handled, settled. Never receipt what " +
-                "did not happen; dp-sign-key uses the sign CLI (the sign-off writer is the CLI).",
-            "dp-pm-steer handling: a narrow that changes the confirmed delivery goal still goes to the user; direct-exec " +
-                "first coordinates the live worker's write surface; escalate asks the user a CONCRETE risk/authority " +
-                "question. The model's choice alone never rewrites, terminates or splits a task.",
-            "dp-sign-key branches: finalize is decided AND signed by the same `mw decide sign` call - the tool writes the sign-off file itself, so never ask the PM for a second approval or a second model call; continue and user-confirm write no sign-off and end with the concrete gaps to advance or the concrete items to confirm.",
-        ],
+            "gate_route gives local applicability and the next step; action=pm-select-type means PM chooses the dispatch type; a draft_ref continues material preparation; otherwise available=false blocks that matter only " +
+            "(decision_feedback carries the concrete facts), never the whole PM.",
+        promptGuidelines: livePrompt ? undefined : askDecisionGuidelines(promptDps),
         parameters: ASK_DECISION_PARAMETERS,
         // Sequential: an ask changes gate state, so it must not race the tools
         // it authorizes (design Q1 §1.1).
         executionMode: "sequential",
-        execute: async (_toolCallId, params, signal) => {
+        execute: async (_toolCallId, params, signal, _onUpdate, ctx) => {
+            const windowExcerpt = params.dp === "dp-auto" ? hostWindowExcerpt(ctx) : undefined;
+            let minimalAuto = params.dp === "dp-auto" && params.draft_ref === undefined && params.preparation === undefined;
+            // Local preflight refusals never run a child, but they are still real
+            // public results: classify them with a real (possibly unbound) host
+            // context so no result lacks frozen feedback.
+            const refusedWithFeedback = (outcome, context, stage, claimReason) => attachDecisionFeedback(outcome, context, {
+                origin: claimReason === undefined ? "local-preflight" : "claim-binding",
+                stage,
+                raw: {
+                    unavailable: outcome.payload.available ? "" : outcome.payload.unavailable,
+                    raw_reason: outcome.payload.available ? "" : outcome.payload.unavailable,
+                    ...(outcome.payload.available || outcome.payload.missing_fields === undefined
+                        ? {}
+                        : { missing_fields: outcome.payload.missing_fields }),
+                    ...(outcome.payload.available || outcome.payload.material_issues === undefined
+                        ? {}
+                        : { material_issues: outcome.payload.material_issues }),
+                    ...(claimReason === undefined ? {} : { claim_reason: claimReason }),
+                },
+            });
+            if (params.dp === "dp-auto") {
+                // A PM cannot forge the window observation: it is host-derived only.
+                if (isRecord(params.material) && Object.hasOwn(params.material, "window_excerpt")) {
+                    const refused = refusedWithFeedback(refusalOutcome("input-incomplete", params.dp, ["window_excerpt"], undefined, [
+                        { field: "window_excerpt", rule: "host-only observation; omit it", code: "unknown-field" },
+                    ]), hostContextFor(params, undefined, workerTaskKey), "parameter-check");
+                    return publicResult(params.dp, refused);
+                }
+                // First call / preview: adapt the minimal PM material to the existing
+                // prepared-request protocol. A draft_ref continuation keeps the bound
+                // book from Python and must not gain new material/preparation keys.
+                if (params.draft_ref === undefined && minimalAuto) {
+                    const material = dpAutoHostMaterial(params.material, windowExcerpt);
+                    const preparation = params.preparation ?? dpAutoHostPreparation(material);
+                    params = {
+                        ...params,
+                        material,
+                        ...(preparation === undefined ? {} : { preparation }),
+                    };
+                }
+            }
             if (Object.hasOwn(params, "parentDecisionRef") || Object.hasOwn(params, "parent_decision_ref")) {
-                const refused = refusalOutcome("input-incomplete", params.dp, ["parent_decision_ref"]);
-                return { content: [{ type: "text", text: refused.text }], details: refused.payload };
+                const refused = refusedWithFeedback(refusalOutcome("input-incomplete", params.dp, ["parent_decision_ref"]), hostContextFor(params, undefined, workerTaskKey), "parameter-check");
+                return publicResult(params.dp, refused);
             }
             const invalidDp = decisionIdRefusal(params.dp);
             if (invalidDp) {
-                const refused = refusalOutcome(invalidDp, params.dp);
-                return { content: [{ type: "text", text: refused.text }], details: refused.payload };
+                const refused = refusedWithFeedback(refusalOutcome(invalidDp, params.dp), hostContextFor(params, undefined, workerTaskKey), "registry-check");
+                return publicResult(params.dp, refused);
             }
-            const requestedKey = boundKey(params.key);
-            if (requestedKey === undefined) {
+            const bound = boundKey(params.key);
+            if (bound.key === undefined) {
                 // A window never decides under another key: the association must stay
                 // exact instead of being rewritten by a model parameter (AC-010).
-                const refused = refusalOutcome("input-incomplete", params.dp, ["meta.key"]);
+                // The reason is from the SAME single inspectPmClaim read as the gate.
+                const refused = refusedWithFeedback(claimRefusalOutcome(params.dp, bound.diagnosis), hostContextFor(params, undefined, workerTaskKey), "identity-check", bound.diagnosis.reason);
                 appendDecisionTrace(tracePath, `[DECISION_UNAVAILABLE] ${new Date().toISOString()} dp=${params.dp} trigger=${params.trigger} ` +
-                    "reason=input-incomplete field=meta.key count=1 max=" +
+                    `reason=input-incomplete claim_reason=${bound.diagnosis.reason} count=1 max=` +
                     `${ASK_DECISION_MAX_BLOCKED_PER_TURN} role=${initiatorRole}`);
-                return { content: [{ type: "text", text: refused.text }], details: refused.payload };
+                return publicResult(params.dp, refused);
             }
-            const requestedTask = params.task_key ?? workerTaskKey ?? null;
-            if (workerTaskKey !== null && params.task_key !== undefined && params.task_key.trim() !== workerTaskKey) {
-                const refused = refusalOutcome("input-incomplete", params.dp, ["meta.task_key"]);
-                return { content: [{ type: "text", text: refused.text }], details: refused.payload };
+            const stage = stageFor(bound.key);
+            const requestedTask = stage === undefined ? (params.task_key ?? workerTaskKey ?? null) : stage.stageId;
+            if ((workerTaskKey !== null && params.task_key !== undefined && params.task_key.trim() !== workerTaskKey) ||
+                (stage !== undefined && params.task_key !== undefined && params.task_key !== stage.stageId)) {
+                const refused = refusedWithFeedback(refusalOutcome("input-incomplete", params.dp, ["meta.task_key"]), hostContextFor(params, bound.key, requestedTask, bound.owner), "parameter-check");
+                return publicResult(params.dp, refused);
             }
-            const outcome = await runAskDecision({
+            const inspectDraft = async (lookup = false, holdAction) => {
+                const { dp, trigger, draft_ref, changes, material, preparation, context, evidence_refs, note, question, task_before, recovery_approval, } = params;
+                const meta = buildDecisionToolMeta({ key: bound.key, taskKey: requestedTask, initiatorRole });
+                const localIssues = (input) => {
+                    const envelope = prepareDecisionEnvelope(dp, input.material, { ...meta, ...(input.task_before ? { task_before: input.task_before } : {}) }, 0, input.preparation, input.context, undefined, options.runner === undefined && dp !== SIGN_KEY_ID);
+                    return envelope.ok
+                        ? []
+                        : [
+                            ...(envelope.material_issues ?? []),
+                            ...(envelope.material_ref_issues ?? []),
+                            ...envelope.missing.map((field) => ({ field, issue: "required or invalid field" })),
+                        ];
+                };
+                const mwPy = findMwPy();
+                const request = async (fields) => {
+                    if (mwPy) {
+                        const raw = await spawnWithTimeout([PYTHON_EXE, "-X", "utf8", mwPy, "decide", "draft", `--project=${projectDir}`, "--dp", dp], {
+                            stdin: JSON.stringify({
+                                meta,
+                                trigger,
+                                repair_loop: true,
+                                ...(minimalAuto && fields.draft_ref === undefined ? { minimal_auto: true } : {}),
+                                host_stage_ref: stage?.scopeRef,
+                                ...fields,
+                            }),
+                            timeoutMs: options.timeoutMs ?? ASK_DECISION_TIMEOUT_MS,
+                            signal: holdAction === undefined ? signal : undefined,
+                        });
+                        const reply = parseDecisionJson(raw.stdout);
+                        if (reply)
+                            return reply;
+                    }
+                    return { status: "unavailable", transport: "not-sent", detail: "Could not prepare or save the draft." };
+                };
+                const suppliedBook = { material, preparation, context, evidence_refs, note, question, task_before };
+                if (lookup)
+                    return request({ lookup: true, book: suppliedBook });
+                const reply = await request(draft_ref
+                    ? { draft_ref, changes, recovery_approval, hold_action: holdAction }
+                    : {
+                        book: suppliedBook,
+                        local_issues: localIssues(params),
+                        hold_action: holdAction,
+                    });
+                const { book, book_digest, ...info } = reply;
+                if (dp === "dp-auto" && draft_ref && info.minimal_auto === true)
+                    minimalAuto = true;
+                const bookRef = draft_ref ?? (minimalAuto && typeof info.recorded_action === "string" ? info.draft_ref : undefined);
+                if (!bookRef || !isRecord(book) || info.status === "review" || info.status === "paused")
+                    return info;
+                const candidate = {
+                    ...book,
+                    dp,
+                    trigger,
+                    key: bound.key,
+                    ...(params.task_key === undefined ? {} : { task_key: params.task_key }),
+                    draft_ref: bookRef,
+                    ...(params.preview === undefined ? {} : { preview: params.preview }),
+                };
+                let issues;
+                if (Check(ASK_DECISION_PARAMETERS, candidate)) {
+                    params = candidate;
+                    issues = localIssues(params);
+                }
+                else {
+                    issues = Errors(ASK_DECISION_PARAMETERS, candidate).map((error) => ({
+                        field: error.instancePath
+                            .slice(1)
+                            .replace(/\/(\d+)(?=\/|$)/g, "[$1]")
+                            .replaceAll("/", "."),
+                        issue: error.message,
+                    }));
+                }
+                if (!issues.length)
+                    return info;
+                const checked = await request({ draft_ref: bookRef, book_digest, local_issues: issues });
+                const { book: _book, book_digest: _digest, ...diagnostics } = checked;
+                return diagnostics;
+            };
+            const draftResult = (preparation) => ({
+                content: [{ type: "text", text: jsonText(preparation) }],
+                details: { preparation },
+            });
+            const repairLimitResult = (info) => draftResult({
+                ...dpAutoLocalResult("repair-limit"),
+                draft_ref: info.draft_ref,
+                repair_rounds: info.repair_rounds,
+            });
+            if (((params.changes || params.recovery_approval) && !params.draft_ref) ||
+                (params.draft_ref &&
+                    [
+                        params.material,
+                        params.preparation,
+                        params.evidence_refs,
+                        params.context,
+                        params.task_before,
+                        params.note,
+                        params.question,
+                    ].some((v) => v !== undefined))) {
+                return draftResult({
+                    status: "needs-repair",
+                    detail: "Use draft_ref with only changes and routing fields.",
+                });
+            }
+            let preparedSnapshot;
+            let draftSourceRevision;
+            let preparedDraftRef;
+            let recordedAction;
+            const facts = options.hostFacts;
+            const stop = currentTrustedStop() ??
+                facts?.stop_signals?.find((s) => s.kind === "worker-deadline" || s.kind === "key-budget");
+            // dp-auto can advise on an authority or task-budget gap. The service
+            // budget and explicit stop signals still govern whether advice can run.
+            const authority = params.dp === "dp-auto" ? undefined : facts?.authority_gap;
+            const budget = facts?.budget_facts?.find((fact) => params.dp !== "dp-auto" || fact.scope === "service");
+            if (!params.preview && (stop || authority || budget) && (params.draft_ref || !currentTrustedStop())) {
+                return draftResult({
+                    status: "not-authorized",
+                    transport: "not-sent",
+                    draft_ref: params.draft_ref,
+                    detail: stop?.kind ?? authority?.condition ?? "budget exhausted",
+                    fact_ref: stop?.signal_ref ?? authority?.policy_ref ?? budget?.budget_ref,
+                    ...(!stop && authority
+                        ? {
+                            next: {
+                                owner: "user",
+                                action: "confirm-authorization",
+                                policy_ref: authority.policy_ref,
+                                done_when: authority.condition,
+                            },
+                        }
+                        : {}),
+                });
+            }
+            if (!params.preview &&
+                !stop &&
+                !budget &&
+                !authority &&
+                facts?.effect_unknown &&
+                (!facts.binding.key || facts.binding.key === bound.key) &&
+                (!facts.binding.task_key || facts.binding.task_key === requestedTask)) {
+                const action = facts.effect_unknown.action_ref;
+                return draftResult({
+                    status: "review",
+                    transport: "not-sent",
+                    draft_ref: params.draft_ref,
+                    next: {
+                        owner: initiatorRole,
+                        action: "reconcile-action",
+                        action_ref: action,
+                        done_when: "Verify the original action against its actual queue entry or product.",
+                    },
+                });
+            }
+            const existingRepair = !params.preview &&
+                !stop &&
+                !params.draft_ref &&
+                !options.runner &&
+                !options.signRunner &&
+                params.dp !== "dp-gate-approve" &&
+                fs.existsSync(path.join(projectDir, ".mw", "decision-drafts"))
+                ? await inspectDraft(true)
+                : undefined;
+            if (existingRepair?.status === "unavailable")
+                return draftResult(existingRepair);
+            if (params.preview ||
+                params.draft_ref ||
+                existingRepair?.status === "needs-repair" ||
+                existingRepair?.status === "paused" ||
+                (params.dp === "dp-auto" && existingRepair?.status === "review") ||
+                existingRepair?.status === "effect-unknown" ||
+                existingRepair?.status === "recorded" ||
+                (existingRepair?.status === "ready" && existingRepair.matches === true)) {
+                const info = await inspectDraft();
+                if (params.dp === "dp-auto" && info.status === "paused")
+                    return repairLimitResult(info);
+                if (params.preview) {
+                    const hints = params.material
+                        ? {
+                            allowed_choices: info.choices ?? decisionChoices(params.dp, params.material),
+                            evidence_fields: decisionEvidenceFields(params.material, params.preparation),
+                        }
+                        : {};
+                    const preview = { ...hints, ...info, preview: true };
+                    return {
+                        content: [{ type: "text", text: jsonText(preview) }],
+                        details: { ...preview, preparation: info },
+                    };
+                }
+                if (info.status !== "ready" || typeof info.snapshot !== "string")
+                    return draftResult(info);
+                preparedSnapshot = info.snapshot;
+                if (typeof info.draft_ref === "string" && info.repair_history === true)
+                    preparedDraftRef = info.draft_ref;
+                if (typeof info.recorded_action === "string" && info.recorded_action.startsWith(`${params.dp}:`)) {
+                    recordedAction = info.recorded_action;
+                }
+                if (typeof info.source_revision === "string")
+                    draftSourceRevision = info.source_revision;
+            }
+            const baseHostContext = hostContextFor({ ...params, minimalAuto }, bound.key, requestedTask, bound.owner);
+            if (initiatorRole === "pm" && params.dp === "dp-gate-approve" && currentTrustedStop() === undefined) {
+                const details = {
+                    available: false,
+                    gate_route: resolvePmGateRoute(projectDir, bound.key, params.trigger),
+                };
+                return { content: [{ type: "text", text: jsonText(details) }], details };
+            }
+            // A router selection (including a replay) can propose an entry, but its
+            // cached decision must never stand in for today's gate queue.
+            const withGateRoute = (result) => {
+                if (params.dp === "dp-route" &&
+                    result.details.available &&
+                    result.details.selection?.id === "dp-gate-approve") {
+                    const gate_route = resolvePmGateRoute(projectDir, bound.key, params.trigger);
+                    result.details = { ...result.details, gate_route };
+                    result.content = [...result.content, { type: "text", text: jsonText({ gate_route }) }];
+                }
+                return result;
+            };
+            const baseMatterRef = baseHostContext.matterRef;
+            const sourceRevision = draftSourceRevision ?? fileRevisions.get(baseMatterRef);
+            let hostContext = sourceRevision === undefined
+                ? baseHostContext
+                : {
+                    ...baseHostContext,
+                    matterRef: decisionMatterRef({ base: baseMatterRef, file_evidence_revision: sourceRevision }),
+                };
+            const configSignature = currentConfigSignature(params.dp);
+            const hostSignature = currentHostSignature();
+            const trustedStop = currentTrustedStop();
+            // A current typed user-stop / parent-cancel is effective even on an
+            // EMPTY cache: no first ask, config invalidation, material change or
+            // new matter may buy a NEW DP runner call. Cached answers remain
+            // zero-spawn replays; model strings never count as a stop fact and
+            // no-stop config recovery still runs once.
+            const cached = matterOutcomes.get(baseMatterRef);
+            if (cached?.details.next?.action_ref === recordedAction && recordedAction !== undefined) {
+                matterOutcomes.delete(baseMatterRef);
+            }
+            const pendingAuto = params.dp === "dp-auto" && cached?.details.next?.action === "reconcile-action";
+            if (cached !== undefined && !pendingAuto && cached.configSignature !== configSignature) {
+                // A REAL config/policy change is a new fact: never keep returning
+                // an old disabled verdict. Only the readers can reach this branch.
+                // A current trusted stop is NOT allowed to turn this invalidation
+                // into a new request; the guard below returns a zero-spawn result.
+                matterOutcomes.delete(baseMatterRef);
+            }
+            if (cached?.fileEvidence !== undefined) {
+                // These paths came from Python's authorized source preparation,
+                // never from a second parser over model-provided material. Check
+                // aliases before hashing so a retargeted symlink cannot expand reads.
+                const fileCheck = checkFileEvidence(cached.fileEvidence);
+                if (fileCheck.changed) {
+                    fileRevisions.set(baseMatterRef, fileCheck.revision);
+                    hostContext = {
+                        ...baseHostContext,
+                        matterRef: decisionMatterRef({ base: baseMatterRef, file_evidence_revision: fileCheck.revision }),
+                    };
+                    matterOutcomes.delete(baseMatterRef);
+                }
+            }
+            const replay = matterOutcomes.get(baseMatterRef);
+            if (replay !== undefined) {
+                // The observation-time exclusions must not cancel real checks:
+                // re-validate material, preparation (incl. prepared_at shape) and
+                // task_before on every replay, with ZERO child traffic.
+                const revalidated = prepareDecisionEnvelope(params.dp, params.material, buildDecisionToolMeta({
+                    key: bound.key,
+                    taskKey: requestedTask,
+                    initiatorRole,
+                    taskBefore: params.task_before,
+                }), 0, params.preparation, params.context);
+                if (!revalidated.ok) {
+                    const refused = refusedWithFeedback(refusalOutcome(revalidated.reason, params.dp, revalidated.missing, revalidated.material_ref_issues, revalidated.material_issues), hostContext, "matter-recheck");
+                    return publicResult(params.dp, refused);
+                }
+                // A REAL host stop/budget/authority change reclassifies the SAME
+                // answer with its true scope; no new DP request is sent.
+                let feedback = replay.feedback;
+                if (replay.hostSignature !== hostSignature || trustedStop !== undefined) {
+                    const reclassified = attachDecisionFeedback({
+                        payload: replay.payload,
+                        text: `${replay.firstLine}${replay.directiveSuffix}`,
+                        spawned: false,
+                        ...(replay.observation === undefined ? {} : { observation: replay.observation }),
+                    }, hostContext, replay.observation);
+                    feedback = reclassified.decision_feedback;
+                    replay.feedback = feedback;
+                    replay.hostSignature = hostSignature;
+                }
+                const replayPayload = {
+                    ...replay.payload,
+                    matter_suppressed: true,
+                    ...(replay.payload.available || replay.details.blocked_event_id === undefined
+                        ? {}
+                        : { original_blocked_event_id: replay.details.blocked_event_id }),
+                };
+                const feedbackLine = feedback === undefined ? "" : `\n${jsonText({ decision_feedback: feedback })}`;
+                // T04B: a same-matter replay RE-PREPARES the host offer; the handle's
+                // deterministic identity reuses the same offer_id (no new budget).
+                const offer = replay.fileEvidenceRefused && options.submitHandle !== undefined
+                    ? {
+                        submittable: false,
+                        submit_tool: "submit_decision_handoff",
+                        gaps: ["file-evidence-metadata"],
+                    }
+                    : buildOffer(replay.payload, feedback, { ...params, minimalAuto }, hostContext, bound.key, requestedTask, replay.fileEvidence);
+                const offerLine = offer === undefined ? "" : `\n${jsonText({ submit_offer: offer })}`;
+                const nextLine = replay.details.next === undefined ? "" : `\n${jsonText({ next: replay.details.next })}`;
+                const reconciliation = replay.details.reconciliation_status;
+                const reconciliationLine = reconciliation === undefined ? "" : `\n${jsonText({ reconciliation_status: reconciliation })}`;
+                const blockedEventId = recordBlockedAttempt(params.dp, replayPayload, feedback, replay.observation);
+                const replayDetails = {
+                    ...replay.details,
+                    matter_suppressed: true,
+                    ...(replayPayload.original_blocked_event_id === undefined
+                        ? {}
+                        : { original_blocked_event_id: replayPayload.original_blocked_event_id }),
+                    ...(feedback === undefined ? {} : { decision_feedback: feedback }),
+                    ...(offer === undefined ? {} : { submit_offer: offer }),
+                    ...(blockedEventId === undefined ? {} : { blocked_event_id: blockedEventId }),
+                };
+                appendDecisionTrace(tracePath, `[DECISION_MATTER_SUPPRESSED] ${new Date().toISOString()} dp=${params.dp} ` +
+                    `trigger=${params.trigger} matter=${hostContext.matterRef} role=${initiatorRole}`);
+                return withGateRoute({
+                    content: [
+                        {
+                            type: "text",
+                            text: `${jsonText(replayPayload)}${feedbackLine}${offerLine}${nextLine}${reconciliationLine}${nextLine ? "" : replay.directiveSuffix}`,
+                        },
+                    ],
+                    details: replayDetails,
+                });
+            }
+            if (trustedStop !== undefined) {
+                // Current typed cancellation forbids any NEW DP request —
+                // including a first-ever ask, config invalidation or a
+                // substantive material change.
+                // This is a local zero-spawn refusal with real host facts, never
+                // a fabricated DP answer or a global PM termination.
+                const stopped = unavailable("upstream-error", params.dp, false, {
+                    observation: {
+                        origin: "host-stop-guard",
+                        stage: "pre-transport",
+                        raw: {
+                            unavailable: "upstream-error",
+                            raw_reason: trustedStop.kind,
+                            stop_signal_ref: trustedStop.signal_ref,
+                        },
+                    },
+                });
+                return publicResult(params.dp, attachDecisionFeedback(stopped, hostContext));
+            }
+            const matter = hostContext.matterRef;
+            const replayIdentity = preparedDraftRef && preparedSnapshot
+                ? decisionMatterRef({ draft: preparedDraftRef, snapshot: preparedSnapshot })
+                : !isolatedChild &&
+                    initiatorRole === "pm" &&
+                    params.dp !== "dp-sign-key" &&
+                    hostContext.binding.owner !== undefined &&
+                    hostContext.binding.owner === hostContext.binding.claim_id
+                    ? matter
+                    : params.draft_ref && preparedSnapshot
+                        ? decisionMatterRef({ matter, draft: params.draft_ref, snapshot: preparedSnapshot })
+                        : undefined;
+            const logicalId = recordedAction?.slice(params.dp.length + 1) ??
+                (replayIdentity &&
+                    `${replayIdentity.slice(0, 8)}-${replayIdentity.slice(8, 12)}-8${replayIdentity.slice(13, 16)}-8${replayIdentity.slice(17, 20)}-${replayIdentity.slice(20)}`);
+            let outcome = await runAskDecision({
+                preparedSnapshot,
                 projectDir,
+                logicalId,
                 dp: params.dp,
                 trigger: params.trigger,
                 question: params.question,
                 note: params.note,
                 material: params.material,
                 preparation: params.preparation,
+                windowExcerpt,
+                minimalAuto,
+                evidenceRefs: params.evidence_refs,
                 context: params.context,
-                key: requestedKey,
+                key: bound.key,
                 taskKey: requestedTask,
                 taskBefore: params.task_before,
                 initiatorRole,
@@ -1225,11 +2846,119 @@ export function registerAskDecisionTool(pi, options = {}) {
                 signRunner: options.signRunner,
                 timeoutMs: options.timeoutMs,
                 signal,
+                hostContext,
+                configReader: options.configReader,
+                hostFacts: options.hostFacts,
             });
+            const childRaw = isRecord(outcome.observation?.raw) ? outcome.observation.raw : undefined;
+            if (outcome.unconfirmedAction && !options.runner && !options.signRunner) {
+                const held = await inspectDraft(false, outcome.unconfirmedAction);
+                outcome.reconciliationStatus = held;
+            }
+            if (minimalAuto &&
+                !outcome.payload.available &&
+                outcome.unconfirmedAction === undefined &&
+                outcome.payload.unavailable !== "input-incomplete" &&
+                outcome.payload.unavailable !== "input-oversize" &&
+                outcome.payload.unavailable !== "budget-exhausted") {
+                const attempts = childRaw?.transport_attempts;
+                const transport = !outcome.spawned || attempts === 0
+                    ? "not-sent"
+                    : (typeof attempts === "number" && attempts > 0) || childRaw?.model_called === true
+                        ? "sent"
+                        : childRaw?.model_called === false || childRaw?.attempts === 0
+                            ? "not-sent"
+                            : "unknown";
+                const payload = { ...outcome.payload, ...dpAutoLocalResult(outcome.payload.unavailable, transport) };
+                outcome = { ...outcome, payload, text: jsonText(payload) };
+            }
+            if (!outcome.payload.available &&
+                (outcome.payload.unavailable === "input-incomplete" ||
+                    outcome.payload.unavailable === "input-oversize" ||
+                    (outcome.payload.unavailable === "budget-exhausted" &&
+                        outcome.payload.input_diagnostics?.transport === "not-sent")) &&
+                (childRaw?.attempts === 0 ||
+                    childRaw?.model_called === false ||
+                    !outcome.spawned ||
+                    outcome.payload.input_diagnostics?.transport === "not-sent")) {
+                const info = await inspectDraft();
+                if (params.dp === "dp-auto" && info.status === "paused")
+                    return repairLimitResult(info);
+                if (preparedSnapshot && info.status === "ready" && info.snapshot === preparedSnapshot) {
+                    return draftResult({
+                        ...info,
+                        status: "review",
+                        stage: "formal-material-check",
+                        diagnostic: outcome.payload.input_diagnostics ?? outcome.payload,
+                        next: {
+                            owner: "framework-maintainer",
+                            action: "review-validator-disagreement",
+                            snapshot: preparedSnapshot,
+                            done_when: "Compare both material checks for this snapshot and resolve the disagreement.",
+                        },
+                    });
+                }
+                if (info.status === "needs-repair" || info.status === "review" || info.status === "paused") {
+                    const feedback = outcome.decision_feedback;
+                    const blocked = recordBlockedAttempt(params.dp, outcome.payload, feedback, outcome.observation);
+                    const details = {
+                        ...outcome.payload,
+                        ...info,
+                        action: "repair-material",
+                        ...(blocked ? { blocked_event_id: blocked } : {}),
+                    };
+                    return { content: [{ type: "text", text: jsonText(details) }], details };
+                }
+                if (info.status === "unavailable" && typeof info.detail === "string") {
+                    outcome.text += `\n${jsonText({ draft_status: "unavailable", detail: info.detail })}`;
+                }
+            }
+            let fileEvidence = parseFileEvidence(childRaw);
+            const metadataRefused = fileEvidence === null || (fileEvidence === undefined && childRaw?.available === true);
+            if (metadataRefused) {
+                outcome = attachDecisionFeedback(unavailable("bad-response", params.dp, outcome.spawned, {
+                    missing_fields: ["file_evidence"],
+                    observation: outcome.observation,
+                }), hostContext);
+                // Cache the refusal without any file dependencies. Malformed
+                // metadata authorizes no reads and never buys a same-fact retry.
+                fileEvidence = [];
+            }
+            // T04B: prepare the host offer for THIS ask result (available OR not),
+            // as an independent field; undefined leaves the legacy result intact.
+            const offer = metadataRefused && options.submitHandle !== undefined
+                ? {
+                    submittable: false,
+                    submit_tool: "submit_decision_handoff",
+                    gaps: ["file-evidence-metadata"],
+                }
+                : buildOffer(outcome.payload, outcome.decision_feedback, { ...params, minimalAuto }, hostContext, bound.key, requestedTask, fileEvidence ?? undefined);
+            const publicOutcome = publicResult(params.dp, outcome, offer);
+            const firstLine = jsonText(outcome.payload);
+            const unresolvedSources = fileEvidence === undefined &&
+                ((typeof childRaw?.detail === "string" && childRaw.detail.includes("file evidence preparation failed")) ||
+                    (Array.isArray(childRaw?.problems) &&
+                        childRaw.problems.some((item) => typeof item === "string" && item.includes("file evidence preparation failed"))));
+            // Malformed metadata replays only its stable refusal. A source refusal
+            // from an older child without dependency metadata must be locally
+            // prepared again rather than trapping a repaired missing file forever.
+            if (!unresolvedSources)
+                matterOutcomes.set(baseMatterRef, {
+                    payload: outcome.payload,
+                    firstLine,
+                    directiveSuffix: outcome.text.startsWith(firstLine) ? outcome.text.slice(firstLine.length) : "",
+                    details: publicOutcome.details,
+                    feedback: outcome.decision_feedback,
+                    observation: outcome.observation,
+                    configSignature,
+                    hostSignature,
+                    ...(fileEvidence == null ? {} : { fileEvidence }),
+                    ...(metadataRefused ? { fileEvidenceRefused: true } : {}),
+                });
             const iso = new Date().toISOString();
             if (outcome.payload.available) {
                 counter.clear(params.dp);
-                if (isMaterialDp(params.dp) && outcome.meta !== undefined) {
+                if (!persistentPmReceipts && isMaterialDp(params.dp) && outcome.meta !== undefined) {
                     // Same decision, same logical_id: the receipt joins the consume row.
                     asked.set(outcome.payload.decision_id, { meta: outcome.meta, dp: params.dp });
                 }
@@ -1241,7 +2970,7 @@ export function registerAskDecisionTool(pi, options = {}) {
                     (outcome.payload.feedback !== undefined
                         ? ` feedback=${outcome.payload.feedback.stage}:${outcome.payload.feedback.status}`
                         : ""));
-                return { content: [{ type: "text", text: outcome.text }], details: outcome.payload };
+                return withGateRoute(publicOutcome);
             }
             const reason = outcome.payload.unavailable;
             const escalated = outcome.payload.escalated_reason !== undefined
@@ -1250,30 +2979,105 @@ export function registerAskDecisionTool(pi, options = {}) {
             const blocks = counter.recordBlock(params.dp);
             appendDecisionTrace(tracePath, `[DECISION_UNAVAILABLE] ${iso} dp=${params.dp} trigger=${params.trigger} reason=${reason}` +
                 `${escalated} count=${blocks} max=${ASK_DECISION_MAX_BLOCKED_PER_TURN} role=${initiatorRole}`);
-            if (blocks < ASK_DECISION_MAX_BLOCKED_PER_TURN) {
-                return { content: [{ type: "text", text: outcome.text }], details: outcome.payload };
+            // r2: the old `terminate:true` after two failures is GONE. A repeated
+            // matter is suppressed by `matterOutcomes` above and reported as a
+            // concrete feedback/gap; independent legal tools remain callable.
+            if (blocks >= ASK_DECISION_MAX_BLOCKED_PER_TURN) {
+                appendDecisionTrace(tracePath, `[DECISION_MATTER_SUPPRESSED] ${iso} dp=${params.dp} trigger=${params.trigger} reason=${reason} ` +
+                    `count=${blocks} max=${ASK_DECISION_MAX_BLOCKED_PER_TURN} matter=${hostContext.matterRef} ` +
+                    `role=${initiatorRole}`);
             }
-            appendDecisionTrace(tracePath, `[DECISION_RETRY_STOP] ${iso} dp=${params.dp} trigger=${params.trigger} reason=${reason} ` +
-                `count=${blocks} max=${ASK_DECISION_MAX_BLOCKED_PER_TURN} role=${initiatorRole}`);
-            // `terminate` stops the tool loop when every finalized result in the
-            // batch asks for it (agent-loop.ts:582-584); ask_decision is
-            // sequential, so a batch that contains it stops here.
-            return {
-                content: [{ type: "text", text: `${outcome.text}\n${terminalDirective(params.dp, blocks)}` }],
-                details: outcome.payload,
-                terminate: true,
-            };
+            return publicOutcome;
         },
     });
-    // The receipt op: `consumed` is automatic (the asker received the selection);
-    // `executed`/`settled` are only ever recorded here, after the real action.
+    // Append after the worker recomputes its active set, without changing its allowlist.
+    pi.on("before_agent_start", (event) => {
+        const active = pi.getActiveTools();
+        const missing = [ASK_DECISION_TOOL, DECISION_RECEIPT_TOOL].filter((name) => !active.includes(name));
+        if (missing.length > 0)
+            pi.setActiveTools([...active, ...missing]);
+        if (livePrompt) {
+            const guidelines = askDecisionGuidelines(enabledDecisionPoints(projectDir)).map((line) => `- ${line}`);
+            return { systemPrompt: `${event.systemPrompt}\n\nDecision tool guidelines\n${guidelines.join("\n")}` };
+        }
+    });
+    // consumed is automatic; executed/settled record only subsequent real actions.
+    if (persistentPmReceipts) {
+        pi.registerTool({
+            name: DECISION_RECEIPT_TOOL,
+            label: DECISION_RECEIPT_TOOL,
+            description: "Record or check a PM receipt against the original formal decision in the current key.",
+            promptSnippet: "decision_receipt(decision_id, stage, event_id?, check_only?, ...) — resume the original receipt.",
+            promptGuidelines: [
+                "Record only actions actually performed or handling outcomes you verified.",
+                "Use stage=executed with action, or stage=settled with outcome. A decision without a task has no task_after.",
+                "Follow the returned next using the same decision and event. Use check_only to reconcile an uncertain write.",
+            ],
+            parameters: PM_RECEIPT_PARAMETERS,
+            executionMode: "sequential",
+            execute: async (_toolCallId, params, signal) => {
+                // The writer normalizes check_only and counts invalid values against the bound event.
+                const binding = boundKey(undefined);
+                const identity = {
+                    decision_id: typeof params.decision_id === "string" ? params.decision_id : null,
+                    stage: params.stage === "executed" || params.stage === "settled" ? params.stage : null,
+                    ...(typeof params.event_id === "string" ? { event_id: params.event_id } : {}),
+                };
+                let details;
+                if (binding.key === undefined) {
+                    details = {
+                        ...identity,
+                        status: "refused",
+                        code: "receipt-binding",
+                        claim_diagnosis: binding.diagnosis,
+                        next: { owner: "pm", action: "recover-receipt-binding", done_when: binding.diagnosis.recovery },
+                    };
+                }
+                else {
+                    const mwPy = findMwPy();
+                    const argv = mwPy && [
+                        PYTHON_EXE,
+                        "-X",
+                        "utf8",
+                        mwPy,
+                        "decide",
+                        "receipt",
+                        `--project=${projectDir}`,
+                        `--key=${binding.key}`,
+                        "--stdin",
+                    ];
+                    const raw = argv &&
+                        (await spawnWithTimeout(argv, {
+                            timeoutMs: DECISION_LIFECYCLE_TIMEOUT_MS,
+                            stdin: JSON.stringify(params),
+                            signal,
+                        }));
+                    const reply = raw && !raw.timedOut && parseDecisionJson(raw.stdout);
+                    const runtimeUnavailable = !mwPy || (raw && raw.status === 2 && /invalid choice: ['"]receipt['"]/.test(raw.stderr));
+                    details = reply || {
+                        ...identity,
+                        status: "failed",
+                        code: runtimeUnavailable ? "receipt-runtime-unavailable" : "ledger-unconfirmed",
+                        next: {
+                            owner: "pm",
+                            action: runtimeUnavailable ? "recover-receipt-runtime" : "reconcile-receipt",
+                            done_when: runtimeUnavailable
+                                ? "Load a user-level MW runtime with the receipt command."
+                                : "Check the same receipt with check_only=true before retrying.",
+                        },
+                    };
+                }
+                return { content: [{ type: "text", text: jsonText(details) }], details };
+            },
+        });
+        return { projectDir, tracePath, counter };
+    }
     pi.registerTool({
         name: DECISION_RECEIPT_TOOL,
         label: DECISION_RECEIPT_TOOL,
         description: "Record what really happened with a decision this window asked: executed (the action happened) " +
-            "and settled (this round of handling finished). Returns ONE line of JSON " +
-            "{stage, status, decision_id}; status=failed means the feedback ledger rejected the write — the " +
-            "action itself is not undone. An unknown decision id or action is NOT recorded.",
+            "and settled (this round of handling finished). Returns the receipt status and a next action when " +
+            "the receipt cannot be recorded.",
         promptSnippet: "decision_receipt(decision_id, stage, action?, result?, outcome?, reason?) — record the real action/closure.",
         promptGuidelines: [
             "Call decision_receipt AFTER the action really happened, with the same decision_id the ask returned.",
@@ -1281,40 +3085,72 @@ export function registerAskDecisionTool(pi, options = {}) {
                 "escalate, continue, user-confirm, record.",
             "settled needs one closed outcome: pending, ok, rework, rollback, inconclusive. settled is this round, " +
                 "not the whole task.",
-            "Never receipt an action you did not perform; a failed receipt is reported, not retried with a new action.",
-            "task_after is an optional local Agent report AFTER the actual handling, for this decision's exact task. It does not execute work. Use source=agent-report and the actual observation time; missing progress is null, not guessed. Round ok is not task done.",
+            "Follow next for a refused or failed receipt. Keep the same decision, stage, and event_id while correcting or checking the receipt.",
+            "Omit task_after for a decision without task_key, or use null if the field must be included. For a real task, report only its actual observation after handling, with source=agent-report and the actual observation time. Use null for unknown progress. Round ok is not task done.",
         ],
         parameters: DECISION_RECEIPT_PARAMETERS,
         executionMode: "sequential",
         execute: async (_toolCallId, params) => {
-            const refusal = (reason, dp, missing) => {
-                const refused = refusalOutcome(reason, dp ?? "unknown", missing);
+            const refusal = (reason, dp, next, claim) => {
+                const details = {
+                    decision_id: params.decision_id,
+                    dp,
+                    stage: params.stage,
+                    status: "refused",
+                    unavailable: reason,
+                    ...(claim !== undefined ? { claim_diagnosis: claim } : {}),
+                    next: { owner: initiatorRole, ...next },
+                };
+                const payload = {
+                    available: false,
+                    ...details,
+                    action: claim === undefined ? next.action : ASK_DECISION_BLOCKED_ACTION,
+                };
                 return {
-                    content: [{ type: "text", text: refused.text }],
-                    details: {
-                        decision_id: params.decision_id,
-                        dp,
-                        stage: params.stage,
-                        status: "refused",
-                        unavailable: reason,
-                    },
+                    content: [{ type: "text", text: jsonText(payload) }],
+                    details,
                 };
             };
             const known = asked.get(params.decision_id);
-            if (known === undefined)
-                return refusal(ASK_DECISION_REASON_UNKNOWN_DECISION, null);
-            if (boundKey(known.meta.key) !== known.meta.key)
-                return refusal(ASK_DECISION_REASON_INPUT_INCOMPLETE, known.dp, ["meta.key"]);
-            if (params.task_after !== undefined &&
-                (known.meta.task_key === null || !isTaskStateSnapshot(params.task_after)))
-                return refusal(ASK_DECISION_REASON_INPUT_INCOMPLETE, known.dp);
+            if (known === undefined) {
+                return refusal(ASK_DECISION_REASON_UNKNOWN_DECISION, null, {
+                    action: "recover-receipt-binding",
+                    field: "decision_id",
+                    event_id: params.event_id,
+                    done_when: "Verify the original decision_id against the decision bound to the receipt window.",
+                });
+            }
+            const boundReceipt = boundKey(known.meta.key);
+            if (boundReceipt.key !== known.meta.key) {
+                // A valid binding can only equal the stored key; otherwise it is
+                // undefined and carries the single-read diagnosis. The string case
+                // is an unreachable defensive fallback, never a fabricated claim.
+                const diagnosis = boundReceipt.key === undefined ? boundReceipt.diagnosis : claimDiagnosis("worker-key-mismatch");
+                return refusal(ASK_DECISION_REASON_INPUT_INCOMPLETE, known.dp, { action: "recover-receipt-binding", event_id: params.event_id, done_when: diagnosis.recovery }, diagnosis);
+            }
             const eventId = params.event_id ?? randomUUID();
+            const taskAfter = params.task_after ?? undefined;
+            if (taskAfter !== undefined && (known.meta.task_key === null || !isTaskStateSnapshot(taskAfter))) {
+                return refusal(ASK_DECISION_REASON_INPUT_INCOMPLETE, known.dp, {
+                    action: "repair-receipt",
+                    field: "task_after",
+                    event_id: eventId,
+                    done_when: known.meta.task_key === null
+                        ? "This decision has no task_key. Set task_after to null and resubmit with the same decision_id, stage, and event_id."
+                        : "Correct task_after using the actual task observation and resubmit with the same decision_id, stage, and event_id.",
+                });
+            }
             let envelope;
             if (params.stage === "executed") {
                 const action = params.action ?? "";
                 if (!DECISION_EXECUTED_ACTIONS.includes(action)) {
                     // "未知动作只未记录": no row, no guessing at a nearby label.
-                    return refusal(ASK_DECISION_REASON_UNKNOWN_ACTION, known.dp);
+                    return refusal(ASK_DECISION_REASON_UNKNOWN_ACTION, known.dp, {
+                        action: "repair-receipt",
+                        field: "action",
+                        event_id: eventId,
+                        done_when: "Set action to the supported label for the step actually performed and resubmit the same receipt.",
+                    });
                 }
                 envelope = {
                     meta: known.meta,
@@ -1332,7 +3168,12 @@ export function registerAskDecisionTool(pi, options = {}) {
             else {
                 const outcome = params.outcome ?? "";
                 if (!DECISION_OUTCOMES.includes(outcome)) {
-                    return refusal(ASK_DECISION_REASON_UNKNOWN_ACTION, known.dp);
+                    return refusal(ASK_DECISION_REASON_UNKNOWN_ACTION, known.dp, {
+                        action: "repair-receipt",
+                        field: "outcome",
+                        event_id: eventId,
+                        done_when: "Set outcome to the supported value for the actual handling result and resubmit the same receipt.",
+                    });
                 }
                 envelope = {
                     meta: known.meta,
@@ -1345,8 +3186,8 @@ export function registerAskDecisionTool(pi, options = {}) {
                 if (params.reason !== undefined)
                     envelope.reason = params.reason;
             }
-            if (params.task_after !== undefined)
-                envelope.task_after = copyTaskState(params.task_after);
+            if (taskAfter !== undefined)
+                envelope.task_after = copyTaskState(taskAfter);
             const feedback = await writeDecisionLifecycle(projectDir, envelope, options.lifecycleRunner ?? runLifecycleMw);
             appendDecisionTrace(tracePath, `[DECISION_RECEIPT] ${new Date().toISOString()} dp=${known.dp} stage=${feedback.stage} ` +
                 `status=${feedback.status} decision_id=${params.decision_id} role=${initiatorRole}`);
@@ -1356,18 +3197,16 @@ export function registerAskDecisionTool(pi, options = {}) {
                 stage: feedback.stage,
                 status: feedback.status,
             };
+            if (feedback.status === "failed") {
+                details.next = {
+                    owner: initiatorRole,
+                    action: "reconcile-receipt",
+                    event_id: eventId,
+                    done_when: "Check whether this event_id is already recorded in the lifecycle ledger before retrying the receipt.",
+                };
+            }
             return { content: [{ type: "text", text: JSON.stringify(details) }], details };
         },
-    });
-    // Active-set append (spec §5.3 / design Q5 §5.2): runs after the worker's
-    // own before_agent_start recomputation, so every role sees the tools without
-    // touching TOOL_ALLOWLISTS. Idempotent — a repeated append is a no-op.
-    pi.on("before_agent_start", () => {
-        const active = pi.getActiveTools();
-        const missing = [ASK_DECISION_TOOL, DECISION_RECEIPT_TOOL].filter((name) => !active.includes(name));
-        if (missing.length === 0)
-            return;
-        pi.setActiveTools([...active, ...missing]);
     });
     return { projectDir, tracePath, counter };
 }

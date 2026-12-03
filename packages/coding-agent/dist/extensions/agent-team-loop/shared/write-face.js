@@ -47,6 +47,7 @@ export const WRITE_FACE_EMPTY = "write-face-empty";
 export const WRITE_FACE_INVALID_ENTRY = "write-face-invalid-entry";
 export const WRITE_FACE_ESCAPE = "write-face-escape";
 export const WRITE_FACE_OUTSIDE_BASE = "write-face-outside-base";
+export const WRITE_FACE_READ_ONLY = "write-face-read-only";
 /** The conductor's `Refused.detail` for a present-but-empty head
  * (`write_face.py:654/674`). The only refusal with no offending entry, so it is
  * the one detail constant instead of a `${label} '${raw}'` rendering. */
@@ -448,7 +449,7 @@ function compileNormalized(norm) {
         return { kind: "rejected", code: WRITE_FACE_INVALID_ENTRY };
     return { kind: "ok", globs };
 }
-function normalizeEntry(raw, base, caseInsensitive, roots, canonicalize) {
+function normalizeEntry(raw, base, caseInsensitive, roots, canonicalize, externalRoot) {
     let entry = raw.trim();
     if (entry === "" || entry === "-")
         return { kind: "skip" };
@@ -473,6 +474,7 @@ function normalizeEntry(raw, base, caseInsensitive, roots, canonicalize) {
             .map((value) => normalizeSeparators(value).replace(/\/+$/, ""))
             .filter((value) => toRelative(absolute, value, caseInsensitive) !== null)
             .sort((a, b) => b.length - a.length)[0];
+        root ??= externalRoot?.(absolute);
         if (root === undefined)
             return { kind: "rejected", code: WRITE_FACE_OUTSIDE_BASE };
         entry = toRelative(absolute, root, caseInsensitive) ?? "";
@@ -520,11 +522,11 @@ function normalizeEntry(raw, base, caseInsensitive, roots, canonicalize) {
 /** Normalize one raw entry list. `label` is the conductor's refusal prefix
  * (`entry` / `deny entry`, `write_face.py:668/685`); the raw text is kept
  * verbatim (no `repr` quote-selection — the caller renders). */
-function normalizeEntries(rawEntries, base, caseInsensitive, label, roots, canonicalize) {
+function normalizeEntries(rawEntries, base, caseInsensitive, label, roots, canonicalize, externalRoot) {
     const globs = [];
     const entries = [];
     for (const raw of rawEntries) {
-        const r = normalizeEntry(raw, base, caseInsensitive, roots, canonicalize);
+        const r = normalizeEntry(raw, base, caseInsensitive, roots, canonicalize, externalRoot);
         if (r.kind === "skip")
             continue;
         if (r.kind === "rejected")
@@ -537,12 +539,12 @@ function normalizeEntries(rawEntries, base, caseInsensitive, label, roots, canon
 function buildFace(rawAllow, rawDeny, opts) {
     if (rawAllow.length === 0)
         return { kind: "rejected", code: WRITE_FACE_EMPTY, detail: WRITE_FACE_EMPTY_DETAIL };
-    const allow = normalizeEntries(rawAllow, opts.base, opts.caseInsensitive, "entry", opts.roots, opts.canonicalize);
+    const allow = normalizeEntries(rawAllow, opts.base, opts.caseInsensitive, "entry", opts.roots, opts.canonicalize, opts.externalRoot);
     if (allow.kind === "rejected")
         return allow;
     if (allow.entries.length === 0)
         return { kind: "rejected", code: WRITE_FACE_EMPTY, detail: WRITE_FACE_EMPTY_DETAIL };
-    const denyNormalized = normalizeEntries(rawDeny, opts.base, opts.caseInsensitive, "deny entry", opts.roots, opts.canonicalize);
+    const denyNormalized = normalizeEntries(rawDeny, opts.base, opts.caseInsensitive, "deny entry", opts.roots, opts.canonicalize, opts.externalRoot);
     if (denyNormalized.kind === "rejected")
         return denyNormalized;
     const face = {
@@ -552,8 +554,77 @@ function buildFace(rawAllow, rawDeny, opts) {
         base: opts.base,
         caseInsensitive: opts.caseInsensitive,
         ...(opts.roots === undefined ? {} : { roots: opts.roots }),
+        ...(opts.externalRoot === undefined ? {} : { externalRoot: opts.externalRoot }),
     };
+    for (const root of opts.readOnlyRoots ?? []) {
+        const protectedFace = parseWriteFaceEntries([`${normalizeSeparators(root).replace(/\/+$/, "")}/**`], {
+            ...opts,
+            readOnlyRoots: undefined,
+            readOnlyAllowedRoots: undefined,
+        });
+        if (protectedFace.kind !== "declared") {
+            return { kind: "rejected", code: WRITE_FACE_READ_ONLY, detail: `read-only root '${root}'` };
+        }
+        const refused = { kind: "rejected", code: WRITE_FACE_READ_ONLY, detail: `read-only root '${root}'` };
+        if (opts.readOnlyAllowedRoots === undefined && opts.readOnlyAllows === undefined) {
+            if (writeFacesOverlap(face, protectedFace.face) !== null)
+                return refused;
+            continue;
+        }
+        // Narrow exception: each overlapping expanded glob must be provably inside
+        // one of the literal build-artifact directories. An undecidable overlap is
+        // treated as overlapping (fail closed).
+        const allowed = (opts.readOnlyAllowedRoots ?? []).map(literalPathSegments);
+        for (const glob of face.allow) {
+            const overlaps = protectedFace.face.allow.some((protectedGlob) => {
+                const result = globsOverlap(glob.segments, protectedGlob.segments, opts.caseInsensitive);
+                return result.kind !== "none";
+            });
+            if (!overlaps)
+                continue;
+            if (!isInsideAllowedArtifactRoot(glob, allowed, opts.caseInsensitive) &&
+                !opts.readOnlyAllows?.(root, glob.text))
+                return refused;
+        }
+    }
     return { kind: "declared", face };
+}
+// ---------------------------------------------------------------------------
+// Read-only-root admission (§4 narrow exception)
+// ---------------------------------------------------------------------------
+/** Split a literal directory path into its canonical comparison segments. */
+function literalPathSegments(p) {
+    return normalizeSeparators(p)
+        .split("/")
+        .filter((segment) => segment !== "" && segment !== ".");
+}
+/** Do the glob's first `prefix.length` segments spell exactly the allowed
+ * directory? Only a literal equal prefix proves containment; a `**` or any
+ * wildcard inside the prefix (and a too-short glob) does not. Segments after
+ * the prefix are free — a trailing `/**` stays inside the allowed directory. */
+function hasLiteralPrefix(prefix, glob, caseInsensitive) {
+    if (prefix.length > glob.segments.length)
+        return false;
+    for (let index = 0; index < prefix.length; index++) {
+        const segment = glob.segments[index];
+        if (segment.kind !== "pattern")
+            return false;
+        let text = "";
+        for (const token of segment.tokens) {
+            if (token.kind !== "lit")
+                return false;
+            text += token.ch;
+        }
+        if (!eq(prefix[index], text, caseInsensitive))
+            return false;
+    }
+    return true;
+}
+/** Does `glob` stay fully inside one of the literal allowed directories?
+ * Only a complete literal segment prefix proves it (design §4: wildcard
+ * parents, wide patterns and undecidable forms stay refused). */
+function isInsideAllowedArtifactRoot(glob, allowed, caseInsensitive) {
+    return allowed.some((prefix) => hasLiteralPrefix(prefix, glob, caseInsensitive));
 }
 // ---------------------------------------------------------------------------
 // Public parser (§3.3 three states)

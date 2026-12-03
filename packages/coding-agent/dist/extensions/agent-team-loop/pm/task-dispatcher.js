@@ -5,16 +5,23 @@ import { promisify } from "node:util";
 import { TERMINAL_WORKER_STATUSES } from "../autopilot/status-model.js";
 import { RAG_MARKER_V1, renderRagBlock } from "../rag/block.js";
 import { loadRagConfig } from "../rag/config.js";
+import { sha256EolNormalizedBytes } from "../shared/card-digest.js";
 import { LOCAL_CODEX_PROVIDER } from "../shared/codex-proxy.js";
 import { PREFIX_TO_PROVIDER_ID, parseModelValue } from "../shared/dispatch-models.js";
+import { dualEnginePolicyLines } from "../shared/engine-policy.js";
 import { acquireLock } from "../shared/file-lock.js";
+import { allocationFile, deadlineAllocationFile, FIXED_PARENT_FIELD } from "../shared/fixed-child-budget.js";
+import { atomicWriteJson } from "../shared/local-selection-store.js";
 import { findMwPy, PYTHON_EXE } from "../shared/mw-runner.js";
 import { controlRootFromTaskPath } from "../shared/paths.js";
-import { renderToolchainCommand, resolveWorkspaceConfig } from "../shared/target-config.js";
+import { renderToolchainCommand, resolveDispatchWorkspaceConfig, TargetConfigError, } from "../shared/target-config.js";
 import { readTaskHeaderScalar, readTaskType } from "../shared/task-frontmatter.js";
 import { workerOwnerKey } from "../shared/worker-store.js";
 import { workspaceWriteFaceOptions } from "../shared/workspace-write-face.js";
 import { parseWriteFace, writeFacesOverlap, } from "../shared/write-face.js";
+import { PREPARE_PROFILE } from "./prepare-tool.js";
+import { replanAdmission, requestReplan } from "./replan.js";
+import { buildMatterBudgetFromCard, dispatchParentRunRefusal, } from "./runtime-host-adapter.js";
 /** Sentinel opening the legacy (dual/single) profile block — makes
  * re-dispatch idempotent (the block is appended at most once per task.md).
  * Dual/single keep this marker and its rendered text byte-identical
@@ -55,6 +62,17 @@ function renderProfileBlock(config, ignoreEnforced) {
         lines.push(`Game root: ${config.gameRoot}`);
         if (config.engineRoot !== null)
             lines.push(`Engine root: ${config.engineRoot}`);
+        // Declared additional write roots (mw-dual-additional-write-roots
+        // D-005): conditional section, byte-identical to Python's
+        // render_dual_profile_md. No declaration → zero lines added (the dual
+        // profile golden stays byte-exact).
+        const additionalRoots = config.additionalWriteRoots ?? [];
+        if (additionalRoots.length > 0) {
+            lines.push("Additional write roots:");
+            for (const root of additionalRoots)
+                lines.push(`- ${root}`);
+        }
+        lines.push(...dualEnginePolicyLines(config));
     }
     const toolNames = Object.keys(config.toolchain);
     if (toolNames.length > 0) {
@@ -244,9 +262,8 @@ function insertDenyGlobs(content, denyGlobs) {
  * line to EOF (AC-019) — including a v1-marked legacy block under partition
  * activation, and a drop to nothing under a non-injecting mode (parked
  * single restores the pre-injection bytes). */
-function injectWorkspaceProfile(taskPath, vision) {
+function injectWorkspaceProfile(taskPath, config, vision) {
     const controlRoot = controlRootFromTaskPath(taskPath);
-    const config = resolveWorkspaceConfig(controlRoot);
     let original;
     try {
         original = fs.readFileSync(taskPath, "utf8");
@@ -302,6 +319,75 @@ function injectWorkspaceProfile(taskPath, vision) {
         out = `${out.replace(/\s+$/, "")}\n\n${ragBlock}\n`;
     if (out !== original)
         fs.writeFileSync(taskPath, out, "utf8");
+}
+export function deadlineOrphanEnvelope(taskPath) {
+    try {
+        const dir = path.dirname(taskPath);
+        if (fs.realpathSync(dir) !== path.resolve(dir) ||
+            fs.readdirSync(dir).some((name) => name !== "task.md") ||
+            !fs.lstatSync(taskPath).isFile())
+            return undefined;
+        const text = fs.readFileSync(taskPath, "utf8");
+        return readTaskHeaderScalar(text, "parent_worker_run") && readTaskHeaderScalar(text, "card_sha256")
+            ? text
+            : undefined;
+    }
+    catch {
+        return undefined;
+    }
+}
+function parentRunRefusal(root, owner, task, envelope, card) {
+    const relative = card?.headerPath ?? readTaskHeaderScalar(envelope, "card_path");
+    const pin = card?.sha256 ?? readTaskHeaderScalar(envelope, "card_sha256");
+    const envelopeRef = card?.sections?.parentWorkerRun ?? readTaskHeaderScalar(envelope, "parent_worker_run");
+    let reason;
+    let cardRef;
+    if (relative?.startsWith("tasks/") &&
+        relative.split("/").every((part) => /^[A-Za-z0-9._-]+$/.test(part) && part !== "." && part !== "..")) {
+        const cardPath = card?.resolvedPath ?? path.join(root, owner, relative);
+        try {
+            const bytes = fs.readFileSync(cardPath);
+            if (!card && pin && sha256EolNormalizedBytes(bytes) !== pin)
+                return {
+                    ok: false,
+                    code: "resource-limited",
+                    reason: "dispatch-card-drift",
+                    detail: "Pinned recovery card changed",
+                };
+            if (!card && FIXED_PARENT_FIELD.test(bytes.toString("utf8")))
+                return {
+                    ok: false,
+                    code: "resource-limited",
+                    reason: "fixed-child-recovery",
+                    detail: "Fixed child requires original budgeted dispatch",
+                };
+            cardRef = readTaskHeaderScalar(bytes.toString("utf8"), "parent_worker_run");
+            if ((cardRef !== undefined || envelopeRef !== undefined) && sha256EolNormalizedBytes(bytes) !== pin)
+                reason = "parent-run-unavailable: dispatch card pin changed";
+        }
+        catch {
+            if (!card && pin)
+                return {
+                    ok: false,
+                    code: "resource-limited",
+                    reason: "dispatch-card-unavailable",
+                    detail: "Pinned recovery card unavailable",
+                };
+            // A declared envelope binding requires the pinned card below.
+        }
+    }
+    if (reason === undefined && envelopeRef !== undefined && envelopeRef !== cardRef)
+        reason = "parent-run-unavailable: dispatch envelope and card differ";
+    if (reason === undefined && cardRef !== undefined)
+        reason = dispatchParentRunRefusal(root, owner, task, cardRef);
+    if (reason === undefined)
+        return undefined;
+    const code = reason.startsWith("parent-cancel:")
+        ? "parent-cancel"
+        : reason.startsWith("worker-deadline:")
+            ? "worker-deadline"
+            : "parent-run-unavailable";
+    return { ok: false, code, reason, detail: reason };
 }
 // Use the installed launcher's read-only resolver. It owns task.md, YAML
 // validation, CLI compatibility and window fallback. Pass task data as argv.
@@ -366,6 +452,14 @@ async function imageDispatchCapability(entry, options) {
     }
 }
 export async function dispatchTask(entry, store, dispatchOptions = {}) {
+    const userStop = {
+        ok: false,
+        code: "user-stop",
+        reason: "user-stop",
+        detail: "Worker dispatch cancelled before queue publication.",
+    };
+    if (dispatchOptions.signal?.aborted)
+        return userStop;
     const now = new Date().toISOString();
     const full = {
         ...entry,
@@ -379,9 +473,107 @@ export async function dispatchTask(entry, store, dispatchOptions = {}) {
     // while this lock is held (a nested `acquireLock` backs off for 14.6h then
     // raises, RQ-D3), so the row write goes through the store's own lock-free
     // entry point (D-114: one writer implementation, no byte-mirror).
-    const options = workspaceWriteFaceOptions(writeFaceBase(path.dirname(store.queuePath)));
     const release = await acquireLock(store.lockFilePath);
     try {
+        if (dispatchOptions.signal?.aborted)
+            return userStop;
+        const controlRoot = writeFaceBase(path.dirname(store.queuePath));
+        const config = resolveDispatchWorkspaceConfig(controlRoot);
+        const options = workspaceWriteFaceOptions(controlRoot, config);
+        const taskControlRoot = controlRootFromTaskPath(entry.taskPath);
+        const taskConfig = path.resolve(taskControlRoot) === path.resolve(controlRoot)
+            ? config
+            : resolveDispatchWorkspaceConfig(taskControlRoot);
+        const owner = workerOwnerKey(full);
+        const oldCard = dispatchOptions.card;
+        const inputPath = oldCard?.resolvedPath ?? entry.taskPath;
+        const pinnedBytes = fs.existsSync(inputPath) ? fs.readFileSync(inputPath) : Buffer.alloc(0);
+        const prior = pinnedBytes.toString("utf8");
+        const fixedChild = FIXED_PARENT_FIELD.test(prior);
+        const prepareProfile = readTaskHeaderScalar(prior, "prepare_profile");
+        const prepareModel = readTaskHeaderScalar(prior, "model");
+        const prepareSources = (readTaskHeaderScalar(prior, "prepare_sources") ?? "")
+            .split(",")
+            .map((item) => item.trim());
+        if (prepareProfile !== undefined) {
+            const route = prepareModel ? parseModelValue(prepareModel) : undefined;
+            if (prepareProfile !== PREPARE_PROFILE ||
+                readTaskType(prior).type !== "decide_prepare" ||
+                !oldCard ||
+                !fixedChild ||
+                entry.cli !== "pi" ||
+                !route?.modelId ||
+                !["claude", "deepseek", "openai", "toa", "zhient", "zai"].includes(route.prefix) ||
+                !readTaskHeaderScalar(prior, "prepare_dp") ||
+                prepareSources.length > 16 ||
+                prepareSources.some((item) => !/^[^\\:\x00-\x1f]+$/.test(item) || item.split("/").some((part) => !part || part.startsWith(".")))) {
+                const reason = "Restricted preparation requires a pinned decide_prepare card, original fixed budget, exact sources and an isolated model route.";
+                return { ok: false, code: "resource-limited", reason: "invalid-prepare-profile", detail: reason };
+            }
+        }
+        let deadlineRequest;
+        let ownedDeadlineGrant;
+        const checkStop = () => {
+            if (dispatchOptions.signal?.aborted) {
+                if (ownedDeadlineGrant)
+                    atomicWriteJson(`${ownedDeadlineGrant}.cancelled`, { reason: "user-stop" });
+                return userStop;
+            }
+            const refusal = parentRunRefusal(path.dirname(store.queuePath), owner, entry.taskKey, prior, oldCard);
+            return deadlineRequest && refusal?.code === "worker-deadline" ? undefined : refusal;
+        };
+        const stopped = checkStop();
+        let approval;
+        if (stopped) {
+            const parent = oldCard?.sections?.parentWorkerRun ?? readTaskHeaderScalar(prior, "parent_worker_run");
+            if (stopped.code !== "worker-deadline" || !oldCard || !parent)
+                return stopped;
+            deadlineRequest = {
+                operation: "deadline-successor",
+                key: owner,
+                task: entry.taskKey,
+                card: oldCard.headerPath,
+                card_hash: oldCard.sha256,
+                parent,
+            };
+            const result = requestReplan(controlRoot, deadlineRequest);
+            if (result.ok !== true ||
+                typeof result.approval !== "object" ||
+                result.approval === null ||
+                !("claim" in result.approval) ||
+                typeof result.approval.claim !== "string") {
+                return { ...stopped, detail: String(result.reason ?? stopped.detail) };
+            }
+            approval = { ...result.approval };
+        }
+        const reason = replanAdmission(controlRoot, owner, entry.taskKey, oldCard?.headerPath ?? readTaskHeaderScalar(prior, "card_path") ?? "", oldCard?.sha256 ?? readTaskHeaderScalar(prior, "card_sha256") ?? "", store
+            .readAll()
+            .some((row) => workerOwnerKey(row) === owner && ["failed", "lost", "needs-clarification"].includes(row.status)), readTaskHeaderScalar(prior, "supersedes") ?? undefined);
+        if (reason) {
+            const code = reason.startsWith("scope-review:") ? "scope-review" : "replan-required";
+            return { ok: false, code, reason, detail: reason };
+        }
+        const beforePublish = checkStop();
+        if (beforePublish)
+            return beforePublish;
+        if (dispatchOptions.publishCard && fs.existsSync(path.dirname(entry.taskPath))) {
+            const orphan = deadlineRequest && deadlineOrphanEnvelope(entry.taskPath);
+            if (!deadlineRequest ||
+                !orphan ||
+                readTaskHeaderScalar(orphan, "card_path") !== deadlineRequest.card ||
+                readTaskHeaderScalar(orphan, "card_sha256") !== deadlineRequest.card_hash ||
+                readTaskHeaderScalar(orphan, "parent_worker_run") !== deadlineRequest.parent) {
+                return {
+                    ok: false,
+                    code: "resource-limited",
+                    reason: "dispatch-task-exists",
+                    detail: "Existing task cannot be recovered.",
+                };
+            }
+        }
+        else {
+            dispatchOptions.publishCard?.();
+        }
         let content = "";
         try {
             content = fs.readFileSync(entry.taskPath, "utf8");
@@ -407,9 +599,143 @@ export async function dispatchTask(entry, store, dispatchOptions = {}) {
                     detail: `${entry.taskKey}: vision image capability ${capability}; dispatch blocked`,
                 };
             }
+            // Model verification awaits a subprocess and may yield to config
+            // edits. Revalidate before writing the profile or queue row.
+            const currentConfig = resolveDispatchWorkspaceConfig(controlRoot);
+            const currentTaskConfig = path.resolve(taskControlRoot) === path.resolve(controlRoot)
+                ? currentConfig
+                : resolveDispatchWorkspaceConfig(taskControlRoot);
+            if (JSON.stringify(currentConfig) !== JSON.stringify(config) ||
+                JSON.stringify(currentTaskConfig) !== JSON.stringify(taskConfig)) {
+                throw new TargetConfigError("invalid-config", `target-config-changed: workspace configuration changed during dispatch for control root=${controlRoot}; retry dispatch with the current target.yml`);
+            }
             vision = { checked: content, model };
         }
-        injectWorkspaceProfile(entry.taskPath, vision);
+        const beforeProfile = checkStop();
+        if (beforeProfile)
+            return beforeProfile;
+        injectWorkspaceProfile(entry.taskPath, taskConfig, vision);
+        const beforeEnqueue = checkStop();
+        if (beforeEnqueue)
+            return beforeEnqueue;
+        if (oldCard &&
+            (sha256EolNormalizedBytes(pinnedBytes) !== oldCard.sha256 ||
+                sha256EolNormalizedBytes(fs.readFileSync(inputPath)) !== oldCard.sha256))
+            return {
+                ok: false,
+                code: "resource-limited",
+                reason: "dispatch-card-drift",
+                detail: "Dispatch card changed before queue publication",
+            };
+        if (oldCard && fixedChild) {
+            const bytes = fs.readFileSync(inputPath);
+            const budget = buildMatterBudgetFromCard(bytes.toString("utf8"), {
+                cardRef: oldCard.headerPath,
+                cardSha256: oldCard.sha256,
+                runStartedAt: now,
+                runRef: entry.taskKey,
+                indexRef: "_index.parallel",
+            });
+            const parent = budget.ok && budget.value.budget.parent_matter_ref;
+            if (entry.cli !== "pi")
+                return {
+                    ok: false,
+                    code: "resource-limited",
+                    reason: "unsupported-worker-budget",
+                    detail: "Worker cannot enforce fixed allocation",
+                };
+            const refuseBudget = (reason) => ({
+                ok: false,
+                code: "resource-limited",
+                reason,
+                detail: reason,
+            });
+            if (sha256EolNormalizedBytes(bytes) !== oldCard.sha256 || !budget.ok || !parent) {
+                return refuseBudget("invalid-child-budget");
+            }
+            const allocation = budget.value.budget;
+            if (deadlineRequest &&
+                (!budget.value.declaration.deadline_iso ||
+                    allocation.steps_consumed !== 0 ||
+                    allocation.cost_consumed !== 0 ||
+                    allocation.no_progress_count !== 0)) {
+                return refuseBudget("deadline successor requires a fresh budget with an absolute deadline");
+            }
+            const steps = Math.min(allocation.max_steps - allocation.steps_consumed, Math.floor(allocation.remaining_cost));
+            let envelope = fs.readFileSync(entry.taskPath, "utf8");
+            if (prepareProfile === PREPARE_PROFILE) {
+                const scope = readTaskHeaderScalar(envelope, "read_scope") === undefined
+                    ? `read_scope:\n${prepareSources.map((item) => `  - ${item}`).join("\n")}\n`
+                    : "";
+                envelope = `prepare_profile: ${PREPARE_PROFILE}\nprepare_model: ${prepareModel}\n${scope}${envelope}`;
+            }
+            const taskDir = path.dirname(entry.taskPath);
+            const grantFile = deadlineRequest ? deadlineAllocationFile(taskDir, oldCard.sha256) : allocationFile(taskDir);
+            const grant = {
+                task: entry.taskKey,
+                card: oldCard.headerPath,
+                pin: oldCard.sha256,
+                steps,
+                deadline: allocation.deadline,
+                ...(prepareProfile === PREPARE_PROFILE
+                    ? {
+                        prepare: {
+                            parent_matter_ref: parent,
+                            budget_ref: allocation.budget_ref,
+                            dp: readTaskHeaderScalar(prior, "prepare_dp"),
+                            model: prepareModel,
+                        },
+                    }
+                    : {}),
+            };
+            fs.mkdirSync(path.dirname(grantFile), { recursive: true });
+            if (deadlineRequest) {
+                if (typeof approval?.claim !== "string")
+                    return refuseBudget("deadline successor PM claim unavailable");
+                if (!fs.existsSync(grantFile)) {
+                    const reserved = dispatchOptions.budgetHost?.reserveDeadlineSuccessor(owner, entry.taskKey, oldCard.sha256, parent, allocation, approval.claim, envelope);
+                    if (!reserved?.ok)
+                        return refuseBudget(reserved?.reason ?? "parent-budget-unavailable");
+                    atomicWriteJson(grantFile, {
+                        ...grant,
+                        cost: allocation.remaining_cost,
+                        approval,
+                        authority: reserved.authority,
+                    });
+                    ownedDeadlineGrant = grantFile;
+                }
+                const verified = requestReplan(controlRoot, { ...deadlineRequest, budget: true, envelope });
+                const afterValidation = checkStop();
+                if (afterValidation)
+                    return afterValidation;
+                if (verified.ok !== true)
+                    return refuseBudget(String(verified.reason ?? "deadline successor budget unavailable"));
+                ownedDeadlineGrant = grantFile;
+            }
+            else {
+                const reason = dispatchOptions.budgetHost?.reserveDispatchedChild(owner, entry.taskKey, oldCard.sha256, parent, allocation) ?? "parent-budget-unavailable";
+                if (reason)
+                    return refuseBudget(reason);
+                fs.writeFileSync(grantFile, JSON.stringify(grant), { flag: "wx" });
+            }
+            if (!deadlineRequest || readTaskHeaderScalar(envelope, "deadline_successor") !== "yes") {
+                fs.writeFileSync(entry.taskPath, `${deadlineRequest ? "deadline_successor: yes\n" : ""}fixed_child_steps: ${steps}\nfixed_child_deadline: ${allocation.deadline}\n${envelope}`);
+            }
+            else if (readTaskHeaderScalar(envelope, "fixed_child_steps") !== String(steps) ||
+                readTaskHeaderScalar(envelope, "fixed_child_deadline") !== allocation.deadline) {
+                return refuseBudget("deadline successor orphan envelope allocation mismatch");
+            }
+        }
+        if (deadlineRequest) {
+            const stop = checkStop();
+            if (stop)
+                return stop;
+            if (!fixedChild) {
+                const verified = requestReplan(controlRoot, deadlineRequest);
+                if (verified.ok !== true && stopped)
+                    return { ...stopped, detail: String(verified.reason ?? stopped.detail) };
+            }
+        }
         store.upsertWithinLock(full);
     }
     finally {

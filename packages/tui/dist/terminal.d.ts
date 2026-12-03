@@ -22,6 +22,9 @@ export interface Terminal {
      */
     drainInput(maxMs?: number, idleMs?: number): Promise<void>;
     write(data: string): void;
+    /** If output is backpressured, wait once for drain and return a cancellation
+     * function. Return undefined when output can accept another rendered frame. */
+    waitForOutputDrain?(onDrain: () => void): (() => void) | undefined;
     get columns(): number;
     get rows(): number;
     get kittyProtocolActive(): boolean;
@@ -96,6 +99,7 @@ export declare class ProcessTerminal implements Terminal {
     drainInput(maxMs?: number, idleMs?: number): Promise<void>;
     stop(): void;
     write(data: string): void;
+    waitForOutputDrain(onDrain: () => void): (() => void) | undefined;
     get columns(): number;
     get rows(): number;
     moveBy(lines: number): void;

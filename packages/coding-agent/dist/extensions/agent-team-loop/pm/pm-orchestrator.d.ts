@@ -1,9 +1,13 @@
 import type { ExtensionAPI, ExtensionContext } from "../../../core/extensions/types.ts";
 import { AckStore } from "../shared/ack-store.ts";
 import { IndexStore } from "../shared/index-store.ts";
+import { type RollingBudgetSnapshot } from "../shared/rolling-budget.ts";
 import { type RunIdentityRefusal, readRunState } from "../shared/run-store.ts";
 import { type WorkerEntry, type WorkerStatus, WorkerStore } from "../shared/worker-store.ts";
+import { type LocalTrustedExecutorCertificate, type LocalTrustedOfferCertificate } from "./decision-followup.ts";
 import { type AskDecisionInput, runAskDecision } from "./decision-tool.ts";
+import type { SubmitDecisionHostHandle } from "./host-submit.ts";
+import { type ProductionRuntimeHost } from "./runtime-host-adapter.ts";
 import { type DispatchRefusal } from "./task-dispatcher.ts";
 import { type PmUiHolder, type PmWatchState } from "./ui-bridge.ts";
 export type PhaseDocName = "spec.md" | "design.md" | "plan.md";
@@ -42,9 +46,8 @@ export declare function nudgeGoalUnestablished(pi: ExtensionAPI, agenticdocRoot:
 /** Auto-takeover on phase-doc write: writing/editing {key}/spec.md, design.md,
  * or plan.md is this window saying "I am now executing key X" — claim it and
  * watch it, exactly like /pm-key switch. A live foreign claim blocks the claim
- * (watch-only) but never the watch itself. Writing design.md / plan.md also
- * runs the next-phase evidence gate (mirrors advance_phase.py): the previous
- * phase's research notes must exist, or the user is warned immediately. */
+ * (watch-only) but never the watch itself. Writing plan.md still warns about
+ * a missing or undersized design. */
 export declare function autoTakeOverFromDoc(pi: ExtensionAPI, indexStore: IndexStore, watch: PmWatchState, refreshWatch: (ctx: ExtensionContext) => void, key: string, doc: PhaseDocName, agenticdocRoot: string, ctx: ExtensionContext): Promise<void>;
 /** Restore this window's watched key from the session file (survives restart
  * and resume) and re-render the bottom widget. A watch that came with a key
@@ -270,6 +273,14 @@ export declare const DEFAULT_DISPATCH_MAX_PER_SCAN = 3;
  * disable the quota (the IN-3 direction of the failure is *more* dispatching,
  * never less). */
 export declare function readDispatchMaxPerScan(agenticdocRoot: string): number;
+/** Exact facts observed only AFTER a successful host dispatch queue write. */
+export interface RuntimeHostDispatchFacts {
+    key: string;
+    taskKey: string;
+    claimId: string;
+    taskMdPath: string;
+    dispatchedAt: string;
+}
 export interface DispatchScanOptions {
     /** Keys already warned about in this session — a key is reported at most once. */
     warnedKeys?: Set<string>;
@@ -312,6 +323,8 @@ export interface DispatchScanOptions {
      * refused task, never deduped), so this callback only carries the short
      * `formatDispatchAlarm` text to the PM. */
     onRefusal?: (text: string) => void;
+    /** Host-only junction; never exposed as a model tool. */
+    onDispatchObserved?: (facts: RuntimeHostDispatchFacts) => void;
     /** ORPHANED keys already alerted in this session (AC-011/T-19) — the
      * `orphaned-keys` alarm is once per key per session, so a key that stays
      * orphaned does not re-wake the PM on every settled turn. */
@@ -454,25 +467,44 @@ export declare function readDp2Authorization(projectDir: string): Dp2Authorizati
  * machine-written steer. The worker-side consume contract (`DP2_STEER_FILE`,
  * `DP2_NARROW_MARKER`, `DP2_STEER_REQUEST_HEADER`) stays, because a PM may
  * still hand-write that request file. */
-export declare function startWorkerPollLoop(pi: ExtensionAPI, workerStore: WorkerStore, ackStore: AckStore, indexStore: IndexStore, agenticdocRoot: string, watch: PmWatchState, ui: PmUiHolder, pollIntervalMs?: number): NodeJS.Timeout;
-/** Marker opening the injected parallel-protocol block, and the idempotency
+export declare function startWorkerPollLoop(pi: ExtensionAPI, workerStore: WorkerStore, ackStore: AckStore, indexStore: IndexStore, agenticdocRoot: string, watch: PmWatchState, ui: PmUiHolder, pollIntervalMs?: number, onTerminalReview?: (key: string, taskKey: string) => void): NodeJS.Timeout;
+/** Marker opening the upfront/parallel plan protocol block, and the idempotency
  * guard: a handler that already sees it in the chained system prompt must not
  * append it a second time (two loaded bundle copies would otherwise duplicate
  * the text on every run). */
-export declare const PARALLEL_PROTOCOL_MARKER = "[mw] \u5E76\u884C\u4F18\u5148\u534F\u8BAE";
-/** Static parallel-first rules appended to the PM window's system prompt once
- * per agent run (mw-parallel-protocol). Static on purpose: a constant suffix
- * keeps the system-prompt prefix cacheable, and `before_agent_start` costs no
- * session tokens (an injected message would accumulate one per run). The two
- * conflict surfaces are deliberately different: research/review workers are
- * read-only (worker-mode.ts TOOL_ALLOWLISTS), so research batches in the
- * spec/design phases parallelize freely and only need a unique note file per
- * research question; coding workers share files and must be split by
- * file/module boundary. PM-only by construction: pmActivate() runs only when
- * PI_WORKER_TASK is unset (index.ts). */
-export declare const PARALLEL_PROTOCOL: string;
+export declare const PARALLEL_PLAN_PROTOCOL_MARKER = "[mw] \u5E76\u884C\u4F18\u5148\u534F\u8BAE";
+export declare const GOAL_REANCHOR_ENTRY_TYPE = "agent-team-loop:goal-reanchor";
+/** Upfront full-plan + parallel batch dispatch protocol (mutually exclusive with
+ * ROLLING_PLAN_PROTOCOL). A static suffix keeps the PM prompt prefix cacheable. */
+export declare const PARALLEL_PLAN_PROTOCOL: string;
+/** Rolling single-task protocol (mutually exclusive with PARALLEL_PLAN_PROTOCOL):
+ * preserves all common PM rules while replacing upfront full-plan & parallel
+ * batch dispatch with one-task-at-a-time rolling rules and live budget. */
+export declare function buildRollingPlanProtocol(budget: RollingBudgetSnapshot): string;
+/** Build the PM turn system prompt: rolling keys get ROLLING_PLAN_PROTOCOL and
+ * upfront/unbound keys get PARALLEL_PLAN_PROTOCOL — strictly mutually exclusive,
+ * while both share the common PM discipline. */
+export declare function buildPmRolePrompt(base: string, agenticdocRoot: string, key: string | undefined, nowMs?: number): string;
+/** Trusted host junctions. Production uses the host-only readonly current
+ *  offer/execution certificates; explicitly labelled fixture tests may inject
+ *  their own boundary. A missing junction still fails closed by design. */
+interface LocalFollowupTrustedCertificates {
+    readTrustedExecutor(localRef: string): LocalTrustedExecutorCertificate | undefined;
+    readCurrentOffer(localRef: string): LocalTrustedOfferCertificate | undefined;
+}
 /** Register only in a PM window. The tool coordinates a prepared request; the
  * normal task tools and the T10 writer remain the only authorities for work. */
-export declare function registerPmGateFollowup(pi: ExtensionAPI, projectDir: string, workers: WorkerStore, watch: PmWatchState, decide?: (input: AskDecisionInput) => ReturnType<typeof runAskDecision>): void;
-export declare function pmActivate(pi: ExtensionAPI, projectDir?: string): void;
+export declare function registerPmGateFollowup(pi: ExtensionAPI, projectDir: string, workers: WorkerStore, watch: PmWatchState, decide?: (input: AskDecisionInput) => ReturnType<typeof runAskDecision>, 
+/** Optional host junctions for the discriminated LOCAL follow-up branch.
+ *  `submitHandle` supplies the real host-bound offer projection; `host`
+ *  supplies the independent runtime execution/result verifier. When either
+ *  is absent the local branch fails closed with a precise missing-interface
+ *  reason; it never fakes success and never stops the DP branch. */
+localHost?: {
+    submitHandle?: SubmitDecisionHostHandle;
+    host?: ProductionRuntimeHost;
+    certificates?: LocalFollowupTrustedCertificates;
+}): void;
+export declare function pmActivate(pi: ExtensionAPI, projectDir?: string, host?: ProductionRuntimeHost, submitHandle?: SubmitDecisionHostHandle): void;
+export {};
 //# sourceMappingURL=pm-orchestrator.d.ts.map

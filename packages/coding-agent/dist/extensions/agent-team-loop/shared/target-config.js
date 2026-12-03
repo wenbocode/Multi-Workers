@@ -163,8 +163,10 @@ export function rawTargetYml(controlRoot) {
     try {
         text = fs.readFileSync(file, "utf-8");
     }
-    catch {
-        return {};
+    catch (error) {
+        if (error.code === "ENOENT")
+            return {};
+        fail("invalid-yaml", `target.yml unreadable (${file}): ${String(error)}`);
     }
     let parsed;
     try {
@@ -193,10 +195,24 @@ export function rawTargetYml(controlRoot) {
 /** Rule-table row 1: a v2 file (top-level `active:`) must not carry v1
  * flat fields alongside. */
 const V1_SHAPE_KEYS = ["mode", "game", "engine", "uproject"];
-/** v2 top-level whitelist (AC-003(c)). */
-const V2_TOP_KEYS = new Set(["active", "dual", "partition"]);
+/** v2 top-level whitelist (AC-003(c)). `additional_write_roots` is accepted
+ * at the top level only for `active: dual` read-side compatibility (the
+ * canonical v2 location is the dual block); the mode branches still reject
+ * it under active single/partition.
+ */
+const V2_TOP_KEYS = new Set(["active", "dual", "partition", "additional_write_roots"]);
 /** Mode-block whitelists (AC-003(d)/(e)). */
-const DUAL_BLOCK_KEYS = new Set(["game", "engine", "vcs", "uproject", "toolchain", "ignore", "contract"]);
+const DUAL_BLOCK_KEYS = new Set([
+    "game",
+    "engine",
+    "engine_writable",
+    "vcs",
+    "uproject",
+    "toolchain",
+    "ignore",
+    "contract",
+    "additional_write_roots",
+]);
 const PARTITION_BLOCK_KEYS = new Set(["parent", "partition", "vcs", "roots", "toolchain", "ignore", "contract"]);
 /** roots key constraints (AC-003(f)). */
 const ROOTS_RESERVED = new Set(["parent", "partition", "game", "engine", "uproject"]);
@@ -305,6 +321,16 @@ function checkBlockKeys(block, name, allowed) {
         fail("invalid-config", `target.yml: unexpected key(s) in the '${name}' block: ${extra.join(", ")}`);
     }
 }
+/** A top-level `additional_write_roots` declaration is dual-only: under an
+ * active single/partition mode it is not mode-scoped, so it fails closed
+ * instead of being parked with the mode block or silently ignored
+ * (mw-dual-additional-write-roots D-001). */
+function rejectUnscopedAdditionalWriteRoots(raw, active) {
+    if (!("additional_write_roots" in raw))
+        return;
+    fail("invalid-config", `target.yml: top-level field 'additional_write_roots' requires 'active: dual' (active is '${active}'); ` +
+        "move it under the 'dual:' block or set active: dual");
+}
 /** partition.roots (AC-001/AC-003(f)): name -> normalized path; names must
  * match [A-Za-z0-9_-]+ and avoid the reserved names; relative paths anchor
  * to the control root (same rule as game/engine).
@@ -365,6 +391,19 @@ function relationNorm(p) {
     const normalized = path.normalize(p);
     return process.platform === "win32" ? normalized.toLowerCase() : normalized;
 }
+/** Equality / nesting relation between two normalized roots. Deliberately
+ * separate from checkRootRelation(): that one owns the partition
+ * parent/partition wording, this one is scoped to additional write roots and
+ * names them in its messages (task T-001 requirement 4). */
+function rootRelation(a, b) {
+    const na = relationNorm(a);
+    const nb = relationNorm(b);
+    if (na === nb)
+        return "same";
+    if (na.startsWith(nb + path.sep) || nb.startsWith(na + path.sep))
+        return "nested";
+    return null;
+}
 /** AC-003(g): parent and partition must be distinct and non-nested
  * (compared on the normalized roots, case-insensitive on Windows). */
 function checkRootRelation(parentRoot, partitionRoot) {
@@ -414,6 +453,65 @@ function loadPartitionConfig(controlRoot, controlNorm, block, envParent, envPart
         source: envParent !== null || envPartition !== null ? "env" : "target-yml",
     };
 }
+/** Dual `additional_write_roots` (mw-dual-additional-write-roots D-002/
+ * D-004): an independent declaration, NOT an extension of the game/engine
+ * roots.
+ *
+ * Independent of stringArray() on purpose: `undefined` means "not declared"
+ * and yields no field, `[]` is a no-op, while an explicitly declared null, a
+ * non-list, or an empty entry is a *declared* invalid value and fails closed.
+ * Every entry must be a native absolute path; it is normalized through the
+ * same normalizeRoot() (realpath + case fold, 8.3/junction aware) the fixed
+ * roots use, then compared against the FINAL (env-overridden) control / game
+ * / engine roots. Duplicates, extra-vs-extra nesting and overlap with any
+ * fixed root raise invalid-config; a junction pointing at Engine/Game
+ * normalizes onto that root and is refused by the same relation check (no
+ * engine build-artifact exception here — design D-004).
+ */
+function parseAdditionalWriteRoots(value, controlRoot, final) {
+    if (value === undefined)
+        return undefined;
+    if (value === null) {
+        fail("invalid-config", "target.yml: field 'additional_write_roots' must be a list of native absolute paths (got null; omit the field instead)");
+    }
+    if (!Array.isArray(value)) {
+        fail("invalid-config", "target.yml: field 'additional_write_roots' must be a list of native absolute paths");
+    }
+    const named = [
+        { field: "control root", root: final.controlRoot },
+        { field: "game root", root: final.gameRoot },
+        { field: "engine root", root: final.engineRoot },
+    ];
+    const out = [];
+    for (let index = 0; index < value.length; index++) {
+        const raw = value[index];
+        if (typeof raw !== "string" || raw.trim() === "") {
+            fail("invalid-config", `target.yml: additional_write_roots[${index}] must be a non-empty string`);
+        }
+        if (!path.isAbsolute(raw)) {
+            fail("invalid-config", `target.yml: additional_write_roots[${index}] '${raw}' must be a native absolute path (relative entries are not allowed)`);
+        }
+        const root = normalizeRoot(raw, controlRoot);
+        for (const prior of out) {
+            const relation = rootRelation(prior, root);
+            if (relation === "same") {
+                fail("invalid-config", `target.yml: additional_write_roots entry '${root}' duplicates '${prior}'`);
+            }
+            if (relation === "nested") {
+                fail("invalid-config", `target.yml: additional_write_roots entry '${root}' must not be nested with additional_write_roots entry '${prior}'`);
+            }
+        }
+        for (const { field, root: other } of named) {
+            if (other === null)
+                continue;
+            if (rootRelation(other, root) !== null) {
+                fail("invalid-config", `target.yml: additional_write_roots entry '${root}' must not be equal to or nested with the ${field} '${other}'`);
+            }
+        }
+        out.push(root);
+    }
+    return out.length === 0 ? undefined : out;
+}
 /** v1 / no-file resolution — the pre-partition logic, byte-identical (spec
  * §1.5 rows 8/11/12; AC-013 zero-regression). */
 function resolveLegacyConfig(controlRoot, raw, envGame, envEngine) {
@@ -444,12 +542,29 @@ function resolveLegacyConfig(controlRoot, raw, envGame, envEngine) {
     if (engineRaw !== null && mode === "single") {
         fail("invalid-config", "target.yml: 'engine' requires dual mode (configure 'game' first)");
     }
-    const gameRoot = mode === "dual" ? normalizeRoot(gameRaw, controlRoot) : normalizeRoot(controlRoot, controlRoot);
+    if (raw.engine_writable !== undefined && typeof raw.engine_writable !== "boolean") {
+        fail("invalid-config", "target.yml: engine_writable must be a boolean");
+    }
+    if (raw.engine_writable === true && (mode !== "dual" || engineRaw === null)) {
+        fail("invalid-config", "target.yml: engine_writable requires a configured dual engine root");
+    }
+    const controlNorm = normalizeRoot(controlRoot, controlRoot);
+    const gameRoot = mode === "dual" ? normalizeRoot(gameRaw, controlRoot) : controlNorm;
+    const engineRoot = engineRaw === null ? null : normalizeRoot(engineRaw, controlRoot);
+    // Mode gate first (v1 single/no-game declarations fail closed), then the
+    // value/shape/overlap validation against the FINAL (env-resolved) roots.
+    const declaredAdditional = "additional_write_roots" in raw;
+    if (declaredAdditional && mode !== "dual") {
+        fail("invalid-config", `target.yml: field 'additional_write_roots' requires dual mode (resolved mode is '${mode}')`);
+    }
+    const additionalWriteRoots = parseAdditionalWriteRoots(declaredAdditional ? raw.additional_write_roots : undefined, controlRoot, { controlRoot: controlNorm, gameRoot, engineRoot });
     return {
         mode,
-        controlRoot: normalizeRoot(controlRoot, controlRoot),
+        controlRoot: controlNorm,
         gameRoot,
-        engineRoot: engineRaw === null ? null : normalizeRoot(engineRaw, controlRoot),
+        engineRoot,
+        ...(mode === "dual" ? { engineWritable: raw.engine_writable === true } : {}),
+        ...(additionalWriteRoots === undefined ? {} : { additionalWriteRoots }),
         parentRoot: null,
         partitionRoot: null,
         roots: null,
@@ -502,8 +617,10 @@ export function resolveWorkspaceConfig(controlRoot) {
     const controlNorm = normalizeRoot(controlRoot, controlRoot);
     if (decision.mode === "single") {
         // Row 5: mode blocks are parked (not parsed, not validated); the
-        // top-level whitelist still applies (AC-003(c)).
+        // top-level whitelist still applies (AC-003(c)). A top-level
+        // additional_write_roots is dual-only and fails closed here.
         checkV2TopWhitelist(raw);
+        rejectUnscopedAdditionalWriteRoots(raw, "single");
         return {
             mode: "single",
             controlRoot: controlNorm,
@@ -526,15 +643,28 @@ export function resolveWorkspaceConfig(controlRoot) {
         const block = v2Block(raw, "dual"); // row 4
         checkV2TopWhitelist(raw);
         checkBlockKeys(block, "dual", DUAL_BLOCK_KEYS);
+        const blockHasRoots = "additional_write_roots" in block;
+        const topHasRoots = "additional_write_roots" in raw;
+        if (blockHasRoots && topHasRoots) {
+            fail("invalid-config", "target.yml: 'additional_write_roots' is declared twice (top level and 'dual' block); keep exactly one declaration");
+        }
         const config = resolveLegacyConfig(controlRoot, {
             mode: "dual",
             game: block.game,
             engine: block.engine,
+            engine_writable: block.engine_writable,
             vcs: block.vcs,
             uproject: block.uproject,
             toolchain: block.toolchain,
             ignore: block.ignore,
             contract: block.contract,
+            // Explicit pass-through (block first, then the v2 top-level read-side
+            // compatibility value). Presence-gated rather than `??`: a declared
+            // null in the block must reach the parser as null and fail closed
+            // instead of silently falling back to the top-level value.
+            ...(blockHasRoots || topHasRoots
+                ? { additional_write_roots: blockHasRoots ? block.additional_write_roots : raw.additional_write_roots }
+                : {}),
         }, envGame, envEngine);
         return config;
     }
@@ -543,11 +673,26 @@ export function resolveWorkspaceConfig(controlRoot) {
         // Row 7: fields from the partition block, EP overlay on top.
         const block = v2Block(raw, "partition"); // row 4
         checkV2TopWhitelist(raw);
+        rejectUnscopedAdditionalWriteRoots(raw, "partition");
         checkBlockKeys(block, "partition", PARTITION_BLOCK_KEYS);
         return loadPartitionConfig(controlRoot, controlNorm, block, envParent, envPartition, readRootsAst(controlRoot));
     }
     // Row 9: partition activated purely by env (no file).
     return loadPartitionConfig(controlRoot, controlNorm, null, envParent, envPartition, null);
+}
+/** Queries may describe an unconfigured workspace as single/default, but
+ * dispatch requires an explicit mode so a missing dual/partition config cannot
+ * silently move the worker and its write-face checks into the control tree. */
+export function resolveDispatchWorkspaceConfig(controlRoot) {
+    const config = resolveWorkspaceConfig(controlRoot);
+    if (config.source === "default") {
+        fail("invalid-config", `target-config-required: control root=${config.controlRoot}; config=${path.resolve(targetYmlPath(controlRoot))}; ` +
+            `mode=${config.mode} source=${config.source}. Dispatch requires an explicit workspace mode: ` +
+            "set active: single only for a single workspace, or configure active: dual with dual.game, " +
+            "or active: partition with partition.parent and partition.partition; " +
+            "complete MW_TARGET_GAME or MW_PARTITION_PARENT/MW_PARTITION_ROOT environment activation is also accepted.");
+    }
+    return config;
 }
 /**
  * Resolve {uproject} (D-014): explicit field wins (must exist on disk);

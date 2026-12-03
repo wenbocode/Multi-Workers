@@ -48,7 +48,7 @@ export function normalizeForCompare(projectRoot, p) {
     const tail = [];
     for (;;) {
         try {
-            return path.join(fs.realpathSync(cur), ...tail);
+            return path.join(fs.realpathSync.native(cur), ...tail);
         }
         catch {
             const parent = path.dirname(cur);
@@ -87,7 +87,7 @@ export function matchedDenyGlob(projectRoot, denyGlobs, rawPath) {
     if (denyGlobs.length === 0)
         return null;
     const abs = normalizeForCompare(projectRoot, rawPath);
-    const rel = path.relative(projectRoot, abs).replaceAll("\\", "/");
+    const rel = path.relative(normalizeForCompare(projectRoot, projectRoot), abs).replaceAll("\\", "/");
     for (const glob of denyGlobs) {
         if (minimatch(abs, glob) || minimatch(rel, glob))
             return glob;

@@ -1,5 +1,7 @@
 import type { ExtensionAPI } from "../../../core/extensions/types.ts";
 import { type LifecycleRunner } from "../pm/decision-tool.ts";
+import { type SubmitDecisionHostHandle } from "../pm/host-submit.ts";
+import { type ProductionRuntimeHost, readRuntimeStopFacts } from "../pm/runtime-host-adapter.ts";
 import { type DecideRunner } from "../pm/triage-client.ts";
 import { type RagRuntime } from "../rag/tools.ts";
 import { type Claim } from "../shared/dispatch-card.ts";
@@ -26,8 +28,7 @@ export declare function toolsForType(taskType: string): string[];
 /** `toolsForType` plus the narrow write channel for roles with no write/edit
  * tool (D-104/D-106). The allowlist table and `toolsForType` stay byte for
  * byte unchanged (Python parity lock, direct test imports); the writeless
- * extra lives only here. Write roles get the base array untouched, read-only
- * roles get a copy with `worker_file` appended. */
+ * extra lives only here. Read-only roles also receive `worker_file`. */
 export declare function activeToolsForType(taskType: string): string[];
 /** Is this a role whose tool set carries `bash` (contract C3)? */
 export declare function isShellRole(taskType: string): boolean;
@@ -94,7 +95,7 @@ export declare const DEFAULT_BUDGET_MS: number;
  * after confirming streaming deltas arrive on the timi route. */
 export declare const DEFAULT_IDLE_MS: number;
 /** Wall budget: task.md `timeout:` (minutes) > PI_WORKER_TIMEOUT_MS > default. */
-export declare function resolveBudgetMs(timeoutMin: number | undefined, env: string | undefined): number;
+export declare function resolveBudgetMs(timeoutMin: number | undefined, env: string | undefined, taskType?: string): number;
 /** Hang threshold from PI_WORKER_IDLE_MS (falling back to the default). */
 export declare function resolveIdleMs(env: string | undefined): number;
 /** Max silence allowed while a tool is in flight, before the in-flight branch
@@ -234,6 +235,11 @@ interface TaskMeta {
     /** Preserve the parsed face and configured roots across a different cwd. */
     writeFace?: WriteFace;
     writeRoots?: readonly string[];
+    readOnlyWriteRoots?: readonly string[];
+    /** design.md §4 build-artifact exception: the three literal UBT directories
+     * derived from the canonical Engine root. Only a target at or below one of
+     * them escapes the read-only Engine verdict; role/write_face still decide. */
+    readOnlyArtifactRoots?: readonly string[];
     /** A `write_face:` head that is present but refused (fail-closed). Only the
      * writable role path consults this: no target outside the own sandbox is
      * allowed by the authoritative carrier. */
@@ -414,6 +420,10 @@ export interface BashWriteScopeConfig {
     writeFaceRejected?: boolean;
     /** Configured roots; business writes outside cwd require a declared face. */
     writeRoots?: readonly string[];
+    readOnlyWriteRoots?: readonly string[];
+    /** Literal build-artifact anchors exempted from `readOnlyWriteRoots` (never
+     * realpath-migrated, design D-003). Absent → whole-root refusal. */
+    readOnlyArtifactRoots?: readonly string[];
 }
 /** Write-surface role classes (D-007). */
 export type WriteSurfaceRoleClass = "writeless" | "writable";
@@ -550,10 +560,26 @@ export interface RagRequiredCheck {
  */
 export declare function emitRagRequiredMissing(check: RagRequiredCheck): string | null;
 export interface WorkerModeOptions {
+    /** Private PM channel root override for isolated host tests. */
+    liveDeadlineHome?: string;
     /** Test seam for the dp3 decision service (production uses the triage
      * client's `runDecideMw`, which reuses `findMwPy()` + `PYTHON_EXE`). */
     dp3Runner?: DecideRunner;
     reachabilityLifecycleRunner?: LifecycleRunner;
+    /** Deferred to preserve worker → submit → ask registration order. */
+    submitHandle?: () => SubmitDecisionHostHandle | undefined;
+    /** ONE host object / store / C / D registered at the activation boundary. */
+    runtimeHost?: ProductionRuntimeHost;
+    /** Host-only reader for an explicitly supplied trusted adapter. It must re-read
+     * the SAME authority/budget/stop source as submit, never tool details. Absent
+     * checks readRuntimeStopFacts for concrete stops/gaps but cannot grant a
+     * continuation without the live host source. Rejection/throw/missing facts
+     * fail closed; neither a card declaration nor tool details are a live grant. */
+    readLocalContinuationFacts?: (input: Parameters<typeof readRuntimeStopFacts>[0] & {
+        localRef: string;
+        claimId: string;
+        bindingVersion: string;
+    }) => ReturnType<typeof readRuntimeStopFacts> | Promise<ReturnType<typeof readRuntimeStopFacts>>;
 }
 export declare function workerModeActivate(pi: ExtensionAPI, options?: WorkerModeOptions): Promise<void>;
 /** `PI_WORKER_TRIED_MODELS` csv -> ordered, deduped model labels
@@ -848,5 +874,10 @@ export declare function formatDp3TraceLine(input: {
     ncHuman: number;
     now?: Date;
 }): string;
+/** Marker opening the persistent coding/repair anti-ornament guardrail. Project-specific
+ * lifecycle lessons live in the project's AGENTS.md, not in this generic worker prompt. */
+export declare const CODING_INVARIANT_GUARDRAIL_MARKER = "[mw coding worker] \u53CD\u7C89\u9970\u62A4\u680F";
+/** Static suffix injected for code-authoring worker roles (`coding`, `repair`). */
+export declare const CODING_INVARIANT_GUARDRAIL: string;
 export {};
 //# sourceMappingURL=worker-mode.d.ts.map

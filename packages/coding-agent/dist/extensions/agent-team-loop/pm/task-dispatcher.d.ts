@@ -1,6 +1,7 @@
 import type { ModelRegistry } from "../../../core/model-registry.ts";
 import { type WorkerEntry, type WorkerStore } from "../shared/worker-store.ts";
 import { type WriteFaceRejectCode } from "../shared/write-face.ts";
+import { type ProductionRuntimeHost } from "./runtime-host-adapter.ts";
 export type ImageCapability = "yes" | "no" | "unknown";
 export interface ImageCapabilityFacts {
     model: string;
@@ -14,16 +15,28 @@ export interface ImageCapabilityFacts {
  * model facts; no provider call or image read occurs here. */
 export type ImageCapabilityLookup = (facts: ImageCapabilityFacts) => ImageCapability;
 export interface DispatchTaskOptions {
+    budgetHost?: ProductionRuntimeHost;
+    card?: {
+        headerPath: string;
+        sha256: string;
+        resolvedPath: string;
+        sections?: {
+            parentWorkerRun?: string;
+        };
+    };
+    publishCard?: () => void;
+    signal?: AbortSignal;
     imageCapability?: ImageCapabilityLookup;
     /** Runtime catalog supplied by the PM window. UI wiring is owned by T30. */
     modelRegistry?: ModelRegistry;
 }
+export declare function deadlineOrphanEnvelope(taskPath: string): string | undefined;
 export declare function dispatchTask(entry: Omit<WorkerEntry, "dispatchedAt" | "updatedAt">, store: WorkerStore, dispatchOptions?: DispatchTaskOptions): Promise<DispatchOutcome>;
 /** Stable PM-side refusal codes. `write-face-overlap` / `write-face-undeclared`
  * are the conductor's codes (`dispatch.py:1173/1198/1208`); the remaining
  * values are the parse-time codes the shared operator emits, which the
  * conductor refuses with the same code (`dispatch.py:1164`). */
-export type DispatchRefusalCode = "write-face-overlap" | "write-face-undeclared" | "image-capability-unproven" | WriteFaceRejectCode;
+export type DispatchRefusalCode = "resource-limited" | "replan-required" | "scope-review" | "user-stop" | "parent-cancel" | "worker-deadline" | "parent-run-unavailable" | "write-face-overlap" | "write-face-undeclared" | "image-capability-unproven" | WriteFaceRejectCode;
 /** A zero-side-effect dispatch refusal / D-003 deferral (D-008). The PM audit
  * channel is this return value (the conductor writes `timeline.jsonl`). */
 export interface DispatchRefusal {

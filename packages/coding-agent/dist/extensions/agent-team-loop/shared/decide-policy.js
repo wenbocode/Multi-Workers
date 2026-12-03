@@ -107,8 +107,7 @@ export function resolveDecidePolicy(dpId, projectDir) {
     const pointsPath = path.join(projectDir, ".mw", "decide-points.json");
     const decidePath = path.join(projectDir, ".mw", "decide.json");
     const points = readJsonRecord(pointsPath);
-    const rawPoints = points?.points;
-    const rawRow = !decisionIdRefusal(dpId) && isRecord(rawPoints) && Object.hasOwn(rawPoints, dpId) ? rawPoints[dpId] : undefined;
+    const rawRow = !decisionIdRefusal(dpId) ? normalizedPointRows(points?.points)?.get(dpId) : undefined;
     const row = isRecord(rawRow) ? rawRow : undefined;
     const globals = readJsonRecord(decidePath);
     const problems = [];
@@ -140,6 +139,104 @@ export function resolveDecidePolicy(dpId, projectDir) {
         decidePath,
     };
 }
+export const DECIDE_CONFIG_REFS = {
+    points: ".mw/decide-points.json",
+    decide: ".mw/decide.json",
+};
+/** Real per-dp row validity from the SAME points row reader. Mirrors Python
+ *  `_parse_row` force_off (`decision_points.py`): an illegally declared
+ *  enabled (non-bool), mode (not auto|suggest) or note/tier (non-string)
+ *  closes the row. Policy numbers fall back through `resolveDecidePolicy`
+ *  without closing the decision point. */
+function normalizedPointRows(points) {
+    if (!isRecord(points))
+        return undefined;
+    // Python str.strip includes Unicode White_Space and the four ASCII information separators.
+    const whitespace = /^[\p{White_Space}\u001c-\u001f]+|[\p{White_Space}\u001c-\u001f]+$/gu;
+    return new Map(Object.entries(points).map(([id, row]) => [id.replace(whitespace, ""), row]));
+}
+function rowForcesOff(row) {
+    if (Object.hasOwn(row, "enabled") && typeof row.enabled !== "boolean")
+        return true;
+    if (Object.hasOwn(row, "mode") && row.mode !== "auto" && row.mode !== "suggest")
+        return true;
+    if (Object.hasOwn(row, "note") && typeof row.note !== "string")
+        return true;
+    if (Object.hasOwn(row, "tier") && typeof row.tier !== "string")
+        return true;
+    return false;
+}
+/** This P0 entry defaults off. Only an explicit, valid enabled row can route
+ * a pending gate to automated handling. The handler owns the policy verdict. */
+export function gateApprovalRow(projectDir) {
+    const file = path.join(projectDir, DECIDE_CONFIG_REFS.points);
+    let config;
+    try {
+        config = JSON.parse(fs.readFileSync(file, "utf8"));
+    }
+    catch (err) {
+        return err.code === "ENOENT" ? "off" : "unreadable";
+    }
+    if (!isRecord(config) || !isRecord(config.points))
+        return "unreadable";
+    const row = normalizedPointRows(config.points)?.get("dp-gate-approve");
+    if (row === undefined)
+        return "off";
+    if (!isRecord(row) || rowForcesOff(row))
+        return "unreadable";
+    return row.enabled === true ? "on" : "off";
+}
+export function readDecideConfigFacts(dpId, projectDir) {
+    const pointsPath = path.join(projectDir, DECIDE_CONFIG_REFS.points);
+    const decidePath = path.join(projectDir, DECIDE_CONFIG_REFS.decide);
+    const points = readJsonRecord(pointsPath);
+    const rows = normalizedPointRows(points?.points);
+    const row = !decisionIdRefusal(dpId) ? rows?.get(dpId) : undefined;
+    const pointsAbsent = points === undefined && !fs.existsSync(pointsPath);
+    // Missing rows and omitted enable flags are both off in the registry.
+    // Leave malformed tables and non-object rows to Python's diagnostics.
+    const dpDisabled = pointsAbsent ||
+        (rows !== undefined && row === undefined) ||
+        (isRecord(row) && (row.enabled !== true || rowForcesOff(row)));
+    let mode = "auto";
+    if (!pointsAbsent && rows === undefined)
+        mode = "unknown";
+    else if (row !== undefined && !isRecord(row))
+        mode = "unknown";
+    else if (isRecord(row) && Object.hasOwn(row, "mode")) {
+        const declared = row.mode;
+        mode = declared === "auto" || declared === "suggest" ? declared : "invalid";
+    }
+    const decide = readJsonRecord(decidePath);
+    let transport = "unknown";
+    if (decide === undefined)
+        transport = fs.existsSync(decidePath) ? "unknown" : "unconfigured";
+    else if (decide.enabled === false)
+        transport = "off";
+    else if (decide.enabled === true)
+        transport = "on";
+    return {
+        transport,
+        dpDisabled,
+        signoffDisabled: decide?.signoff === "disable",
+        mode,
+        configRefs: [DECIDE_CONFIG_REFS.points, DECIDE_CONFIG_REFS.decide],
+    };
+}
+/** Registered entries whose `.mw/decide-points.json` row is an explicit valid
+ *  `enabled: true`. Mirrors Python's registry default (every entry is off) and
+ *  `_parse_row`: only a boolean true enables, and an illegal row closes the dp.
+ *  The transport switch is not consulted here. Read-only. */
+export function enabledPointRows(projectDir) {
+    const enabled = new Set();
+    const rows = normalizedPointRows(readJsonRecord(path.join(projectDir, DECIDE_CONFIG_REFS.points))?.points);
+    if (!rows)
+        return enabled;
+    for (const [dp, row] of rows)
+        if (Object.hasOwn(DECIDE_REGISTRY, dp) && isRecord(row) && !rowForcesOff(row) && row.enabled === true)
+            enabled.add(dp);
+    return enabled;
+}
 export function decisionIdRefusal(dp) {
     if (Object.hasOwn(DECIDE_REGISTRY, dp))
         return undefined;
@@ -164,34 +261,88 @@ function fieldValue(material, path) {
     }
     return value;
 }
-function validField(field, value) {
+function fieldIssue(field, value) {
+    if (value === undefined)
+        return { field: field.name, code: "missing", rule: "required field is absent" };
     switch (field.type) {
         case "string":
-            return (nonblank(value) &&
-                (field.maxBytes === undefined || Buffer.byteLength(value) <= field.maxBytes) &&
-                (field.enum === undefined || field.enum.includes(value)));
+            if (typeof value !== "string")
+                break;
+            if (!value.trim())
+                return { field: field.name, code: "blank", rule: "must be a nonblank string" };
+            if (field.maxBytes !== undefined && Buffer.byteLength(value) > field.maxBytes)
+                return {
+                    field: field.name,
+                    code: "max-bytes",
+                    rule: "exceeds the declared UTF-8 bytes limit",
+                    actual: Buffer.byteLength(value),
+                    limit: field.maxBytes,
+                };
+            if (field.enum !== undefined && !field.enum.includes(value))
+                return { field: field.name, code: "enum", rule: "must be one of the declared choices" };
+            return undefined;
         case "array":
-            return (Array.isArray(value) &&
-                (field.maxItems === undefined || value.length <= field.maxItems) &&
-                value.every((item) => field.itemType === "object"
-                    ? isRecord(item)
-                    : nonblank(item) &&
-                        (field.itemMaxBytes === undefined || Buffer.byteLength(item) <= field.itemMaxBytes)));
+            if (!Array.isArray(value))
+                break;
+            if (field.maxItems !== undefined && value.length > field.maxItems)
+                return {
+                    field: field.name,
+                    code: "max-items",
+                    rule: "exceeds the declared array item limit",
+                    actual: value.length,
+                    limit: field.maxItems,
+                };
+            for (const [index, item] of value.entries()) {
+                // Match the existing Array.every semantics for non-JSON sparse input.
+                if (!(index in value))
+                    continue;
+                const name = `${field.name}[${index}]`;
+                if (field.itemType === "object") {
+                    if (!isRecord(item))
+                        return { field: name, code: "type", rule: "must be an object" };
+                }
+                else {
+                    if (typeof item !== "string")
+                        return { field: name, code: "type", rule: "must be a string" };
+                    if (!item.trim())
+                        return { field: name, code: "blank", rule: "must be a nonblank string" };
+                    if (field.itemMaxBytes !== undefined && Buffer.byteLength(item) > field.itemMaxBytes)
+                        return {
+                            field: name,
+                            code: "max-bytes",
+                            rule: "exceeds the declared UTF-8 bytes limit",
+                            actual: Buffer.byteLength(item),
+                            limit: field.itemMaxBytes,
+                        };
+                }
+            }
+            return undefined;
         case "boolean":
-            return typeof value === "boolean";
+            if (typeof value === "boolean")
+                return undefined;
+            break;
         case "object":
-            return isRecord(value);
+            if (isRecord(value))
+                return undefined;
+            break;
         case "integer":
-            return typeof value === "number" && Number.isSafeInteger(value);
+            if (typeof value === "number" && Number.isSafeInteger(value))
+                return undefined;
+            break;
         case "number":
-            return typeof value === "number" && Number.isFinite(value);
+            if (typeof value === "number" && Number.isFinite(value))
+                return undefined;
     }
+    return { field: field.name, code: "type", rule: `must be a ${field.type}` };
 }
 export function validateDecisionMaterial(dp, material) {
     if (decisionIdRefusal(dp))
         return { ok: false, issues: [{ field: "dp", rule: "requires an active decision point" }] };
     if (!isRecord(material))
-        return { ok: false, issues: [{ field: "material", rule: "must be an object" }] };
+        return {
+            ok: false,
+            issues: [{ field: "material", code: material === undefined ? "missing" : "type", rule: "must be an object" }],
+        };
     const entry = DECIDE_REGISTRY[dp];
     const paths = entry.modelStateFields ?? [];
     const issues = [];
@@ -204,7 +355,11 @@ export function validateDecisionMaterial(dp, material) {
                 checkKeys(value, `${path}.`);
             }
             else {
-                issues.push({ field: path, rule: "not a declared material field or container" });
+                issues.push({
+                    field: prefix.slice(0, -1) || "material",
+                    code: "unknown-field",
+                    rule: "contains a field or container not declared by this entry",
+                });
             }
         }
     }
@@ -213,16 +368,22 @@ export function validateDecisionMaterial(dp, material) {
         const value = fieldValue(material, field.name);
         if (value === undefined && entry.optionalStateFields.includes(field))
             continue;
-        if (!validField(field, value))
-            issues.push({ field: field.name, rule: "missing or invalid field" });
+        const issue = fieldIssue(field, value);
+        if (issue !== undefined)
+            issues.push(issue);
     }
     if (entry.kind === "dynamic-candidates" && Array.isArray(material.handling_options)) {
         const candidates = material.handling_options;
         if (candidates.length < 2)
             issues.push({ field: "handling_options", rule: "at least two distinguishable candidates" });
+        // mw-dp-auto-redesign: mirrors decision_points.CANDIDATE_REQUIRED_KEYS.
+        // description/risk/conditions stay legal and are checked when present, but
+        // the three fields the decision actually needs are the required ones.
         const keys = ["id", "label", "description", "consequence", "risk", "conditions"];
+        const requiredKeys = ["id", "label", "consequence"];
         const ids = new Set();
         const labels = new Set();
+        const paths = new Map();
         for (const [i, item] of candidates.entries()) {
             const field = `handling_options[${i}]`;
             if (!isRecord(item)) {
@@ -231,11 +392,29 @@ export function validateDecisionMaterial(dp, material) {
             }
             for (const name of Object.keys(item)) {
                 if (!keys.includes(name))
-                    issues.push({ field: `${field}.${name}`, rule: "unknown candidate field" });
+                    issues.push({ field, code: "unknown-field", rule: "contains an unknown candidate field" });
             }
             for (const key of keys)
-                if (!nonblank(item[key]))
+                if ((requiredKeys.includes(key) || Object.hasOwn(item, key)) && !nonblank(item[key]))
                     issues.push({ field: `${field}.${key}`, rule: "must be nonblank" });
+            const present = keys
+                .slice(2)
+                .map((key) => item[key])
+                .filter(nonblank);
+            if (present.length) {
+                const path = JSON.stringify(present.map((value) => value
+                    .trim()
+                    .replace(/[ \t\r\n]+/g, " ")
+                    .toLowerCase()));
+                const previous = paths.get(path);
+                if (previous === undefined)
+                    paths.set(path, i);
+                else
+                    issues.push({
+                        field,
+                        rule: `duplicates the action, consequence, risk and conditions of handling_options[${previous}]`,
+                    });
+            }
             if (nonblank(item.id)) {
                 if (ids.has(item.id))
                     issues.push({ field: `${field}.id`, rule: "duplicate candidate id" });
@@ -253,7 +432,7 @@ export function validateDecisionMaterial(dp, material) {
     }
     return issues.length ? { ok: false, issues } : { ok: true, material };
 }
-function decisionChoices(dp, material) {
+export function decisionChoices(dp, material) {
     const entry = DECIDE_REGISTRY[dp];
     if (entry.kind !== "dynamic-candidates")
         return entry.fixedChoiceIds;
@@ -261,9 +440,16 @@ function decisionChoices(dp, material) {
         ? material.handling_options.flatMap((item) => (isRecord(item) && nonblank(item.id) ? [item.id] : []))
         : [];
 }
-export function preparationProblems(dp, material, preparation, context) {
+export function preparationProblems(dp, material, preparation, context, materialRefIssues, choiceIssues) {
     const entry = DECIDE_REGISTRY[dp];
     const problems = [];
+    const referenceIssue = (field, rule) => {
+        materialRefIssues?.push({
+            field,
+            rule,
+            allowed_fields: [...new Set([...Object.keys(material), ...(entry.modelStateFields ?? [])])].filter((ref) => fieldValue(material, ref) !== undefined),
+        });
+    };
     if (context !== undefined) {
         if (!isRecord(context))
             problems.push("context");
@@ -276,7 +462,7 @@ export function preparationProblems(dp, material, preparation, context) {
     }
     if (!isRecord(preparation))
         return [...problems, "preparation"];
-    if (Object.keys(preparation).some((key) => !entry.preparation.keys.includes(key)))
+    if (Object.keys(preparation).some((key) => key !== "model_context" && !entry.preparation.keys.includes(key)))
         problems.push("preparation");
     const time = preparation.prepared_at;
     if (!nonblank(time) || !/^\d{4}-\d\d-\d\dT.+(?:Z|[+-]\d\d:\d\d)$/.test(time) || !Number.isFinite(Date.parse(time)))
@@ -286,14 +472,24 @@ export function preparationProblems(dp, material, preparation, context) {
         return [...problems, "preparation.basis_catalog"];
     const ids = new Set();
     const choices = decisionChoices(dp, material);
+    const covered = new Set();
     for (const [i, item] of catalog.entries()) {
         const path = `preparation.basis_catalog[${i}]`;
         if (!isRecord(item)) {
             problems.push(path);
             continue;
         }
-        if (Object.keys(item).some((key) => !entry.preparation.basisItemKeys.includes(key)))
+        if (Object.keys(item).some((key) => key !== "finding_ids" && key !== "remaining_ids" && !entry.preparation.basisItemKeys.includes(key)))
             problems.push(path);
+        for (const field of ["finding_ids", "remaining_ids"]) {
+            const values = item[field];
+            if (values !== undefined &&
+                (!Array.isArray(values) ||
+                    values.length > 32 ||
+                    values.some((id) => typeof id !== "string" || !/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(id)) ||
+                    new Set(values).size !== values.length))
+                problems.push(`${path}.${field}`);
+        }
         if (!nonblank(item.id) || ids.has(item.id))
             problems.push(`${path}.id`);
         else
@@ -302,14 +498,66 @@ export function preparationProblems(dp, material, preparation, context) {
             problems.push(`${path}.text`);
         if (!Array.isArray(item.material_refs) ||
             !item.material_refs.length ||
-            !item.material_refs.every((ref) => nonblank(ref) &&
-                fieldValue(material, ref) !== undefined &&
-                (Object.hasOwn(material, ref) || entry.modelStateFields?.includes(ref))))
+            !item.material_refs.every((ref, index) => {
+                const valid = nonblank(ref) &&
+                    fieldValue(material, ref) !== undefined &&
+                    (Object.hasOwn(material, ref) || entry.modelStateFields?.includes(ref));
+                if (!valid)
+                    referenceIssue(`${path}.material_refs[${index}]`, "must be a non-empty string referencing an existing field path in this material, without the material. prefix; " +
+                        "repository file path:line belongs in evidence field values, not material_refs");
+                return valid;
+            })) {
             problems.push(`${path}.material_refs`);
-        if (!Array.isArray(item.applies_to) ||
-            !item.applies_to.length ||
-            !item.applies_to.every((target) => nonblank(target) && choices.includes(target)))
-            problems.push(`${path}.applies_to`);
+            if (!Array.isArray(item.material_refs) || !item.material_refs.length)
+                referenceIssue(`${path}.material_refs`, "must be a non-empty array of field paths in this material, without the material. prefix; " +
+                    "repository file path:line belongs in evidence field values, not material_refs");
+        }
+        const targets = item.applies_to;
+        const field = `${path}.applies_to`;
+        if (!Array.isArray(targets) || !targets.length) {
+            problems.push(field);
+            choiceIssues?.push({
+                field,
+                code: targets === undefined ? "missing" : Array.isArray(targets) ? "blank" : "type",
+                rule: "expected a nonempty array of choice IDs",
+                allowed_choices: choices,
+            });
+        }
+        else {
+            for (const [index, target] of targets.entries()) {
+                if (nonblank(target) && choices.includes(target)) {
+                    covered.add(target);
+                    continue;
+                }
+                const member = `${field}[${index}]`;
+                problems.push(member);
+                choiceIssues?.push({
+                    field: member,
+                    code: typeof target === "string" ? "enum" : "type",
+                    rule: "expected a choice ID for this decision point",
+                    allowed_choices: choices,
+                    ...(typeof target === "string" && /^[A-Za-z][A-Za-z0-9-]{0,63}$/.test(target) && !/^sk-/i.test(target)
+                        ? { received_choice: target }
+                        : {}),
+                });
+            }
+        }
+    }
+    if (dp === "dp-QG") {
+        const reasons = isRecord(preparation.model_context) ? preparation.model_context.reasons : undefined;
+        if (isRecord(reasons) && Object.keys(reasons).length === 0)
+            covered.add("fix");
+        const missing = choices.filter((choice) => !covered.has(choice));
+        if (missing.length) {
+            const field = "preparation.basis_catalog";
+            problems.push(field);
+            choiceIssues?.push({
+                field,
+                code: "missing",
+                rule: `missing prepared criteria for ${missing.join(", ")}`,
+                allowed_choices: choices,
+            });
+        }
     }
     return problems;
 }
@@ -326,8 +574,33 @@ export function selectedDecisionBasis(dp, material, prep, choice, basisId) {
         return undefined;
     return prep.basis_catalog.find((item) => item.id === basisId && item.applies_to.includes(choice));
 }
-/** Resolve only an unambiguous live claim of this PM process, on every call. */
-export function claimedPmKey(projectDir, requested) {
+/** Label a failed eligible-set evaluation using ONLY the same rows snapshot.
+ *  This NEVER re-reads the index and NEVER re-runs the authorization verdict —
+ *  the verdict is already fixed as undefined at every call site; the observations
+ *  below only name a stable reason for the local refusal diagnosis. */
+function classifyIneligibleClaim(rows, self, requested, eligibleCount) {
+    if (eligibleCount > 1)
+        return "ambiguous-claim";
+    if (rows.length === 0)
+        return "index-empty-or-unparseable";
+    const scoped = requested === undefined ? rows : rows.filter((row) => normalizeKey(requested) === normalizeKey(row.key));
+    if (requested !== undefined && scoped.length === 0)
+        return "key-not-found";
+    if (requested === undefined)
+        return "no-active-claim";
+    if (scoped.some((row) => row.status === "active" && row.claimId !== self))
+        return "foreign-owner";
+    if (scoped.some((row) => row.status !== "active"))
+        return "key-inactive";
+    return "no-active-claim";
+}
+/** Resolve the live claim AND its reason from ONE IndexStore.readAll snapshot.
+ *  This is the single authority: claimedPmKey delegates to it (value-equal),
+ *  and the PM decision tool reads `.reason` for the refusal diagnosis. The
+ *  filter, normalizeKey, exact `===` claimId comparison, keyNameRefusal and the
+ *  duplicate-key-row count are the original predicate, unchanged — only the
+ *  return shape is richer. */
+export function inspectPmClaim(projectDir, requested) {
     try {
         const self = currentClaimId();
         const rows = new IndexStore(agenticdocRoot(projectDir)).readAll();
@@ -335,14 +608,23 @@ export function claimedPmKey(projectDir, requested) {
             row.claimId === self &&
             (requested === undefined || normalizeKey(requested) === normalizeKey(row.key)));
         if (eligible.length !== 1)
-            return undefined;
+            return { key: undefined, reason: classifyIneligibleClaim(rows, self, requested, eligible.length) };
         const key = eligible[0].key;
-        if (keyNameRefusal(key) || rows.filter((row) => normalizeKey(row.key) === normalizeKey(key)).length !== 1)
-            return undefined;
-        return key;
+        if (keyNameRefusal(key))
+            return { key: undefined, reason: "invalid-key" };
+        if (rows.filter((row) => normalizeKey(row.key) === normalizeKey(key)).length !== 1)
+            return { key: undefined, reason: "ambiguous-claim" };
+        return { key, reason: "ok" };
     }
     catch {
-        return undefined;
+        return { key: undefined, reason: "index-unreadable" };
     }
+}
+/** Resolve only an unambiguous live claim of this PM process, on every call.
+ *  Value-compatible wrapper over inspectPmClaim: every input returns exactly
+ *  the string/undefined the legacy predicate returned (all four existing
+ *  consumers and canPmSelectType keep their `=== key` behavior). */
+export function claimedPmKey(projectDir, requested) {
+    return inspectPmClaim(projectDir, requested).key;
 }
 //# sourceMappingURL=decide-policy.js.map

@@ -155,6 +155,83 @@ export declare const SEED_PATH_ITEM = "seed:path:line";
 /** Seed items the card does not declare, `[]` when it declares both. */
 export declare function seedItemsMissing(text: string): string[];
 /**
+ * A read-only role that is ordered to read a path which does not exist burns
+ * its whole run (the RenderPerformance T-008 review card: three evidence paths
+ * written wrong, 38.8 minutes and 28 reads, no product). The judgement below
+ * names such a path BEFORE anything is written.
+ *
+ * Scope is deliberately narrow, calibrated on the historical cards
+ * (`.agenticdoc/mw-dispatch-card-read-paths/evidence/calibration.md`): a lexical
+ * scan of every backticked path refuses 52% of real cards and even the corrected
+ * T-009 card, because cards legitimately describe planned outputs and paths
+ * that are NOT the right one. So only the paths a card explicitly orders the
+ * worker to read are judged: a read verb followed by a colon, then the
+ * backticked list in that sentence (`必须亲自 read（…）：`a`、`b`、`c``) or, when
+ * the colon ends the line, the list items below it. With an extension
+ * allow-list and workspace suffix / basename resolution the same corpus drops
+ * to 16%, all genuine missing or cross-workspace paths.
+ *
+ * Resolution, most reliable first:
+ * 1. Explicit bases (control root, `.agenticdoc/`, key dir, target workspace
+ *    roots): a token that exists under one of them, as written or lower-cased.
+ * 2. ANCHORED: a token whose first segment is a directory of a base states its
+ *    own location (`evidence/x.md` is `<key>/evidence/x.md`). When no base has
+ *    it, it is missing — by stat alone, whatever the workspace size.
+ * 3. ABBREVIATED: any other token (a package prefix omitted, or a bare name)
+ *    resolves when a scanned file's relative path ends with `/<token>` or has
+ *    that basename. Scanned: the workspace roots and the owning key's own
+ *    directory (a bare name usually names one of the key's files, and the
+ *    workspace scan skips `.agenticdoc/`). Each scan skips dependency / build
+ *    / state directories and is capped; a capped root cannot disprove
+ *    anything, so an abbreviated token is only refused when EVERY scan root
+ *    was indexed completely. Over-blocking is as much a breach as
+ *    under-blocking (P-03).
+ */
+export declare const READ_PATH_ITEM = "card-path";
+/** Item shape frozen for the refusal list and the advisory receipt line:
+ * `card-path:<section>:<path>`. */
+export declare function readPathItem(gap: ReadPathGap): string;
+/** One read target the card orders and the workspace does not have. */
+export interface ReadPathGap {
+    /** Numbering-stripped heading of the section the read list sits in. */
+    section: string;
+    /** Normalized token as written: line suffix removed, `/` separators. Relative
+     * and bare names are lower-case; an absolute path keeps its case (it is
+     * stat'ed as-is). */
+    path: string;
+}
+/** Options of {@link readPathsMissing}. */
+export interface ReadPathOptions {
+    /** Absolute directories an explicit relative path resolves against, in
+     * precedence order (control root, `.agenticdoc/`, key dir, target roots). */
+    bases: string[];
+    /** Absolute workspace roots scanned for the suffix / basename resolution. */
+    scanRoots: string[];
+    /** The owning key. Write-face paths are written relative to `.agenticdoc/`
+     * (`<key>/workers/<task>/**`) or absolute; both are reduced to key-relative
+     * form so a read-list token under the same directory counts as an output. */
+    ownerKey?: string;
+    /** The owning key's directory. Scanned for abbreviated tokens on its own:
+     * a bare name in a card usually names one of the key's files
+     * (`evidence/checks/x.log`), which the workspace scan never sees. */
+    keyDir?: string;
+    /** Entry budget of one workspace scan; defaults to the production budget
+     * (a test lowers it to exercise a capped workspace). */
+    scanEntryCap?: number;
+}
+/** File extensions a read target may carry; anything else is a symbol, an
+ * identifier or prose (`type_extra_patterns.review`, `gates.pending`). */
+export declare const READ_PATH_EXTENSIONS: ReadonlySet<string>;
+/** Files the framework itself generates during a run or at closure; a card
+ * may order the worker to read the run's own `report.md` before it exists. */
+export declare const FRAMEWORK_OUTPUT_NAMES: ReadonlySet<string>;
+/**
+ * Read targets the card orders and the workspace does not have, in document
+ * order. `[]` when every ordered target resolves (and for a card that orders
+ * nothing). Never throws.
+ */
+export declare function readPathsMissing(text: string, opts: ReadPathOptions): ReadPathGap[];
+/**
  * Self-reported judgement kind of one claim. The classifier never infers the
  * kind (agreement with the corpus is only 63.5%, RQ-3 §2.4); the card declares
  * it and {@link claimsGaps} only checks that the `判据` prefix agrees.

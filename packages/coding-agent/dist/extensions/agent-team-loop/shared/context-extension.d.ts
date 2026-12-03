@@ -12,7 +12,7 @@ export declare function consumeNativeContextAbort(registry: ModelRegistry): bool
 export declare function consumeContextPolicyFailure(registry: ModelRegistry): MwContextPolicyDetails | undefined;
 /** Install on PM and worker sessions, before the first provider request. */
 export declare function registerContextPolicy(pi: ExtensionAPI, options?: ContextExtensionOptions): void;
-export declare const CONTEXT_COMMAND_USAGE = "Usage: /mw context show [--type TYPE] [--json] | set <field> <value> --global|--project [--type TYPE] | clear <field|type> --global|--project [--type TYPE]";
+export declare const CONTEXT_COMMAND_USAGE = "Usage: /mw context compact-model [provider/model|clear] | show [--type TYPE] [--json] | set-file-history-max-bytes <bytes> --global|--project [--type TYPE] | clear-file-history-max-bytes --global|--project [--type TYPE] | set <field> <value> --global|--project [--type TYPE] | clear <field|type> --global|--project [--type TYPE]";
 /** User-command only: workers may inspect their policy, but cannot change it. */
 export declare function runContextCommand(pi: ExtensionAPI, ctx: ExtensionCommandContext, controlRoot: string, args: string, options?: Omit<ContextExtensionOptions, "controlRoot">): Promise<void>;
 //# sourceMappingURL=context-extension.d.ts.map

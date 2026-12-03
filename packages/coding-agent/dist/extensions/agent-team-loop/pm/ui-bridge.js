@@ -1,100 +1,150 @@
+import { createHash as hashPmState } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 import { VERSION } from "../../../config.js";
 import { validateRagEnabled } from "../rag/tools.js";
-import { runAgenticScript } from "../shared/agentic-scripts.js";
+import { finalizeChangeSet, runAgenticDone, runAgenticScript } from "../shared/agentic-scripts.js";
 import { cardDigest } from "../shared/card-digest.js";
 import { runProxyCommand } from "../shared/codex-local.js";
 import { readConcurrencySnapshot, taskQueueStatus } from "../shared/concurrency-view.js";
 import { runContextCommand } from "../shared/context-extension.js";
+import { claimedPmKey } from "../shared/decide-policy.js";
 import { DECIDE_REGISTRY } from "../shared/decide-registry.generated.js";
-import { CLAIM_GATE_DEFAULT, CLAIM_TYPES, claimBudgetCaps, claimsGaps, ENVELOPE_HEADING_FAMILIES, ENVELOPE_SECTION_LABELS, parseClaimsBlock, readEnvelope, seedItemsMissing, typeExtrasMissing, } from "../shared/dispatch-card.js";
-import { DISPATCHABLE_TYPES, detectImageNeed, modelImageCapability, readRoleModel, roleForTaskType, validateModelValue, } from "../shared/dispatch-models.js";
+import { CLAIM_GATE_DEFAULT, CLAIM_TYPES, claimBudgetCaps, claimsGaps, ENVELOPE_HEADING_FAMILIES, ENVELOPE_SECTION_LABELS, parseClaimsBlock, readEnvelope, readPathItem, readPathsMissing, seedItemsMissing, typeExtrasMissing, } from "../shared/dispatch-card.js";
+import { DISPATCHABLE_TYPES, detectImageNeed, modelImageCapability, modelValueCompatible, readDispatchModelConfig, resolveMainModelAlias, roleForTaskType, validateModelValue, } from "../shared/dispatch-models.js";
 import { acquireLock } from "../shared/file-lock.js";
 import { formatHeartbeatAge, HEARTBEAT_STALE_MS, readTaskProgress } from "../shared/heartbeat.js";
-import { isScratchKey, keyNameRefusal, normalizeKey, parseSyntheticClaim, RESERVED_INDEX_NAMES, readIndexMdActive, syntheticClaimLive, } from "../shared/index-store.js";
+import { isScratchKey, keyNameRefusal, normalizeKey, parseSyntheticClaim, RESERVED_INDEX_NAMES, syntheticClaimLive, } from "../shared/index-store.js";
+import { formatKeyGoalReanchor } from "../shared/key-goal.js";
 import { runConcurrencyCommand } from "../shared/model-concurrency-extension.js";
-import { buildMw, decideMw, doctorMw, getMwStatus, initMw, modelMw, partitionMw, RAG_SUBCOMMANDS, ragMw, restartMw, serveStaleness, startMw, statsMw, stopMw, targetMw, updateEnvMw, } from "../shared/mw-runner.js";
+import { buildMw, decideMw, doctorMw, findMwPy, getMwStatus, initMw, modelMw, PYTHON_EXE, partitionMw, pmStateMw, RAG_SUBCOMMANDS, ragMw, restartMw, serveStaleness, startMw, statsMw, stopMw, targetMw, ueDeployMw, updateEnvMw, } from "../shared/mw-runner.js";
 import { readLastProductSectionBody } from "../shared/output-sections.js";
 import { SCRATCH_WORKERS_KEY, workerTaskDir } from "../shared/paths.js";
 import { DOC_GATE_HINT, dispatchDocGaps, formatDocsBadge, readPhaseDocs } from "../shared/phase-docs.js";
 import { syncPmStateClaimId } from "../shared/pm-state-claim.js";
 import { PHASE_ORDER, phaseAuditWarnings } from "../shared/pm-state-guard.js";
+import { formatRollingBudgetLine, readRollingBudget } from "../shared/rolling-budget.js";
 import { runDetachedMw } from "../shared/run-detached.js";
+import { readRunProgress } from "../shared/run-progress.js";
+import { readRunState } from "../shared/run-store.js";
+import { resolveWorkspaceConfig } from "../shared/target-config.js";
+import { readTaskHeaderScalar } from "../shared/task-frontmatter.js";
 import { classifyWriteTargetShape, judgeWriteTarget as judgeSharedWriteTarget, WORKER_FILE_NAME_RE, } from "../shared/write-surface.js";
 import { RECOVERY_CONTRACT_HEADING, recoveryContractSection } from "../worker/output-sections.js";
 import { isSameOrUnder } from "../worker/read-scope.js";
+import { runPlanModeCommand } from "./plan-mode-command.js";
+import { registerReplanTool } from "./replan.js";
+import { registerTrim } from "./trim.js";
 // W1 (mw-worker-output-contract): shape classification and the basename
 // whitelist moved to the write-surface single source; these re-exports keep the
 // existing `pm/ui-bridge.ts` importers byte-compatible.
 export { classifyWriteTargetShape } from "../shared/write-surface.js";
 import { isShellRole, isWritelessRole } from "../worker/worker-mode.js";
 import { captureDecisionTaskState, copyTaskState } from "./decision-task-state.js";
-import { ASK_DECISION_PARAMETERS, writeDecisionLifecycle, } from "./decision-tool.js";
+import { ASK_DECISION_PARAMETERS, probeDecisionCapabilities, writeDecisionLifecycle, } from "./decision-tool.js";
+import { parallelReadyReceiptLine } from "./parallel-frontier.js";
 import { formatDispatchAlarm, recordDispatchAlarm } from "./pm-orchestrator.js";
 import { planReviewSplitGate } from "./review-split-gate.js";
 import { StateManager } from "./state-manager.js";
-import { dispatchTask } from "./task-dispatcher.js";
+import { deadlineOrphanEnvelope, dispatchTask, } from "./task-dispatcher.js";
 import { runMwThinkingCommand } from "./thinking-command.js";
 import { canonicalStateBytes, DP1_ID, formatTriageLedgerDetail, formatTriageReceipt, newDecisionMeta, readDecidePolicy, TRIAGE_REASON_INPUT_OVERSIZE, triageDispatchEnvelope, } from "./triage-client.js";
+import { canPmSelectType } from "./type-fallback.js";
+import { registerWorkerDeadlineApproval, workerDeadlineStatus } from "./worker-deadline-tool.js";
 export { captureDecisionTaskState };
-/** Owner key for a worker task — this window's own claim first, the shared
- * active pointer second. Explicit key wins (deliberate choice — no warning).
- * Otherwise, when this window watches a key whose _index.parallel row it
- * holds (claimId === this window's host:pid), dispatches land under that key
- * even when another window's later takeover made a different row the
- * globally-latest active one: single-active demote flips the shared pointer
- * between windows, but ownership does not move. A stale or foreign watch
- * (no claim held) falls back to the global active row — but never one held
- * live by another window (injecting work into another window's key is the
- * cross-window dispatch bug this guards); that case degrades to _scratch
- * with a warning. Then the degraded _index.md `active:` pointer, then
- * _scratch. */
-export function resolveOwnerKeyWithSync(pi, indexStore, watch, explicit, agenticdocRoot) {
+// T-05 (mw-issue-feedback): /mw issue wiring. Frozen T-04 window module +
+// T-02 root helpers; wrapTextWithAnsi backs a real scrollable FULL-text
+// preview. No env/auth scan, no cwd/root guessing, no worker write entry.
+import { wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { issueDevRootPointerPath, resolveIssueDevRoot } from "../shared/issue-root.js";
+import { createIssueCommandStore, handleIssueCommand, parseIssueCommandArgs, } from "./issue-command.js";
+/** Owner key for a worker task. Explicit key wins (deliberate choice — the
+ * caller's `foreignLiveClaimRefusal` remains the real write-permission check);
+ * _scratch stays an owner-only namespace. Every implicit decision reads the
+ * authoritative `_index.parallel` STRICTLY: unsupported legacy/malformed rows,
+ * an unreadable authority and duplicate normalized identity rows fail closed to
+ * _scratch, and a reserved/illegal active name can never become a namespace.
+ * A valid watch (its own UNIQUE active row claimed by this exact window) is an
+ * explicit choice even with several own active rows (D-003); without one,
+ * multiple own active rows are ambiguous. The old `active:` scalar and the
+ * `_index.md` active_keys array are never authorization. Pure projection
+ * (D-002) still normalizes duplicate SET rows — this path decides IDENTITY,
+ * not the active_keys collection. */
+export function resolveOwnerKeyWithSync(pi, indexStore, watch, explicit, _agenticdocRoot) {
     const explicitKey = (explicit ?? "").trim();
     if (explicitKey)
         return explicitKey;
     const self = windowClaimId();
-    if (watch.key) {
-        // _scratch is watchable but never indexed; a window watching it means
-        // its ad-hoc dispatches belong there.
-        if (isScratchKey(watch.key))
-            return SCRATCH_WORKERS_KEY;
-        if (indexStore.findByKey(watch.key)?.claimId === self)
-            return watch.key;
+    const watchKey = (watch.key ?? "").trim();
+    if (watchKey && isScratchKey(watchKey))
+        return SCRATCH_WORKERS_KEY;
+    let rows;
+    try {
+        rows = indexStore.readAuthorityRows();
     }
-    const active = indexStore.activeEntry();
-    if (active && claimHeldByAnotherWriter(claimState(active.claimId, self))) {
-        warnForeignActiveOnce(pi, active.key);
+    catch {
+        // Corrupt authority must not bubble an unhandled UI exception and must
+        // never fall through to a permissive owner guess.
+        warnOwnerSelection(pi, "authoritative index is unreadable or unsupported");
         return SCRATCH_WORKERS_KEY;
     }
-    // `_index.md active:` is a degraded pointer that carries NO claim column, so
-    // it cannot be trusted by itself (A7): resolve it back to the
-    // `_index.parallel` row and apply the SAME name + liveness gate as the
-    // active-row branch. A foreign live value and a reserved/illegal name both
-    // degrade to _scratch with a warning instead of silently becoming an owner
-    // key in another window's namespace.
-    const fallbackKey = active?.key ?? readIndexMdActive(agenticdocRoot);
-    if (fallbackKey) {
-        if (keyNameRefusal(fallbackKey)) {
-            warnForeignActiveOnce(pi, fallbackKey);
-            return SCRATCH_WORKERS_KEY;
-        }
-        const row = indexStore.findByKey(fallbackKey);
-        if (row && claimHeldByAnotherWriter(claimState(row.claimId, self))) {
-            warnForeignActiveOnce(pi, fallbackKey);
-            return SCRATCH_WORKERS_KEY;
-        }
-        if (watch.key && normalizeKey(watch.key) !== normalizeKey(fallbackKey)) {
-            warnOwnerMismatchOnce(pi, watch.key, fallbackKey);
-        }
-        return fallbackKey;
+    // Name gate before ANY watched/candidate value can be returned as a namespace.
+    if (watchKey && keyNameRefusal(watchKey)) {
+        warnOwnerSelection(pi, "watched key is not a usable namespace");
+        return SCRATCH_WORKERS_KEY;
     }
-    if (watch.key)
-        warnOwnerMismatchOnce(pi, watch.key, SCRATCH_WORKERS_KEY);
-    return SCRATCH_WORKERS_KEY;
+    const activeRows = rows.filter((row) => row.status === "active");
+    if (activeRows.some((row) => keyNameRefusal(row.key))) {
+        warnOwnerSelection(pi, "authoritative active key is not a usable namespace");
+        return SCRATCH_WORKERS_KEY;
+    }
+    const duplicateTarget = (key) => rows.filter((row) => normalizeKey(row.key) === normalizeKey(key)).length > 1;
+    if (watchKey && duplicateTarget(watchKey)) {
+        warnOwnerSelection(pi, "duplicate authoritative rows for the watched key");
+        return SCRATCH_WORKERS_KEY;
+    }
+    const watched = watchKey ? rows.find((row) => normalizeKey(row.key) === normalizeKey(watchKey)) : undefined;
+    if (watchKey && watched?.status === "active" && watched.claimId === self)
+        return watchKey;
+    const ownActive = activeRows.filter((row) => row.claimId === self);
+    if (ownActive.length > 1) {
+        warnOwnerSelection(pi, "multiple active keys with this window's claim");
+        return SCRATCH_WORKERS_KEY;
+    }
+    let owner;
+    if (ownActive.length === 1) {
+        owner = ownActive[0]?.key;
+    }
+    else {
+        // A watched row that failed the authoritative active + exact-self check
+        // cannot become the legacy fallback owner by another route.
+        const candidates = activeRows.filter((row) => !watchKey || normalizeKey(row.key) !== normalizeKey(watchKey));
+        const candidate = candidates.length === 1 ? candidates[0] : undefined;
+        if (candidate && claimHeldByAnotherWriter(claimState(candidate.claimId, self))) {
+            warnForeignActiveOnce(pi, candidate.key);
+            return SCRATCH_WORKERS_KEY;
+        }
+        if (candidate) {
+            owner = candidate.key;
+        }
+        else {
+            warnOwnerSelection(pi, candidates.length > 1 ? "multiple active keys without this window's claim" : "no authoritative active key");
+            if (watchKey)
+                warnOwnerMismatchOnce(pi, watchKey, SCRATCH_WORKERS_KEY);
+            return SCRATCH_WORKERS_KEY;
+        }
+    }
+    if (!owner || keyNameRefusal(owner) || duplicateTarget(owner)) {
+        warnOwnerSelection(pi, "ambiguous or unusable authoritative owner key");
+        return SCRATCH_WORKERS_KEY;
+    }
+    if (watchKey && normalizeKey(watchKey) !== normalizeKey(owner)) {
+        warnOwnerMismatchOnce(pi, watchKey, owner);
+    }
+    return owner;
 }
 /** Warned (watch -> owner) pairs this session. displaySummary persists the
  * warning to the transcript (LLM-visible), so once per pair is enough. */
@@ -116,6 +166,12 @@ function warnForeignActiveOnce(pi, activeKey) {
     warnedForeignActives.add(activeKey);
     displaySummary(pi, `[mw] active key '${activeKey}' is claimed by another live window — not dispatching under it; ` +
         `using '${SCRATCH_WORKERS_KEY}' instead. Pass an explicit key, or switch_key in this window first.`);
+}
+/** Generic owner-selection warning. Reasons are closed labels: stale watch,
+ * scalar/Markdown pointers and unrelated rows are never quoted into it. */
+function warnOwnerSelection(pi, reason) {
+    displaySummary(pi, `[mw] owner key is unavailable or ambiguous (${reason}); using '${SCRATCH_WORKERS_KEY}'. ` +
+        "Pass an explicit key, or switch_key in this window first.");
 }
 export function displaySummary(pi, summary) {
     pi.sendMessage({
@@ -609,6 +665,16 @@ export function foreignLiveClaimRefusal(indexStore, key) {
     const nameRefusal = keyNameRefusal(trimmed);
     if (nameRefusal)
         return reservedKeyRefusal(trimmed, nameRefusal);
+    // Identity gate (T-07): a duplicate normalized target or a corrupt /
+    // unsupported authority must not be resolved by findByKey's first row.
+    const authorityRefusal = indexStore.authorityRefusalFor(trimmed);
+    if (authorityRefusal) {
+        return (`[${CROSS_KEY_READ_ONLY}] key '${trimmed}' cannot be resolved from the authoritative _index.parallel ` +
+            `(${authorityRefusal}); this window's view of it is read-only.\n` +
+            `Allowed: list_tasks { scope: "all" } or { scope: "key", key: "${trimmed}" }, mw_status, mw doctor.\n` +
+            `Refused: ${CROSS_KEY_READ_ONLY_SURFACES.join(", ")}, ${CROSS_KEY_READ_ONLY_ACK_NOTE}.\n` +
+            "Repair the index (one unambiguous row per key, 7-column rows only), then retry.");
+    }
     const claim = indexStore.findByKey(trimmed)?.claimId.trim() ?? "";
     if (!claim)
         return null;
@@ -970,8 +1036,18 @@ export function renderWatchLines(indexStore, workerStore, ackStore, agenticdocRo
     if (unhandled.length > 0)
         parts.push(`${unhandled.length} unhandled`);
     const header = `[mw] ${key} | ${phase}${badge ? ` | docs ${badge}` : ""} | ${parts.length > 0 ? parts.join(" / ") : "no workers"}`;
+    const rollingBudget = key === SCRATCH_WORKERS_KEY ? null : readRollingBudget(agenticdocRoot, key);
+    const rollingLine = rollingBudget === null
+        ? undefined
+        : trunc(formatRollingBudgetLine(rollingBudget, { prefix: "  " }), WATCH_LINE_MAX);
     if (owned.length === 0) {
-        return aggregate === undefined ? [header, "  (no worker tasks)"] : [header, "  (no worker tasks)", aggregate];
+        const emptyLines = [header];
+        if (rollingLine !== undefined)
+            emptyLines.push(rollingLine);
+        emptyLines.push("  (no worker tasks)");
+        if (aggregate !== undefined)
+            emptyLines.push(aggregate);
+        return emptyLines;
     }
     // One rendered row per entry; detail per status (live heartbeat vs D-04
     // terminal sources). Width truncation is uniform (WATCH_LINE_MAX).
@@ -1007,7 +1083,15 @@ export function renderWatchLines(indexStore, workerStore, ackStore, agenticdocRo
             if (ck) {
                 detail += ` ck${Math.round(ck.elapsedS / 60)}m${ck.risk !== "low" ? ` ${ck.risk}⚠` : ""}`;
             }
-            if (prog?.lastAction)
+            const taskDir = path.dirname(e.taskPath);
+            const run = readRunState(taskDir);
+            const report = run && readRunProgress(taskDir, run.run_id);
+            const tool = report && "activity" in report ? report.activity?.tools[0] : undefined;
+            if (report)
+                detail += ` · progress ${report.status}`;
+            if (tool)
+                detail += ` · ${tool.name} active ${formatHeartbeatAge(Date.now() - Date.parse(tool.last_activity_at))} ago`;
+            else if (prog?.lastAction)
                 detail += ` · ${prog.lastAction}`;
         }
         else if (e.status === "pending") {
@@ -1031,6 +1115,8 @@ export function renderWatchLines(indexStore, workerStore, ackStore, agenticdocRo
     ];
     const history = owned.filter((e) => e.status === "done" || acked.has(e.taskKey)).sort(newestFirst);
     const lines = [header];
+    if (rollingLine !== undefined)
+        lines.push(rollingLine);
     for (const e of live)
         lines.push(rowLine(e));
     for (const e of [...unhandled].sort(newestFirst))
@@ -1151,7 +1237,7 @@ export function makeScopedDocGateNotifier(pi, watch) {
         if (!watch.key || key !== watch.key)
             return false;
         displaySummary(pi, `[mw] skipped dispatch for '${key}' — missing phase docs: ${gaps.join("; ")}. ` +
-            "Generate spec/design + evidence/research notes (agentic-task workflows), or move ad-hoc work under _scratch.");
+            "Complete the missing requirements via the agentic-task requirements/system-design workflows, or move ad-hoc work under _scratch.");
         return true;
     };
 }
@@ -1193,6 +1279,17 @@ export function registerPmKeyCommands(pi, indexStore, watch, refreshWatch, agent
                 // Route through the atomic claim: auto-create + demote other active
                 // rows (single-active discipline) in one locked step.
                 const result = await takeOverKey(indexStore, keyName, false, agenticdocRoot);
+                // Honor the REAL atomic claim result (AC-003/004): a refusal or a
+                // foreign-live conflict is never a success. On failure: NO watch,
+                // NO claimed session entry, NO success notification.
+                if (!result.ok) {
+                    if (result.refusal) {
+                        ctx.ui.notify(`Key '${keyName}' could not be created (${result.refusal}): the authoritative index refused the claim; nothing was claimed or watched.`, "warning");
+                        return;
+                    }
+                    ctx.ui.notify(`Key '${keyName}' could not be created — claimed by another live window (${result.blockedBy}); nothing was claimed or watched.`, "warning");
+                    return;
+                }
                 // Executing a key in this window also watches it (bottom progress widget).
                 setWindowWatch(pi, watch, refreshWatch, ctx, keyName, true);
                 ctx.ui.notify(`Created and claimed key: ${keyName} (${result.claimId})`, "info");
@@ -1411,9 +1508,20 @@ function dispatchPhase(agenticdocRoot, ownerKey) {
  * default without a reason. */
 export function planDispatchFrontmatter(input) {
     const role = roleForTaskType(input.taskType);
-    const configured = readRoleModel(input.cwd, role) ?? "";
+    const { models, strict } = readDispatchModelConfig(input.cwd);
+    const configured = models[role] ?? "";
     const requested = input.model.trim();
+    const mainAliasRequested = requested === "main";
+    const mainAlias = mainAliasRequested
+        ? resolveMainModelAlias(input.cwd, input.cli, models, { skipWindowModel: input.skipWindowModel })
+        : { value: "", source: "" };
+    const resolvedRequested = mainAliasRequested ? mainAlias.value : requested;
     const reason = oneLineReason(input.modelReason);
+    const strictRole = role === "decide_prepare" && !configured ? "coding" : role;
+    const strictCandidate = models[strictRole] ?? "";
+    const strictModel = !mainAliasRequested && strict && requested && modelValueCompatible(input.cli, strictCandidate)
+        ? strictCandidate
+        : "";
     // Image requirement (T-06, three-state, verbatim precedence): an explicit
     // `images: "no"` short-circuits to "no image" WITHOUT calling the filesystem
     // detector (the exemption is unconditional and must stay cheap); an explicit
@@ -1437,11 +1545,8 @@ export function planDispatchFrontmatter(input) {
         headLines.push(`phase: ${input.phase}`);
     if (imagesField !== undefined)
         headLines.push(`images: ${imagesField}`);
-    const typeLines = `${headLines.join("\n")}\n`;
-    // The value that will actually run: an explicit request wins, else the
-    // configured role default (which the launcher would pick next). Either way
-    // it must name a model the pi route can resolve.
-    let effective = requested || configured;
+    // Validate the winning model, including a role model selected by strict mode.
+    let effective = strictModel || resolvedRequested || configured;
     if (effective) {
         const validation = validateModelValue(input.registry, input.cli, input.provider, effective);
         if (!validation.ok)
@@ -1456,10 +1561,10 @@ export function planDispatchFrontmatter(input) {
     // role default so the gate still owns the refusal. Runs BEFORE the gate:
     // otherwise the gate would refuse before routing could take effect.
     let autoRouteSource = "";
-    if (!requested && imagesRequested) {
+    if (!resolvedRequested && imagesRequested) {
         const roleCapability = modelImageCapability(input.registry, input.cli, input.provider, effective);
         if (roleCapability === "no") {
-            const visionValue = readRoleModel(input.cwd, "vision") ?? "";
+            const visionValue = models.vision ?? "";
             if (visionValue && modelImageCapability(input.registry, input.cli, input.provider, visionValue) === "yes") {
                 effective = visionValue;
                 autoRouteSource = role;
@@ -1479,10 +1584,11 @@ export function planDispatchFrontmatter(input) {
             };
         }
     }
-    if (requested && configured && requested !== configured && !reason) {
+    if (!strictModel && resolvedRequested && configured && resolvedRequested !== configured && !reason) {
+        const requestedLabel = mainAliasRequested ? `main (${resolvedRequested})` : resolvedRequested;
         return {
             ok: false,
-            message: `Model override for role '${role}' needs model_reason: dispatch.yml ${role}=${configured}, requested=${requested}. ` +
+            message: `Model override for role '${role}' needs model_reason: dispatch.yml ${role}=${configured}, requested=${requestedLabel}. ` +
                 "Omit the model to use the configured default, or re-dispatch with model_reason explaining the deviation.",
         };
     }
@@ -1502,48 +1608,99 @@ export function planDispatchFrontmatter(input) {
                     : "Vision dispatch requires an actual image input.",
             };
     }
-    // Confirm the decision before creating the task. The reviewed card owns
-    // its role and write scope, including when the model suggests a different type.
-    const triage = computeDispatchTriage({
-        projectDir: input.cwd,
-        dispatchedType: input.taskType,
-        policy,
-        run: input.triageRun,
-        dp1: {
-            key: input.dp1?.key,
-            taskKey: input.dp1?.taskKey,
-            taskBefore: input.dp1?.taskBefore,
-            preparation: input.dp1?.preparation,
-            imagesRequired: imagesRequested,
-            taskType: input.taskType,
-            sections: input.dp1?.sections,
-        },
-    });
-    if (governed && triage) {
+    // The normal dispatch already has a reviewed role. Supplying decision
+    // preparation keeps the existing, explicitly requested model comparison.
+    const dp1 = input.dp1;
+    const localType = governed &&
+        dp1?.sections?.type === input.taskType &&
+        dp1.preparation === undefined &&
+        Boolean(dp1.key && !process.env.PI_WORKER_TASK && claimedPmKey(input.cwd, dp1.key) === dp1.key) &&
+        buildDp1DecisionMaterial({ ...dp1, taskType: input.taskType, imagesRequired: imagesRequested }).ok;
+    const localSelection = localType
+        ? JSON.stringify({ source: "task-card", type: input.taskType, reason: "declared-type", transport_attempts: 0 })
+        : undefined;
+    if (localSelection)
+        headLines.push(`type-selection: ${localSelection}`);
+    const triage = localSelection
+        ? {
+            result: { available: false, confidences: {}, confidence_source: "unknown", latency_ms: 0 },
+            alertOnDisagreement: false,
+            notifyOnUnavailable: false,
+            dispatchedType: input.taskType,
+            disagreement: false,
+            statePath: "skipped",
+            receipt: `[triage] ${localSelection}`,
+            stateTrace: `[TYPE_SELECTION] ${localSelection}`,
+        }
+        : computeDispatchTriage({
+            projectDir: input.cwd,
+            dispatchedType: input.taskType,
+            policy,
+            run: input.triageRun,
+            dp1: {
+                key: input.dp1?.key,
+                taskKey: input.dp1?.taskKey,
+                taskBefore: input.dp1?.taskBefore,
+                preparation: input.dp1?.preparation,
+                imagesRequired: imagesRequested,
+                taskType: input.taskType,
+                sections: input.dp1?.sections,
+            },
+        });
+    if (governed && triage && !localSelection) {
         if (!triage.result.available || !triage.result.basis) {
             const reason = triage.result.reason ?? "bad-response";
-            const detail = [
-                "input-incomplete",
-                "input-oversize",
-                "role-forbidden",
-                "upstream-error",
-                "entry-unavailable",
-                "provider-unavailable",
-                "budget-exhausted",
-                "timeout",
-                "bad-response",
-                "disabled",
-                "unavailable",
-            ].includes(reason)
-                ? reason
-                : "unavailable";
-            return {
-                ok: false,
-                triage,
-                message: `dp-w-type blocked (${detail}). Use dispatch_worker with the claimed key, original card and decision_preparation containing the PM's prepared basis.`,
-            };
+            const built = input.dp1 === undefined
+                ? undefined
+                : buildDp1DecisionMaterial({
+                    ...input.dp1,
+                    taskType: input.taskType,
+                    imagesRequired: imagesRequested,
+                });
+            const eligible = !triage.result.available &&
+                built?.ok &&
+                canPmSelectType({
+                    projectDir: input.cwd,
+                    dp: DP1_ID,
+                    key: input.dp1?.key,
+                    role: "pm",
+                    reason,
+                    material: built.material,
+                    preparation: input.dp1?.preparation,
+                });
+            const basis = eligible
+                ? input.dp1?.preparation?.basis_catalog.find((item) => item.applies_to.includes(input.taskType))
+                : undefined;
+            if (basis) {
+                const provenance = { source: "pm", type: input.taskType, reason, basis };
+                headLines.push(`type-selection: ${JSON.stringify(provenance)}`);
+                triage.stateTrace += `\n[TYPE_SELECTION] ${JSON.stringify(provenance)}`;
+                triage.receipt = `[triage] ${JSON.stringify(provenance)}`;
+            }
+            else {
+                const detail = [
+                    "input-incomplete",
+                    "input-oversize",
+                    "role-forbidden",
+                    "upstream-error",
+                    "entry-unavailable",
+                    "provider-unavailable",
+                    "budget-exhausted",
+                    "timeout",
+                    "bad-response",
+                    "disabled",
+                    "unavailable",
+                ].includes(reason)
+                    ? reason
+                    : "unavailable";
+                return {
+                    ok: false,
+                    triage,
+                    message: `dp-w-type blocked (${detail}). Use dispatch_worker with the claimed key, original card and decision_preparation containing the PM's prepared basis.`,
+                };
+            }
         }
-        if (triage.result.triage_type !== input.taskType)
+        if (triage.result.available && triage.result.triage_type !== input.taskType)
             return {
                 ok: false,
                 triage,
@@ -1567,10 +1724,30 @@ export function planDispatchFrontmatter(input) {
             triage,
         };
     }
-    if (!requested) {
+    if (strictModel && requested !== strictModel) {
         return {
             ok: true,
-            frontmatter: typeLines,
+            frontmatter: `${headLines.join("\n")}\n`,
+            echo: `model: dispatch.yml ${strictRole}=${strictModel} (strict mode replaced ${requested})`,
+            triage,
+            strictModel,
+        };
+    }
+    if (!resolvedRequested) {
+        if (mainAliasRequested) {
+            return {
+                ok: true,
+                frontmatter: `${headLines.join("\n")}\n`,
+                echo: configured
+                    ? `model: dispatch.yml ${role}=${configured} (main alias unset; fell back to role default)`
+                    : `model: route default (main alias unset; no dispatch.yml ${role} default)`,
+                triage,
+                resolvedModel: "",
+            };
+        }
+        return {
+            ok: true,
+            frontmatter: `${headLines.join("\n")}\n`,
             echo: configured
                 ? `model: dispatch.yml ${role}=${configured}`
                 : `model: route default (no dispatch.yml ${role} default)`,
@@ -1579,26 +1756,39 @@ export function planDispatchFrontmatter(input) {
     }
     // Requested value equals the configured default: leave the line out so the
     // config stays the single source of truth (a later config change applies).
-    if (configured && requested === configured) {
+    if (strictModel || (configured && resolvedRequested === configured)) {
         return {
             ok: true,
-            frontmatter: typeLines,
-            echo: `model: dispatch.yml ${role}=${configured} (requested value matches the configured default; not pinned)`,
+            frontmatter: `${headLines.join("\n")}\n`,
+            echo: mainAliasRequested
+                ? `model: dispatch.yml ${role}=${resolvedRequested} (via main:${mainAlias.source}; matches configured default; not pinned)`
+                : `model: dispatch.yml ${strictModel ? strictRole : role}=${resolvedRequested} (requested value matches the configured default; not pinned)`,
             triage,
+            ...(mainAliasRequested ? { resolvedModel: resolvedRequested } : {}),
         };
     }
     const lines = [...headLines];
-    if (requested)
-        lines.push(`model: ${requested}`);
-    if (reason)
-        lines.push(`model-reason: ${reason}`);
+    if (resolvedRequested)
+        lines.push(`model: ${resolvedRequested}`);
+    const finalReason = mainAliasRequested
+        ? reason
+            ? `${reason}; main-alias: ${mainAlias.source}`
+            : `main-alias: ${mainAlias.source}`
+        : reason;
+    if (finalReason)
+        lines.push(`model-reason: ${finalReason}`);
     return {
         ok: true,
         frontmatter: `${lines.join("\n")}\n`,
-        echo: configured
-            ? `model override: role default ${role}=${configured} -> ${requested} (reason: ${reason})`
-            : `model: ${requested} (no dispatch.yml ${role} default)`,
+        echo: mainAliasRequested
+            ? configured
+                ? `model override: role default ${role}=${configured} -> ${resolvedRequested} (via main:${mainAlias.source}, reason: ${reason})`
+                : `model: ${resolvedRequested} (via main:${mainAlias.source}; no dispatch.yml ${role} default)`
+            : configured
+                ? `model override: role default ${role}=${configured} -> ${resolvedRequested} (reason: ${reason})`
+                : `model: ${resolvedRequested} (no dispatch.yml ${role} default)`,
         triage,
+        ...(mainAliasRequested ? { resolvedModel: resolvedRequested } : {}),
     };
 }
 // ── AC-005a: dispatch-time write-surface satisfiability (T-02) ──────────────
@@ -1931,6 +2121,17 @@ export const DISPATCH_CARD_CODE = "dispatch-card";
  * PM read the code to tell an incomplete envelope apart from a declared-but-
  * unusable claims table. */
 export const DISPATCH_CLAIMS_CODE = "dispatch-claims";
+/** Machine-readable refusal code for a read-only card that orders the worker to
+ * read a path the workspace does not have (mw-dispatch-card-read-paths). Its own
+ * code, not `dispatch-card`: the PM and `card_audit` tell an incomplete envelope
+ * apart from a card naming a missing read target. */
+export const DISPATCH_CARD_PATHS_CODE = "dispatch-card-paths";
+/** Card types whose read targets are judged hard (D-002 of
+ * mw-dispatch-card-read-paths): `review` / `research` run without a shell and
+ * on a read budget, and the T-008 review burned its whole run on three wrong
+ * paths. They can search (`find` / `grep` / `ls`), so only what the card
+ * explicitly orders to read is judged; every other type gets the advisory. */
+export const READ_PATH_STRICT_TYPES = new Set(["review", "research"]);
 /**
  * Runtime claims-gate mode (T-02 requirement 4, D-006): `MW_CLAIM_GATE`
  * overrides {@link CLAIM_GATE_DEFAULT}. The name and the two values are the
@@ -2101,6 +2302,21 @@ export function extractCardSections(cardText) {
             headings.push({ level: match[1]?.length ?? 2, text: stripCardHeadingNumbering(match[2] ?? ""), line: i });
     }
     const out = { context: "", requirements: "", deliverables: "", extras: [] };
+    const parentWorkerRun = readTaskHeaderScalar(cardText, "parent_worker_run");
+    if (parentWorkerRun !== undefined)
+        out.parentWorkerRun = parentWorkerRun;
+    // A source card can put its metadata immediately after a Markdown title (R25).
+    const prologue = raw
+        .slice(0, headings[0]?.line)
+        .join("\n")
+        .trimStart()
+        .replace(/^#[ \t]+[^\n]*\n\s*/, "");
+    const metadata = prologue.split(/^[ \t]*(?:```|~~~)/m, 1)[0];
+    const rawTimeout = readTaskHeaderScalar(metadata, "timeout") ?? "";
+    const timeout = Number(rawTimeout);
+    if (/^\+?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(rawTimeout) && Number.isFinite(timeout) && timeout > 0) {
+        out.timeoutMin = timeout;
+    }
     /** Body of heading `index` (to the next same-or-higher heading). */
     const bodyOf = (index) => {
         const heading = headings[index];
@@ -2310,7 +2526,10 @@ function mergeCardHeader(frontmatter, cardPath, cardSha256, sections) {
         ? ""
         : `${writeFaceEntries.length > 0 ? renderWriteFaceLine(writeFaceEntries) : "write_face: -"}\n`;
     return (`${header}\ncard_path: ${cardPath}\ncard_sha256: ${cardSha256}\n` +
-        `${ENVELOPE_PRODUCER_KEY}: ${envelopeProducerIdentity()}\n${writeFaceLine}`);
+        `${ENVELOPE_PRODUCER_KEY}: ${envelopeProducerIdentity()}\n` +
+        (sections.timeoutMin === undefined ? "" : `timeout: ${sections.timeoutMin}\n`) +
+        (sections.parentWorkerRun === undefined ? "" : `parent_worker_run: ${sections.parentWorkerRun}\n`) +
+        writeFaceLine);
 }
 /** D-008 zero side effects for the tool/command dispatch channel: the caller
  * created this task dir in the SAME invocation (an existing dir is refused
@@ -2327,6 +2546,15 @@ function cleanupRefusedTaskDir(taskPath) {
 /** Render a write-face refusal / D-003 deferral for the user-facing channel
  * (D-008: the PM audit channel is the dispatch return value). */
 function writeFaceRefusalText(taskKey, refusal) {
+    if (refusal.code === "resource-limited")
+        return `Worker dispatch of '${taskKey}' is resource-limited: ${refusal.reason}`;
+    if (refusal.code === "replan-required" ||
+        refusal.code === "scope-review" ||
+        refusal.code === "parent-cancel" ||
+        refusal.code === "worker-deadline" ||
+        refusal.code === "parent-run-unavailable" ||
+        refusal.code === "user-stop")
+        return refusal.detail;
     if (refusal.code === "write-face-undeclared") {
         return (`Worker dispatch of '${taskKey}' held serial-only: the card declares no 写入允许面` +
             ` (write_face undeclared, D-003) and ${refusal.inFlight ?? 0} same-key worker(s) are in flight. ` +
@@ -2433,6 +2661,12 @@ export function readDispatchCard(input) {
             claimsDeclared: claimBlock.present,
         };
     }
+    // mw-dispatch-card-read-paths: LAST, so every earlier refusal (envelope,
+    // extras, seed, claims) keeps its bytes and its code. The gaps are recorded as
+    // a fact of the card; whether they refuse is decided per the RESOLVED role
+    // (the card's `type:` can be overridden by the dispatch argument), in
+    // `readPathsRefusal`, next to the write-intent refusal of AC-005a.
+    const readPathGaps = readPathsMissing(text, readPathOptions(input)).map(readPathItem);
     const sections = {
         // T-05/AC-003: carry the card's `type:` into the seed so the S2 checklist
         // can be rendered (a `CardSections` built directly from card text has no
@@ -2457,6 +2691,72 @@ export function readDispatchCard(input) {
         caps,
         warnings,
         claimsDeclared: claimBlock.present,
+        readPathGaps: readPathGaps.length > 0 ? readPathGaps : undefined,
+        scopeReviewRefresh: scopeReviewRefreshCommand(input, resolvedPath),
+    };
+}
+/** The read-target refusal for a judged card under the RESOLVED role `type`
+ * (mw-dispatch-card-read-paths). `review` / `research` refuse with
+ * `dispatch-card-paths` (READ_PATH_STRICT_TYPES); every other role proceeds
+ * (the receipt then carries `readPathsReceiptLine`). `undefined` when the card
+ * has no missing read target or the role is not refused. */
+/** The one repair command for an edited, frozen card (mw-card-freeze-repair-chain).
+ * Reads only the owning key's scope-review.json; a missing/unreadable file or a
+ * card that is not under tasks/ is not this refusal's business. */
+function scopeReviewRefreshCommand(input, resolvedPath) {
+    try {
+        const keyDir = path.join(input.agenticdocRoot, input.ownerKey);
+        const ref = path.relative(keyDir, resolvedPath).split(path.sep).join("/");
+        if (!ref.startsWith("tasks/"))
+            return undefined;
+        const review = JSON.parse(fs.readFileSync(path.join(keyDir, "scope-review.json"), "utf8"));
+        if (!review.cards || !Object.hasOwn(review.cards, ref))
+            return undefined;
+        return `mw scope-review --project ${input.projectDir} --key ${input.ownerKey} --approve-card ${ref}`;
+    }
+    catch {
+        return undefined;
+    }
+}
+export function readPathsRefusal(gate, type) {
+    const gaps = gate.ok ? (gate.readPathGaps ?? []) : [];
+    if (gaps.length === 0 || !READ_PATH_STRICT_TYPES.has(type))
+        return undefined;
+    return dispatchCardRefusal({ ...gate, ok: false, code: DISPATCH_CARD_PATHS_CODE, missing: gaps });
+}
+/** Directories a card's read targets resolve against: the control root, its
+ * `.agenticdoc/` and the owning key directory, then every workspace root the
+ * target configuration names (game / partition / parent / named roots) with the
+ * same three. The key directory is also a scan root of its own (`keyDir`): a
+ * bare name usually names one of the key's files, which the workspace scan
+ * never sees. An unusable target configuration leaves the control bases only:
+ * the dispatch path already refuses such a configuration on its own terms. */
+function readPathOptions(input) {
+    const bases = [input.projectDir, input.agenticdocRoot, path.join(input.agenticdocRoot, input.ownerKey)];
+    const roots = [input.projectDir];
+    try {
+        const config = resolveWorkspaceConfig(input.projectDir);
+        for (const root of [config.controlRoot, config.gameRoot, config.partitionRoot, config.parentRoot]) {
+            if (root === null)
+                continue;
+            roots.push(root);
+            bases.push(root, path.join(root, ".agenticdoc"), path.join(root, ".agenticdoc", input.ownerKey));
+        }
+        for (const root of Object.values(config.roots ?? {})) {
+            if (typeof root === "string") {
+                roots.push(root);
+                bases.push(root);
+            }
+        }
+    }
+    catch {
+        // An unusable target configuration is not this judgement's refusal.
+    }
+    return {
+        bases,
+        scanRoots: [...new Set(roots)],
+        keyDir: path.join(input.agenticdocRoot, input.ownerKey),
+        ownerKey: input.ownerKey,
     };
 }
 /** Refusal text for an incomplete card (AC-007 fail-closed): names the code,
@@ -2464,6 +2764,15 @@ export function readDispatchCard(input) {
  * claims verdict (T-02/design §3.2) keeps the same structure under its own
  * code, `missing=[claim:C2:locator, claims:budget-sum:48>40]` as parsed. */
 export function dispatchCardRefusal(gate) {
+    if (gate.code === DISPATCH_CARD_PATHS_CODE) {
+        return (`[${DISPATCH_CARD_PATHS_CODE}] dispatch refused: card '${gate.resolvedPath}' orders the worker to read paths that do not exist ` +
+            `(missing=[${gate.missing.join(", ")}]).\n` +
+            "Each item is card-path:<section>:<path>. A path resolves against the project root, .agenticdoc/, the key directory and the configured workspace roots (and their .agenticdoc/ and key directory); any other relative path also resolves when a scanned file's path ends with /<path>, a bare file name when a scanned file has that name (the workspace roots and the key directory are scanned).\n" +
+            "Fix the paths in the card at that path (or create the evidence it orders the worker to read), then re-dispatch; nothing was written." +
+            (gate.scopeReviewRefresh
+                ? `\nThis key's scope-review.json freezes that card: after editing it, run \`${gate.scopeReviewRefresh}\` to refresh the frozen sha256, then re-dispatch.`
+                : ""));
+    }
     if (gate.code === DISPATCH_CLAIMS_CODE) {
         return (`[${DISPATCH_CLAIMS_CODE}] dispatch refused: card '${gate.resolvedPath}' declares a claims block that cannot be used ` +
             `(missing=[${gate.missing.join(", ")}]).\n` +
@@ -2495,6 +2804,15 @@ export function claimsReceiptLine(gate) {
     const warnings = gate.warnings.length > 0 ? gate.warnings.join(", ") : "none";
     const count = gate.claims.length > 0 ? String(gate.claims.length) : "0(unparsed)";
     return `\n[claims] ${claimGateMode()} claims=${count} ${caps} warnings=[${warnings}]`;
+}
+/** The advisory read-target receipt line (mw-dispatch-card-read-paths): appended
+ * ONLY when the card orders a missing read target and the resolved `type` is not
+ * refused for it, so every other receipt stays byte-identical. */
+export function readPathsReceiptLine(gate, type) {
+    const items = gate.ok ? (gate.readPathGaps ?? []) : [];
+    if (items.length === 0 || READ_PATH_STRICT_TYPES.has(type))
+        return "";
+    return `\n[read-paths] advisory: the card orders paths that do not exist warnings=[${items.join(", ")}]`;
 }
 /** Single write point for one dispatch's task.md (contract C4). Both dispatch
  * entries — the `dispatch_worker` tool and the `/worker` command — go through
@@ -2543,20 +2861,26 @@ export function registerWorkerTools(pi, workerStore, ackStore, indexStore, agent
 triageRun, 
 /** T-08 test seam for the dp1 feedback writer; production omits it (the real
  * `mw decide lifecycle` child is the single write face). */
-lifecycleRun) {
+lifecycleRun, dispatchAdapter, budgetHost) {
+    registerReplanTool(pi, projectDir, windowClaimId);
+    registerWorkerDeadlineApproval(pi, agenticdocRoot, windowClaimId);
     // dispatch_worker: create a task.md and immediately dispatch it to the worker queue.
     pi.registerTool({
         name: "dispatch_worker",
         label: "dispatch_worker",
-        description: "Dispatch a task to a background worker agent. Creates .agenticdoc/<owner key>/workers/<task_key>/task.md and queues it for execution by the mw worker service. Returns the task key on success. " +
+        description: "Dispatch a task to a background worker agent. In upfront mode (non-rolling), maximize parallelism: dispatch all dependency-ready, non-overlapping cards concurrently in the same turn before waiting. Use the reviewed card's type for routine dispatch. Provide decision_preparation only when explicitly requesting a model comparison. Creates .agenticdoc/<owner key>/workers/<task_key>/task.md and queues it for execution by the mw worker service. Returns the task key on success. " +
             'Cross-key writes are refused: a key another window holds live is READ-ONLY here — read it with list_tasks { scope: "all" } and take it over with switch_key before writing into it.',
+        promptGuidelines: [
+            "In upfront mode, invoke dispatch_worker concurrently in the same turn for every ready card whose depends_on are satisfied and whose write_face does not overlap; if a receipt reports `[parallel] ... ready card(s) still undispatched`, dispatch the remaining ready cards before waiting.",
+        ],
         parameters: Type.Object({
             task_key: Type.String({
                 description: "Unique kebab-case key for this task (e.g. 'fix-login-bug', 'add-auth-endpoint'). Must be unique across tasks in this project.",
             }),
             decision_preparation: ASK_DECISION_PARAMETERS.properties.preparation,
             card_path: Type.String({
-                description: "REQUIRED. Path to the dispatch card (task book) this worker is generated from — relative to the repo root or absolute, e.g. '.agenticdoc/<key>/tasks/T-02-slug.md'. The card must carry the dispatch envelope (type + 上下文 / 要求 / 交付格式), the per-type extras (coding: 写入允许面/写入禁止面/验收命令/改动历史; research: 唯一证据文件; review: 审计目标/未覆盖面声明), and the seed minimum (a goal.md reference plus at least one path:line reference); an incomplete or missing card refuses the dispatch with zero side effects. The card's envelope, extras and context are injected as the seed (not an upper bound on what the worker may read) and recorded via card_path/card_sha256 in task.md for traceability.",
+                description: "REQUIRED. Path to the dispatch card (task book) this worker is generated from — relative to the repo root or absolute, e.g. '.agenticdoc/<key>/tasks/T-02-slug.md'. The card must carry the dispatch envelope (type + 上下文 / 要求 / 交付格式), the per-type extras (coding: 写入允许面/写入禁止面/验收命令/改动历史; research: 唯一证据文件; review: 审计目标/未覆盖面声明), and the seed minimum (a goal.md reference plus at least one path:line reference); an incomplete or missing card refuses the dispatch with zero side effects. The card's envelope, extras and context are injected as the seed (not an upper bound on what the worker may read) and recorded via card_path/card_sha256 in task.md for traceability. " +
+                    "For a worker successor, set parent_worker_run in the card header to the exact run_id from the PM terminal readback.",
             }),
             description: Type.String({
                 description: "Full task description and instructions for the worker agent.",
@@ -2565,13 +2889,13 @@ lifecycleRun) {
                 description: "Worker CLI: 'pi' (default for all task types incl. review/research), 'claude' (explicit override — requires claude credentials, fails per-task when missing), 'codex' (codex tasks).",
             })),
             model: Type.Optional(Type.String({
-                description: "Optional model override for this worker (e.g. 'timi/gpt-5.6-sol'). Deviating from the configured .mw/dispatch.yml role default requires model_reason; a value equal to that default is not pinned (the config stays the source of truth).",
+                description: "Optional model override for this worker (e.g. 'timi/gpt-5.6-sol', or 'main' to escalate via .mw/window-model -> dispatch.yml models.main fallback). Use 'main' with model_reason for complex tasks (cross-system alignment, architecture judgment, synthesis, semantic repair, or high-coupling refactors); 'main' is allowed to escalate even in strict mode. For other overrides, a compatible configured role model takes priority in strict mode; otherwise a deviation from the configured role default requires model_reason. An equal value inherits the config.",
             })),
             model_reason: Type.Optional(Type.String({
                 description: "Why this task deviates from the .mw/dispatch.yml role default. Required when model is set and the role has a configured default with a different value; recorded in task.md as model-reason.",
             })),
             type: Type.Optional(Type.String({
-                description: "Task type: 'coding' | 'review' | 'research' | 'rag-research' | 'vision' | 'decide_prepare'. Selects the dispatch.yml role (and the worker tool allowlist). Use 'vision' for tasks that must read image files (screenshots/mockups). Default: derived from cli (pi -> coding, claude -> review, codex -> codex).",
+                description: "Task type: 'coding' | 'review' | 'research' | 'rag-research' | 'vision' | 'decide_prepare'. Selects the dispatch.yml role (and the worker tool allowlist). Use 'vision' for tasks that must read image files (screenshots/mockups). Default: the task card's type, then the CLI default if undeclared.",
             })),
             images: Type.Optional(Type.Union([Type.Literal("yes"), Type.Literal("no")], {
                 description: "Declare the image requirement: 'yes' means this task must look at images (refused when the effective model cannot take image input), 'no' exempts it. Omit to auto-detect an existing image file referenced in the description.",
@@ -2597,7 +2921,11 @@ lifecycleRun) {
             // guard is the single write gate for every dispatch, explicit key or not.
             // resolveOwnerKeyWithSync already degrades a foreign-live or reserved
             // value to _scratch, so the implicit path gains no new refusal.
-            const refusal = foreignLiveClaimRefusal(indexStore, ownerKey);
+            const adapted = dispatchAdapter?.(ownerKey);
+            if (adapted && !adapted.ok) {
+                return { content: [{ type: "text", text: adapted.reason }], details: undefined };
+            }
+            const refusal = adapted?.ok ? null : foreignLiveClaimRefusal(indexStore, ownerKey);
             if (refusal)
                 return { content: [{ type: "text", text: refusal }], details: undefined };
             const validCli = ["pi", "claude", "codex"];
@@ -2607,10 +2935,13 @@ lifecycleRun) {
                     details: undefined,
                 };
             }
-            // Task type is declarable (mw-dispatch-role-escape): without it a pi
-            // worker could never reach the review/research dispatch.yml role or tool
-            // allowlist, which is what forced hand-written model overrides.
-            const typeResolution = resolveDispatchType(cli, type ?? "");
+            // Without an explicit type, read the same validated card used by the
+            // dispatch gate before running the type-dependent guards.
+            const cardInput = { cardPath: card_path ?? "", ownerKey, agenticdocRoot, projectDir };
+            const typedCard = type?.trim() ? undefined : readDispatchCard(cardInput);
+            if (typedCard && !typedCard.ok)
+                return { content: [{ type: "text", text: dispatchCardRefusal(typedCard) }], details: undefined };
+            const typeResolution = resolveDispatchType(cli, type?.trim() || typedCard?.sections.type || "");
             if (!typeResolution.ok) {
                 return { content: [{ type: "text", text: typeResolution.message }], details: undefined };
             }
@@ -2619,8 +2950,8 @@ lifecycleRun) {
             // CURRENT phase picks the tier — SPEC (or placeholder/unknown) needs the
             // spec-side chain; from DESIGN onward the full six-item chain. One
             // phase read, reused by the task.md frontmatter below.
-            const ownerPhase = dispatchPhase(agenticdocRoot, ownerKey);
-            const docGaps = dispatchDocGaps(agenticdocRoot, ownerKey, ownerPhase);
+            const ownerPhase = adapted?.ok ? adapted.phase : dispatchPhase(agenticdocRoot, ownerKey);
+            const docGaps = adapted?.ok ? [] : dispatchDocGaps(agenticdocRoot, ownerKey, ownerPhase);
             if (docGaps.length > 0) {
                 return {
                     content: [
@@ -2636,7 +2967,9 @@ lifecycleRun) {
             // Worker tasks live under {ownerKey}/workers/<task_key>/ (never at the
             // agenticdoc root - that namespace belongs to AgenticTask keys).
             const taskDir = workerTaskDir(agenticdocRoot, ownerKey, task_key);
-            if (fs.existsSync(taskDir)) {
+            const taskMdPath = path.join(taskDir, "task.md");
+            if (fs.existsSync(taskDir) &&
+                (!deadlineOrphanEnvelope(taskMdPath) || workerStore.readAll().some((row) => row.taskKey === task_key))) {
                 return {
                     content: [
                         {
@@ -2682,16 +3015,19 @@ lifecycleRun) {
                     };
                 }
             }
+            // mw-dispatch-card-read-paths: the same place as the write-intent refusal
+            // above — a read-only role ordered to read a path that does not exist
+            // cannot satisfy the card either. Judged on the RESOLVED role, before
+            // mkdir/task.md/queue, so the refusal has zero side effects.
+            const cardGate = typedCard ?? readDispatchCard(cardInput);
+            const readPathRefusal = readPathsRefusal(cardGate, typeField);
+            if (readPathRefusal !== undefined) {
+                return { content: [{ type: "text", text: readPathRefusal }], details: undefined };
+            }
             // G-1 tool-layer envelope gate (T-02, design §4): the card must exist and
             // carry the §1 envelope + §1.2 type extras BEFORE any task.md is written
             // or a queue row lands. Placed after the earlier guards so their own
             // refusals stay byte-identical; still decisively before mkdir/queue.
-            const cardGate = readDispatchCard({
-                cardPath: card_path ?? "",
-                ownerKey,
-                agenticdocRoot,
-                projectDir,
-            });
             if (!cardGate.ok) {
                 return { content: [{ type: "text", text: dispatchCardRefusal(cardGate) }], details: undefined };
             }
@@ -2714,6 +3050,7 @@ lifecycleRun) {
                 images,
                 model: model ?? "",
                 modelReason: model_reason ?? "",
+                skipWindowModel: dispatchAdapter !== undefined,
                 registry: _context?.modelRegistry,
                 triageRun,
                 // T03: owning key + the REAL reserved task id + the judged card's
@@ -2748,30 +3085,53 @@ lifecycleRun) {
             }
             // DP-1 ledger + (on disagreement) the one PM wake for this dispatch.
             emitDispatchTriage(pi, agenticdocRoot, modelPlan.triage);
-            const written = writeDispatchTaskMd({ agenticdocRoot, ownerKey }, {
+            // The Codex state can change while pre-dispatch decisions run. Read it
+            // again before publishing the task; ordinary MW keeps its existing path.
+            const currentWorkflow = dispatchAdapter?.(ownerKey);
+            if (currentWorkflow && !currentWorkflow.ok) {
+                return { content: [{ type: "text", text: currentWorkflow.reason }], details: undefined };
+            }
+            let published = false;
+            const publish = () => {
+                writeDispatchTaskMd({ agenticdocRoot, ownerKey }, {
+                    taskKey: task_key,
+                    type: typeField,
+                    body: description,
+                    frontmatter: modelPlan.frontmatter,
+                    writeScope: writelessRole && isShellRole(typeField) ? renderDefaultWriteScope(ownerKey, task_key) : undefined,
+                    // T-02/design §4: claims-backed read budget. `caps=null` (no claims
+                    // block) leaves both the bytes and the interception behaviour alone.
+                    readScope: cardGate.caps === null ? undefined : claimReadScope(ownerKey, cardGate.claims),
+                    readFileCap: cardGate.caps?.fileCap,
+                    readByteCap: cardGate.caps?.byteCap,
+                    injectWriteSurface: writelessRole,
+                    allowForeignWrite,
+                    card: { headerPath: cardGate.headerPath, sha256: cardGate.sha256, sections: cardGate.sections },
+                    // T-08/T-04c: the decision this dispatch ADOPTED (D-041). `suggest` and
+                    // unavailable advice carry no decision, so the bytes stay pre-T-08.
+                    decision: modelPlan.triage?.decision,
+                    // T-04d: record which dp1 state shape the child actually received.
+                    decisionTrace: modelPlan.triage?.stateTrace,
+                });
+                published = true;
+            };
+            const outcome = await dispatchTask({
                 taskKey: task_key,
-                type: typeField,
-                body: description,
-                frontmatter: modelPlan.frontmatter,
-                writeScope: writelessRole && isShellRole(typeField) ? renderDefaultWriteScope(ownerKey, task_key) : undefined,
-                // T-02/design §4: claims-backed read budget. `caps=null` (no claims
-                // block) leaves both the bytes and the interception behaviour alone.
-                readScope: cardGate.caps === null ? undefined : claimReadScope(ownerKey, cardGate.claims),
-                readFileCap: cardGate.caps?.fileCap,
-                readByteCap: cardGate.caps?.byteCap,
-                injectWriteSurface: writelessRole,
-                allowForeignWrite,
-                card: { headerPath: cardGate.headerPath, sha256: cardGate.sha256, sections: cardGate.sections },
-                // T-08/T-04c: the decision this dispatch ADOPTED (D-041). `suggest` and
-                // unavailable advice carry no decision, so the bytes stay pre-T-08.
-                decision: modelPlan.triage?.decision,
-                // T-04d: record which dp1 state shape the child actually received.
-                decisionTrace: modelPlan.triage?.stateTrace,
+                status: "pending",
+                cli,
+                provider,
+                model: modelPlan.strictModel ?? modelPlan.resolvedModel ?? model ?? "",
+                taskPath: taskMdPath,
+            }, workerStore, {
+                modelRegistry: _context?.modelRegistry,
+                publishCard: publish,
+                card: cardGate,
+                signal: _signal,
+                budgetHost,
             });
-            const taskMdPath = written.path;
-            const outcome = await dispatchTask({ taskKey: task_key, status: "pending", cli, provider, model: model ?? "", taskPath: taskMdPath }, workerStore, { modelRegistry: _context?.modelRegistry });
             if (!outcome.ok) {
-                cleanupRefusedTaskDir(taskMdPath);
+                if (published)
+                    cleanupRefusedTaskDir(taskMdPath);
                 // The refused dispatch is still a real outcome of the decision: the
                 // consumed fact stands, the round settles as `rework`, and NO executed
                 // fact is written (nothing was executed).
@@ -2818,6 +3178,8 @@ lifecycleRun) {
                         type: "text",
                         text: appendTriageReceipt(`Dispatched worker '${task_key}' (type: ${typeField}, role: ${roleForTaskType(typeField)}, ${modelPlan.echo}) under key '${ownerKey}'. Task file: ${taskMdPath}. Check mw_status to confirm the service is running.`, modelPlan.triage) +
                             claimsReceiptLine(cardGate) +
+                            readPathsReceiptLine(cardGate, typeField) +
+                            parallelReadyReceiptLine({ projectDir, agenticdocRoot, ownerKey, workerStore }) +
                             (dp1Feedback === "" ? "" : `\n${dp1Feedback}`),
                     },
                 ],
@@ -2859,6 +3221,39 @@ lifecycleRun) {
         },
     });
     // list_tasks: worker queue view, scoped to this window by default
+    pi.registerTool({
+        name: "read_worker_progress",
+        label: "Read worker progress",
+        description: "Read one worker run's reported milestones, evidence, tool activity and terminal reason.",
+        parameters: Type.Object({
+            key: Type.String(),
+            task_key: Type.String(),
+            run_id: Type.Optional(Type.String({ description: "Exact run ID, if already known" })),
+        }),
+        async execute(_id, params) {
+            const entry = workerStore
+                .readAll()
+                .find((row) => row.taskKey === params.task_key && ownerKeyOf(row, agenticdocRoot) === params.key);
+            const taskDir = entry && path.dirname(entry.taskPath);
+            const run = taskDir && readRunState(taskDir);
+            if (!taskDir ||
+                !run ||
+                run.owner_key !== params.key ||
+                run.task_key !== params.task_key ||
+                (params.run_id && run.run_id !== params.run_id)) {
+                throw new Error("The requested worker run is unavailable");
+            }
+            const details = {
+                run_id: run.run_id,
+                status: run.status,
+                stop_kind: run.stop_kind,
+                artifacts: run.artifacts,
+                progress: readRunProgress(taskDir, run.run_id),
+                deadline: workerDeadlineStatus(agenticdocRoot, taskDir, run),
+            };
+            return { content: [{ type: "text", text: JSON.stringify(details) }], details };
+        },
+    });
     // (mw-task-scope-isolation); terminal rows carry an `acked` badge when
     // acknowledged (AC-011) and every row carries its owning key.
     pi.registerTool({
@@ -2972,15 +3367,18 @@ export function registerSwitchKeyTool(pi, indexStore, watch, refreshWatch, agent
                 : "";
             // pm-state.md mirror sync failure is visible but non-fatal (D-108).
             const syncNote = claimSyncWarningText(trimmed, result.claimSync);
+            const goalAnchor = formatKeyGoalReanchor(agenticdocRoot, trimmed);
             return {
                 content: [
                     {
                         type: "text",
                         text: `Took over key '${trimmed}' (claim ${result.claimId})` +
                             `${result.created ? " — new key registered in _index.parallel" : ""}. ` +
-                            "This window now watches it; the bottom widget shows its live progress. Previously active keys were marked idle." +
+                            "This window now watches it; the bottom widget shows its live progress. " +
+                            "Only this window's previous active keys were marked idle." +
                             auditNote +
-                            (syncNote === "" ? "" : `\n\n${syncNote}`),
+                            (syncNote === "" ? "" : `\n\n${syncNote}`) +
+                            (goalAnchor ? `\n\n${goalAnchor}` : ""),
                     },
                 ],
                 details: undefined,
@@ -3005,7 +3403,7 @@ export function registerAdvancePhaseTool(pi, projectDir, indexStore) {
         description: "Advance an AgenticTask key to the target phase by running the framework gate script (advance_phase.py): checks the phase-gate evidence (spec/design/plan/tasks/execute/done prerequisites), updates pm-state.md, and syncs _index.parallel. Runs the Python script directly without a shell — prefer this over `python .../advance_phase.py` via the bash tool. This is the only sanctioned way to change a key's phase; hand-editing pm-state.md's '- Phase:' line is blocked. " +
             "Cross-key writes are refused: another window's live key is READ-ONLY here (read its phase with list_tasks, take it over with switch_key first).",
         promptGuidelines: [
-            "Change phases only through this tool (or the equivalent python script when the shell works); when the result reports GATE BLOCKED, fix the listed evidence gaps before retrying.",
+            "For PLAN → TASKS, AgenticTask checks the plan review before task cards are created. When a phase reports GATE BLOCKED, fix the listed evidence gaps before retrying.",
         ],
         parameters: Type.Object({
             key: Type.String({ description: "AgenticTask key to advance (not _scratch)." }),
@@ -3076,8 +3474,16 @@ export function registerAdvancePhaseTool(pi, projectDir, indexStore) {
             const crossKeyRefusal = foreignLiveClaimRefusal(indexStore, trimmedKey);
             if (crossKeyRefusal)
                 return { content: [{ type: "text", text: crossKeyRefusal }], details: undefined };
-            const result = runAgenticScript(projectDir, "advance_phase.py", args);
-            return { content: [{ type: "text", text: result.output }], details: undefined };
+            const result = target === "done"
+                ? await runAgenticDone(projectDir, args, _signal)
+                : runAgenticScript(projectDir, "advance_phase.py", args);
+            let text = result.output;
+            if (target === "done" && result.ok) {
+                // The phase is already DONE; a failed finalizer must be loud in
+                // the tool result so the PM cannot close without a change set.
+                text += `\n${finalizeChangeSet(projectDir, trimmedKey).output}`;
+            }
+            return { content: [{ type: "text", text }], details: undefined };
         },
     });
 }
@@ -3146,13 +3552,6 @@ lifecycleRun) {
                 ctx.ui.notify("Task description is required.", "warning");
                 return;
             }
-            // Task type: declarable, else the legacy cli-derived mapping.
-            const typeResolution = resolveDispatchType(cli, typeArg);
-            if (!typeResolution.ok) {
-                ctx.ui.notify(typeResolution.message, "warning");
-                return;
-            }
-            const typeField = typeResolution.type;
             const provider = cli === "pi" ? "timi" : "";
             // RAG dispatcher gate (VC-003): refuse before creating any task.md.
             const ragCheck = validateRagEnabled(projectDir);
@@ -3176,6 +3575,18 @@ lifecycleRun) {
                 ctx.ui.notify(crossKeyRefusal, "warning");
                 return;
             }
+            const cardInput = { cardPath: cardArg, ownerKey, agenticdocRoot, projectDir };
+            const typedCard = typeArg.trim() ? undefined : readDispatchCard(cardInput);
+            if (typedCard && !typedCard.ok) {
+                ctx.ui.notify(dispatchCardRefusal(typedCard), "warning");
+                return;
+            }
+            const typeResolution = resolveDispatchType(cli, typeArg.trim() || typedCard?.sections.type || "");
+            if (!typeResolution.ok) {
+                ctx.ui.notify(typeResolution.message, "warning");
+                return;
+            }
+            const typeField = typeResolution.type;
             // AC-005a (T-02): the SAME write-intent judgement the dispatch_worker
             // tool runs — a writeless role without bash cannot satisfy an external
             // write order, so it is refused before mkdir/task.md/queue. A shell role
@@ -3197,6 +3608,13 @@ lifecycleRun) {
                     return;
                 }
             }
+            // mw-dispatch-card-read-paths: same judgement as the dispatch_worker tool.
+            const cardGate = typedCard ?? readDispatchCard(cardInput);
+            const readPathRefusal = readPathsRefusal(cardGate, typeField);
+            if (readPathRefusal !== undefined) {
+                ctx.ui.notify(readPathRefusal, "warning");
+                return;
+            }
             // Docs gate, phase-tiered (mw-worker-visibility-gate): same tier rule as
             // dispatch_worker — one phase read, reused by the frontmatter below.
             const ownerPhase = dispatchPhase(agenticdocRoot, ownerKey);
@@ -3208,12 +3626,6 @@ lifecycleRun) {
             // G-1 tool-layer envelope gate (T-02): same decision function as the
             // dispatch_worker tool — an incomplete/missing card refuses before
             // mkdir/task.md/queue with zero side effects.
-            const cardGate = readDispatchCard({
-                cardPath: cardArg,
-                ownerKey,
-                agenticdocRoot,
-                projectDir,
-            });
             if (!cardGate.ok) {
                 ctx.ui.notify(dispatchCardRefusal(cardGate), "warning");
                 return;
@@ -3258,30 +3670,42 @@ lifecycleRun) {
             }
             // DP-1 ledger + (on disagreement) the one PM wake for this dispatch.
             emitDispatchTriage(pi, agenticdocRoot, modelPlan.triage);
-            const written = writeDispatchTaskMd({ agenticdocRoot, ownerKey }, {
-                taskKey,
-                type: typeField,
-                body: description,
-                frontmatter: modelPlan.frontmatter,
-                writeScope: writelessRole && isShellRole(typeField) ? renderDefaultWriteScope(ownerKey, taskKey) : undefined,
-                // T-02/design §4: same claims-backed read budget as dispatch_worker.
-                readScope: cardGate.caps === null ? undefined : claimReadScope(ownerKey, cardGate.claims),
-                readFileCap: cardGate.caps?.fileCap,
-                readByteCap: cardGate.caps?.byteCap,
-                injectWriteSurface: writelessRole,
-                allowForeignWrite: allowForeignWriteArg,
-                card: { headerPath: cardGate.headerPath, sha256: cardGate.sha256, sections: cardGate.sections },
-                // T-08/T-04c: the decision this dispatch ADOPTED (D-041). `suggest` and
-                // unavailable advice carry no decision, so the bytes stay pre-T-08.
-                decision: modelPlan.triage?.decision,
-                // T-04d: record which dp1 state shape the child actually received.
-                decisionTrace: modelPlan.triage?.stateTrace,
-            });
-            const taskMdPath = written.path;
+            let published = false;
+            const publish = () => {
+                writeDispatchTaskMd({ agenticdocRoot, ownerKey }, {
+                    taskKey,
+                    type: typeField,
+                    body: description,
+                    frontmatter: modelPlan.frontmatter,
+                    writeScope: writelessRole && isShellRole(typeField) ? renderDefaultWriteScope(ownerKey, taskKey) : undefined,
+                    // T-02/design §4: same claims-backed read budget as dispatch_worker.
+                    readScope: cardGate.caps === null ? undefined : claimReadScope(ownerKey, cardGate.claims),
+                    readFileCap: cardGate.caps?.fileCap,
+                    readByteCap: cardGate.caps?.byteCap,
+                    injectWriteSurface: writelessRole,
+                    allowForeignWrite: allowForeignWriteArg,
+                    card: { headerPath: cardGate.headerPath, sha256: cardGate.sha256, sections: cardGate.sections },
+                    // T-08/T-04c: the decision this dispatch ADOPTED (D-041). `suggest` and
+                    // unavailable advice carry no decision, so the bytes stay pre-T-08.
+                    decision: modelPlan.triage?.decision,
+                    // T-04d: record which dp1 state shape the child actually received.
+                    decisionTrace: modelPlan.triage?.stateTrace,
+                });
+                published = true;
+            };
+            const taskMdPath = path.join(taskDir, "task.md");
             // Dispatch directly to _workers.parallel
-            const outcome = await dispatchTask({ taskKey, status: "pending", cli, provider, model, taskPath: taskMdPath }, workerStore, { modelRegistry: ctx.modelRegistry });
+            const outcome = await dispatchTask({
+                taskKey,
+                status: "pending",
+                cli,
+                provider,
+                model: modelPlan.strictModel ?? modelPlan.resolvedModel ?? model,
+                taskPath: taskMdPath,
+            }, workerStore, { modelRegistry: ctx.modelRegistry, publishCard: publish, card: cardGate });
             if (!outcome.ok) {
-                cleanupRefusedTaskDir(taskMdPath);
+                if (published)
+                    cleanupRefusedTaskDir(taskMdPath);
                 const dp1Feedback = formatDp1ConsumerReceipt(await writeDp1DispatchFeedback({
                     projectDir,
                     triage: modelPlan.triage,
@@ -3305,6 +3729,7 @@ lifecycleRun) {
             }));
             ctx.ui.notify(appendTriageReceipt(`Dispatched ${cli} worker (${taskKey}) under key '${ownerKey}' [type: ${typeField}, role: ${roleForTaskType(typeField)}, ${modelPlan.echo}].`, modelPlan.triage) +
                 claimsReceiptLine(cardGate) +
+                readPathsReceiptLine(cardGate, typeField) +
                 (dp1Feedback === "" ? "" : `\n${dp1Feedback}`), "info");
         },
     });
@@ -3513,6 +3938,65 @@ export async function runMwTargetCommand(ctx, projectDir, argsText, runner = tar
     }
     ctx.ui.notify("Usage: /mw target show | set --game <dir> [--engine <dir>] [--vcs git|p4|none] [--uproject <file>] | clear | on | off", "warning");
 }
+/** /mw ue-deploy — closed argv forwarding; only execute needs explicit consent. */
+export async function runMwUeDeployCommand(ctx, projectDir, argsText, runner = ueDeployMw) {
+    const usage = "Usage: /mw ue-deploy diff|plan|history|execute [--cl <CL>] [--toolchain <name>] [--plan <id>] [--reconcile-from <history-id>] [--limit <N>] [--json] — execute requires --plan <id>";
+    const args = splitCommandLine(argsText);
+    const action = args[0] ?? "";
+    if (!["diff", "plan", "history", "execute"].includes(action)) {
+        ctx.ui.notify(usage, "warning");
+        return;
+    }
+    let plan;
+    for (let i = 1; i < args.length; i++) {
+        const flag = args[i] ?? "";
+        if (flag === "--json")
+            continue;
+        if (!["--cl", "--toolchain", "--plan", "--reconcile-from", "--limit"].includes(flag)) {
+            ctx.ui.notify(`${usage}\nUnexpected argument: ${flag}`, "warning");
+            return;
+        }
+        const value = args[i + 1];
+        if (value === undefined || value.trim() === "" || value.startsWith("--")) {
+            ctx.ui.notify(`${usage}\n${flag} needs a non-empty value`, "warning");
+            return;
+        }
+        if (flag === "--plan")
+            plan = value;
+        i++;
+    }
+    if (action === "execute") {
+        if (plan === undefined) {
+            ctx.ui.notify(usage, "warning");
+            return;
+        }
+        if (!ctx.hasUI) {
+            ctx.ui.notify("mw ue-deploy execute: 需要交互 UI 明确确认；当前无 UI，未执行部署", "warning");
+            return;
+        }
+        let confirmed;
+        try {
+            confirmed = await ctx.ui.confirm("/mw ue-deploy execute", `确认执行部署？\nControl root: ${projectDir}\nPlan id: ${plan}\n会部署到游戏根、验证、加入 CL、不提交；需要你本人明确确认。`, { timeout: 60_000 });
+        }
+        catch (error) {
+            ctx.ui.notify(`mw ue-deploy execute: 确认对话框异常: ${error instanceof Error ? error.message : String(error)}；未执行部署`, "error");
+            return;
+        }
+        if (confirmed !== true) {
+            ctx.ui.notify("mw ue-deploy execute: 未获得明确确认（取消/超时/未返回 true），未执行部署", "warning");
+            return;
+        }
+    }
+    let result;
+    try {
+        result = runner(projectDir, args);
+    }
+    catch (error) {
+        ctx.ui.notify(`mw ue-deploy ${action} failed: ${error instanceof Error ? error.message : String(error)}`, "error");
+        return;
+    }
+    ctx.ui.notify(result.ok ? result.output : `mw ue-deploy ${action} failed (non-zero exit or CLI error): ${result.error}`, result.ok ? "info" : "error");
+}
 /** Parse the flag tail of `/mw partition set`. null when --parent is missing
  * or a known flag has no value (unknown flags are ignored — mw.py validates). */
 export function parsePartitionSetFlags(parts) {
@@ -3619,6 +4103,16 @@ export async function runMwModelCommand(ctx, projectDir, argsText, runner = mode
         ctx.ui.notify(r.ok ? r.output || "mw model clear: ok" : `mw model clear failed: ${r.error}`, r.ok ? "info" : "error");
         return;
     }
+    if (action === "strict") {
+        const mode = parts[1];
+        if ((mode !== "on" && mode !== "off") || parts.length !== 2) {
+            ctx.ui.notify("Usage: /mw model strict <on|off>", "warning");
+            return;
+        }
+        const r = runner(projectDir, [action, mode]);
+        ctx.ui.notify(r.ok ? r.output || `mw model strict: ${mode}` : `mw model strict failed: ${r.error}`, r.ok ? "info" : "error");
+        return;
+    }
     if (action === "set-fallback" || action === "clear-fallback") {
         const taskType = parts[1];
         const expectsChain = action === "set-fallback";
@@ -3635,11 +4129,23 @@ export async function runMwModelCommand(ctx, projectDir, argsText, runner = mode
         ctx.ui.notify(r.ok ? r.output || `mw model ${action}: ok` : `mw model ${action} failed: ${r.error}`, r.ok ? "info" : "error");
         return;
     }
-    ctx.ui.notify("Usage: /mw model show | set <role> <prefix/model> | clear <role|all> | set-fallback <task-type> <chain> | clear-fallback <task-type>", "warning");
+    ctx.ui.notify("Usage: /mw model show | set <role> <prefix/model> | clear <role|all> | strict <on|off> | set-fallback <task-type> <chain> | clear-fallback <task-type>", "warning");
 }
 /** /mw command description (exported so the registration test can assert the
  * RAG branch stays documented — VC-311). */
-export const MW_COMMAND_DESCRIPTION = "Control mw: context / concurrency / proxy / build / init / start / stop / restart / status / doctor / update / target / partition / model / thinking / decide / rag / stats / run-detached / ack";
+export const MW_COMMAND_DESCRIPTION = "Control mw: context / concurrency / proxy / build / init / start / stop / restart / status / version / runtime / doctor / update / target / ue-deploy / partition / ue-continue-develop-frame install / model / thinking / plan / decide / rag / stats / pm-state compact / run-detached / ack / trim [task] / replan [task] / issue (report|retry|status|update|reply|bind), dev inbox [id]";
+const loadedExtension = (() => {
+    try {
+        const file = fileURLToPath(import.meta.url);
+        return {
+            path: file,
+            sha256: hashPmState("sha256").update(fs.readFileSync(file)).digest("hex"),
+        };
+    }
+    catch {
+        return null;
+    }
+})();
 /** Lines of `mw rag` output shown before truncation (D-307): the notify channel
  * is narrow, and `rag list` / `rag audit` outputs can be long. */
 export const RAG_OUTPUT_MAX_LINES = 30;
@@ -3804,9 +4310,31 @@ export const DECIDE_CONCLUSIONS = ["finalize", "continue", "user-confirm"];
  * `sign` takes no conclusion: the decision model produces it during the write,
  * so no caller-supplied positional remains to validate. The second line
  * documents the read-only forwards (T12a): they need no key and therefore split
- * off before the watched-key requirement. */
+ * off before the watched-key requirement. The five control faces (on/off/probe
+ * and dp on/off) are project-level too: no watched key, closed argv, and they
+ * require a TUI window (mode=tui) with an interactive UI. The four new writes
+ * (on/off, dp on/off) additionally await `ctx.ui.confirm === true`; a P0 OPEN
+ * needs a second, independent risk confirmation showing registry
+ * p0_consequences, and only then appends `--i-understand-p0` inside the window.
+ * `probe --json` is a read-only diagnostic (may send one paid request) and is
+ * never a business decision or QG verdict. Legacy show/sign keep their headless
+ * behavior and need no UI confirmation. */
 export const DECIDE_USAGE = "Usage: /mw decide show | sign [--allow-empty] [--key <key>]\n" +
-    "       /mw decide dp list | dp show <id> | dp export | monitor   (read-only, no key needed)";
+    "       /mw decide dp list | dp show <id> | dp export | monitor   (read-only, no key needed)\n" +
+    "       /mw decide on | off | probe | dp on <id> | dp off <id>   (project-level, no key needed)\n" +
+    "       (the four new writes on/off & dp on/off need a TUI window + an interactive UI confirmation; P0 on needs two confirms and shows registry p0_consequences, then adds the flag internally; probe may issue one paid request, is diagnostic only and never a QG verdict)";
+/** Registry tiers the Python `dp show <id> --json` payload may report. The
+ * window never hardcodes a dp id or its tier: the registry pre-check is the
+ * single authority for the P0 confirmation flag. */
+export const DECIDE_DP_TIERS = ["P0", "P1", "P2"];
+/** One dp id is one safe argv token: the registry's naming shape (letters,
+ * digits, `.`, `_`, `-`), no leading dash, whitespace, quotes, semicolons or
+ * other shell characters. `decideMw` spawns an argv array (never a shell), so
+ * this is also the injection boundary for the two dp control faces. */
+const DECIDE_DP_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/;
+export function isSafeDecideDpId(id) {
+    return DECIDE_DP_ID_RE.test(id);
+}
 /** Notify label of a read-only forward. */
 const DECIDE_FORWARD_LABELS = {
     "dp-list": "dp list",
@@ -3821,7 +4349,9 @@ const DECIDE_FORWARD_LABELS = {
  * returned vector verbatim, so `--write`, `--json`, `--live`, `--rows`, output
  * paths and monitor status/stop arguments are structurally unrepresentable —
  * a crafted tail can never reach Python (design §5.1: only dp list/show/export
- * and bare monitor are allowed in the window).
+ * and bare monitor are allowed in the window). The new control faces
+ * (on/off/probe, dp on/off) are deliberately NOT read-only forwards: they are
+ * handled earlier by their own fixed argv + confirmation path.
  */
 export function decideForwardArgs(parsed) {
     switch (parsed.action) {
@@ -3858,6 +4388,18 @@ export function parseDecideArgs(argsText) {
         }
         return { action: "show" };
     }
+    // The three project-level transport/diagnostic faces are a closed set: no
+    // flags, no output paths, no --project and no free-form tail can reach the
+    // CLI. on/off are writes (confirmed below); probe is read-only.
+    if (sub === "on" || sub === "off" || sub === "probe") {
+        if (parts.length > 1) {
+            return {
+                action: "usage",
+                error: `${DECIDE_USAGE} — \`${sub}\` takes no arguments (window face: flags, paths and --project are refused)`,
+            };
+        }
+        return { action: sub };
+    }
     // Read-only faces (T12a) split off BEFORE the `sign` guard and before the
     // watched-key requirement: `dp list`/`dp export` are project-level views and
     // `dp show <id>` takes its id explicitly, so a key-less window can still list
@@ -3887,10 +4429,29 @@ export function parseDecideArgs(argsText) {
             }
             return { action: "dp-show", dp };
         }
-        const refused = dpSub === undefined ? "needs a sub" : `\`dp ${dpSub}\` is not a read-only window face`;
+        if (dpSub === "on" || dpSub === "off") {
+            const dp = parts[2];
+            if (dp === undefined || dp === "") {
+                return { action: "usage", error: `${DECIDE_USAGE} — \`dp ${dpSub}\` needs a dp id` };
+            }
+            if (!isSafeDecideDpId(dp)) {
+                return {
+                    action: "usage",
+                    error: `${DECIDE_USAGE} — \`dp ${dpSub}\` needs a safe single-token dp id (letters/digits/.-_ only; flags and shell characters are refused)`,
+                };
+            }
+            if (parts.length > 3) {
+                return {
+                    action: "usage",
+                    error: `${DECIDE_USAGE} — \`dp ${dpSub}\` takes exactly one dp id (no flags; --i-understand-p0 is generated only inside the window after confirmation)`,
+                };
+            }
+            return dpSub === "on" ? { action: "dp-on", dp } : { action: "dp-off", dp };
+        }
+        const refused = dpSub === undefined ? "needs a sub" : `\`dp ${dpSub}\` is not a supported window face`;
         return {
             action: "usage",
-            error: `${DECIDE_USAGE} — ${refused} (window: dp list | dp show <id> | dp export; write/act faces are CLI-only)`,
+            error: `${DECIDE_USAGE} — ${refused} (read-only window: dp list | dp show <id> | dp export; writes: dp on|off <id>; other write/act faces are CLI-only)`,
         };
     }
     if (sub === "monitor") {
@@ -4063,6 +4624,209 @@ async function forwardDecideReadOnly(ctx, projectDir, forward, runner) {
     }
     return reportDecide(ctx, result.output || `mw decide ${label}: ok`, "info");
 }
+async function confirmDecideWrite(ctx, title, message) {
+    if (!ctx.hasUI) {
+        return { confirmed: false, level: "warning", reason: "需要交互 UI 的人工确认；当前无 UI，未执行任何写入" };
+    }
+    let answer;
+    try {
+        answer = await ctx.ui.confirm(title, message);
+    }
+    catch (err) {
+        return {
+            confirmed: false,
+            level: "error",
+            reason: `确认对话框异常: ${err instanceof Error ? err.message : String(err)}；未执行任何写入`,
+        };
+    }
+    if (answer !== true) {
+        return { confirmed: false, level: "warning", reason: "未获得明确确认（取消/超时/未返回 true），未执行任何写入" };
+    }
+    return { confirmed: true };
+}
+/** One fixed decide argv through the injectable runner. A thrown runner is
+ * reported like a failed spawn; `MwCliResult.error` already merges Python's
+ * stdout+stderr, so audit/config warnings are never swallowed. */
+function runDecideCli(runner, projectDir, args, label) {
+    try {
+        return runner(projectDir, args);
+    }
+    catch (err) {
+        return { ok: false, error: `${label} 执行异常: ${err instanceof Error ? err.message : String(err)}` };
+    }
+}
+export function parseDecideProbeOutput(output) {
+    const lines = output.replace(/\r\n/g, "\n").split("\n");
+    const start = lines.findIndex((line) => line.trim().startsWith("["));
+    if (start === -1)
+        return { ok: false, rows: 0, reason: "probe --json 输出为空或不是 JSON 数组", diagnostics: [] };
+    let parsed;
+    try {
+        parsed = JSON.parse(lines.slice(start).join("\n").trim());
+    }
+    catch {
+        return { ok: false, rows: 0, reason: "probe --json 输出不是可解析的 JSON 数组", diagnostics: [] };
+    }
+    if (!Array.isArray(parsed) || parsed.length === 0) {
+        return { ok: false, rows: 0, reason: "probe --json 结果为空数组或不是数组", diagnostics: [] };
+    }
+    const bad = [];
+    const diagnostics = [];
+    parsed.forEach((row, index) => {
+        diagnostics.push(JSON.stringify(row));
+        if (row === null || typeof row !== "object" || Array.isArray(row)) {
+            bad.push(`#${index + 1} 不是诊断对象`);
+            return;
+        }
+        const record = row;
+        const status = record.status;
+        if (record.verdict !== "ok" || typeof status !== "number" || status < 200 || status >= 300) {
+            bad.push(`#${index + 1} verdict=${String(record.verdict)} status=${String(status)}`);
+        }
+    });
+    return {
+        ok: bad.length === 0,
+        rows: parsed.length,
+        reason: bad.length === 0 ? "all diagnostics ok" : `诊断行未全部通过: ${bad.join("; ")}`,
+        diagnostics,
+    };
+}
+/** Strict top-level object read for the registry pre-check. Unlike the tolerant
+ * `parseDecidePreview` (which slices an inner `{...}` out of an array or a
+ * banner), this parses the entire trimmed output and accepts only a single
+ * non-null, non-array object, so a wrapped/garbage/duplicate/multi-object
+ * payload can never yield an authority-writable object (fail closed). */
+function parseStrictDecideObject(output) {
+    const text = output.trim();
+    if (!text.startsWith("{"))
+        return null;
+    let parsed;
+    try {
+        parsed = JSON.parse(text);
+    }
+    catch {
+        return null;
+    }
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed))
+        return null;
+    return parsed;
+}
+export function parseDecideDpMetadata(output, dp) {
+    const payload = parseStrictDecideObject(output);
+    if (payload === null)
+        return { ok: false, reason: "dp show --json 输出不是单个顶层 JSON 对象" };
+    if (payload.id !== dp) {
+        return { ok: false, reason: `registry id 不匹配（请求 ${dp}，返回 ${String(payload.id)}）` };
+    }
+    const tier = payload.tier;
+    if (tier !== "P0" && tier !== "P1" && tier !== "P2") {
+        return { ok: false, reason: `registry tier 无效: ${String(tier)}` };
+    }
+    const consequences = payload.p0_consequences;
+    if (consequences !== null && consequences !== undefined && typeof consequences !== "string") {
+        return { ok: false, reason: "registry p0_consequences 类型无效" };
+    }
+    return {
+        ok: true,
+        metadata: { id: dp, tier, p0_consequences: typeof consequences === "string" ? consequences : "" },
+    };
+}
+/** `/mw decide on|off` — one fixed `set --json enabled=<bool>` write, only
+ * after an explicit human confirmation. The CLI's own text (including any
+ * warning) is echoed verbatim; a nonzero exit or a thrown runner is an error. */
+async function runDecideTransportControl(ctx, projectDir, action, runner) {
+    const enabled = action === "on";
+    const label = `mw decide ${action}`;
+    const confirmation = await confirmDecideWrite(ctx, `/mw decide ${action}`, `确认${enabled ? "开启" : "关闭"} decision 传输总开关？只写 .mw/decide.json 的 enabled 字段，不改任何决策点授权、guard 或环境；需要你本人明确确认。`);
+    if (!confirmation.confirmed)
+        return reportDecide(ctx, `${label}: ${confirmation.reason}`, confirmation.level);
+    const result = runDecideCli(runner, projectDir, ["set", "--json", `enabled=${enabled}`], label);
+    if (!result.ok)
+        return reportDecide(ctx, `${label} 写入失败: ${result.error}`, "error");
+    return reportDecide(ctx, `${label} (set enabled=${enabled}) CLI 原文（含配置/审计 warning）:\n${result.output || "(CLI 无输出)"}\n(仅传输开关写入；不是业务裁决或 QG verdict)`, "info");
+}
+/** `/mw decide probe` — one fixed read-only `probe --json`. No confirmation,
+ * no write, no QG claim: exit 0 with a failed/empty/malformed matrix is never
+ * presented as an available model. */
+async function runDecideProbe(ctx, projectDir, runner) {
+    const result = runDecideCli(runner, projectDir, ["probe", "--json"], "mw decide probe");
+    if (!result.ok)
+        return reportDecide(ctx, `mw decide probe 失败: ${result.error}`, "error");
+    const verdict = parseDecideProbeOutput(result.output);
+    const body = [
+        "mw decide probe (probe --json): 只读诊断，可能发起一次付费请求；不是业务裁决或 QG verdict；不写配置/授权/签收。",
+        ...verdict.diagnostics.map((row, index) => `  [${index + 1}] ${row}`),
+        `CLI 原文:\n${result.output || "(空输出)"}`,
+    ].join("\n");
+    if (!verdict.ok) {
+        return reportDecide(ctx, `mw decide probe: 模型可用性未确认（${verdict.reason}）\n${body}`, verdict.rows === 0 ? "error" : "warning");
+    }
+    return reportDecide(ctx, `mw decide probe: ${verdict.rows} 条诊断均 verdict=ok 且 HTTP 2xx（仅本次探测，不代表业务裁决/QG）\n${body}`, "info");
+}
+/** `/mw decide dp on|off <id>` — fixed read-only registry pre-check, then one
+ * explicit human confirmation, then one fixed write argv. A P0 OPEN additionally
+ * needs a non-empty registry p0_consequences and a SECOND, independent risk
+ * confirmation; `--i-understand-p0` is generated here (never by the caller)
+ * only after BOTH confirms returned exactly `true` (spec §5 / design §2). */
+async function runDecideDpControl(ctx, projectDir, parsed, runner) {
+    const enabled = parsed.action === "dp-on";
+    const label = `mw decide dp ${enabled ? "on" : "off"}`;
+    if (!ctx.hasUI) {
+        return reportDecide(ctx, `${label} ${parsed.dp}: 需要交互 UI 的人工确认；当前无 UI，未预检也未写入`, "warning");
+    }
+    const shown = runDecideCli(runner, projectDir, ["dp", "show", parsed.dp, "--json"], `${label} 预检`);
+    if (!shown.ok)
+        return reportDecide(ctx, `${label} ${parsed.dp} 预检失败: ${shown.error}`, "error");
+    const metadata = parseDecideDpMetadata(shown.output, parsed.dp);
+    if (!metadata.ok) {
+        return reportDecide(ctx, `${label} ${parsed.dp} 拒绝写入（registry 元数据无效: ${metadata.reason}）`, "error");
+    }
+    const p0Open = enabled && metadata.metadata.tier === "P0";
+    const consequences = metadata.metadata.p0_consequences;
+    // A P0 open with missing/null/blank consequences must fail closed: never show
+    // a placeholder consequence and then authorize the write. P1/P2 (null is
+    // fine) and a P0 off (safe de-powering) are deliberately not affected.
+    if (p0Open && consequences.trim() === "") {
+        return reportDecide(ctx, `${label} ${parsed.dp} 拒绝写入（P0 开启但 registry p0_consequences 缺失/空白，无法进行风险确认）`, "error");
+    }
+    // First confirmation (shared by every dp face): the id and the on/off state.
+    const first = await confirmDecideWrite(ctx, `/mw decide dp ${enabled ? "on" : "off"} <id>`, `确认${enabled ? "开启" : "关闭"}决策点 ${parsed.dp} (${metadata.metadata.tier})？只修改该点授权，不改传输开关/环境；需要你本人明确确认。`);
+    if (!first.confirmed)
+        return reportDecide(ctx, `${label} ${parsed.dp}: ${first.reason}`, first.level);
+    // P0 open: a second, independent high-risk confirmation showing the registry
+    // consequences. A cancelled first confirm returns above, so this dialog is
+    // never shown in that case; the flag is appended only after both are `true`.
+    if (p0Open) {
+        const risk = await confirmDecideWrite(ctx, `/mw decide dp on <id> — P0 风险二次确认`, `确认开启 P0 决策点 ${parsed.dp}？高风险 — registry p0_consequences: ${consequences}\n这是独立的第二次风险确认；确认后窗口内部附加 --i-understand-p0；只修改该点授权，不改传输开关/环境。`);
+        if (!risk.confirmed)
+            return reportDecide(ctx, `${label} ${parsed.dp}: ${risk.reason}`, risk.level);
+    }
+    const argv = enabled ? ["dp", "on", parsed.dp] : ["dp", "off", parsed.dp];
+    if (p0Open)
+        argv.push("--i-understand-p0");
+    const written = runDecideCli(runner, projectDir, argv, label);
+    if (!written.ok)
+        return reportDecide(ctx, `${label} ${parsed.dp} 写入失败: ${written.error}`, "error");
+    return reportDecide(ctx, `${label} ${parsed.dp} CLI 原文（含审计 warning）:\n${written.output || "(CLI 无输出)"}\n(Python 侧原子写入与变更审计；窗口未改 guard/配置/环境；非 QG verdict)`, "info");
+}
+/** The five new control faces are human-window only. `ctx.hasUI` is true in RPC
+ * mode too, so `ctx.mode === "tui"` is the actual human-window proof: an
+ * RPC/print/json or mode-less entry (even with hasUI and a confirm that could
+ * return true) and a no-UI entry are refused BEFORE any runner call (including
+ * the read-only dp pre-check). Legacy show/sign and the read-only forwards are
+ * deliberately NOT gated so their headless behavior is unchanged (RQ2). */
+function decideControlEntry(ctx) {
+    if (ctx.mode !== "tui") {
+        return {
+            ok: false,
+            reason: `需要 pi 交互窗口 (mode=tui)；当前入口 mode=${String(ctx.mode)} 不是可信的人类窗口，已拒绝且未执行任何调用`,
+        };
+    }
+    if (!ctx.hasUI) {
+        return { ok: false, reason: "需要交互 UI 的人工确认；当前无 UI，已拒绝且未执行任何写入/诊断" };
+    }
+    return { ok: true };
+}
 /**
  * `/mw decide show|sign` — the window face of the decision-model sign-off
  * (mw-signoff-decide-only: the decision model signs, nothing else does).
@@ -4085,6 +4849,11 @@ async function forwardDecideReadOnly(ctx, projectDir, forward, runner) {
  * the control root. The runner is injectable so every branch is provable
  * without a spawn.
  *
+ * The five control faces (on/off/probe, dp on/off) are handled BEFORE these
+ * read-only forwards and BEFORE the watched-key guard: they are project-level,
+ * use fixed argv only, and require a TUI window + interactive UI before any
+ * spawn; the four writes additionally await `ui.confirm(true)`.
+ *
  * Every result is also returned as text: `ctx.ui.notify` is a no-op without a
  * UI (headless / `-p` / worker), so the `/mw` handler puts the return value into
  * the transcript instead (AC-007 — no silent loss).
@@ -4093,13 +4862,39 @@ export async function runMwDecideCommand(ctx, projectDir, argsText, deps = {}) {
     const parsed = parseDecideArgs(argsText);
     if (parsed.action === "usage")
         return reportDecide(ctx, parsed.error, "warning");
+    // The five new control faces require a TUI window + interactive UI before ANY
+    // runner call (registry pre-check included). An untrusted/mode-less/no-UI
+    // entry gets a clear refusal and zero runner calls. Legacy show/sign and the
+    // read-only forwards keep their headless behavior (RQ2 / design §2).
+    if (parsed.action === "on" ||
+        parsed.action === "off" ||
+        parsed.action === "probe" ||
+        parsed.action === "dp-on" ||
+        parsed.action === "dp-off") {
+        const entry = decideControlEntry(ctx);
+        if (!entry.ok)
+            return reportDecide(ctx, `mw decide 控制命令拒绝: ${entry.reason}`, "warning");
+    }
+    // Project-level controls resolve BEFORE the read-only forwards and the
+    // watched-key requirement: no key, no dialog for probe, and one explicit
+    // human confirmation for every write (design §2). The runner is shared so
+    // every branch is provable with the same counting stub.
+    const runner = deps.runner ?? decideMw;
+    if (parsed.action === "probe")
+        return await runDecideProbe(ctx, projectDir, runner);
+    if (parsed.action === "on" || parsed.action === "off") {
+        return await runDecideTransportControl(ctx, projectDir, parsed.action, runner);
+    }
+    if (parsed.action === "dp-on" || parsed.action === "dp-off") {
+        return await runDecideDpControl(ctx, projectDir, parsed, runner);
+    }
     // Read-only faces first (T12a/AC-001): `dp list|show|export` and `monitor`
     // need neither an interactive dialog nor a watched key, so they are resolved
     // before the key guard. `decideForwardArgs` returns the exact Python argv — no
     // caller-supplied flag survives (AC-017).
     const forward = decideForwardArgs(parsed);
     if (forward !== null) {
-        return await forwardDecideReadOnly(ctx, projectDir, forward, deps.runner ?? decideMw);
+        return await forwardDecideReadOnly(ctx, projectDir, forward, runner);
     }
     // Exhaustiveness guard, not a live branch: every parsed action other than
     // `show`/`sign` has a forward argv, so this only keeps the compiler's
@@ -4112,7 +4907,6 @@ export async function runMwDecideCommand(ctx, projectDir, argsText, deps = {}) {
     if (!key) {
         return reportDecide(ctx, `${DECIDE_USAGE} — 无法确定 key，请给 --key <key>（或先 /worker watch <key>）`, "warning");
     }
-    const runner = deps.runner ?? decideMw;
     let preview;
     try {
         preview = runner(projectDir, decidePreviewArgs(key, parsed.action === "sign" ? parsed.allowEmpty : false));
@@ -4158,12 +4952,394 @@ export async function runMwDecideCommand(ctx, projectDir, argsText, deps = {}) {
         lines.push(`conclusion: ${outcome.conclusion}`);
     return reportDecide(ctx, lines.join("\n"), "info");
 }
-export function registerMwCommands(pi, projectDir, workerStore, ackStore, watch, agenticdocRoot) {
+// ─── T-05 /mw issue wiring (key mw-issue-feedback) ───────────────────────────
+// The ONLY pi-window write entry for product feedback. It is registered from
+// registerMwCommands(), which index.ts calls ONLY on the PM activation path
+// (PI_WORKER_TASK unset); workerModeActivate never reaches it. This block only
+// supplies REAL window facts (no default true, no model-provided identity, no
+// roots from command args), a real ctx.ui adapter whose present is a scrollable
+// FULL-text overlay, and the production store. The full redacted preview, exact
+// confirmation digest and cancel/exception zero-write contract stay untouched
+// in the frozen T-04 module (issue-command.ts).
+/** Visible text rows in the scrollable FULL preview overlay. */
+export const ISSUE_PREVIEW_VIEWPORT_LINES = 16;
+/** REAL provenance for the T-04 trusted-window gate: PM registration path
+ * (registerMwCommands), non-worker (PI_WORKER_TASK unset), mode=tui, hasUI.
+ * Nothing is read from command arguments or a model claim; no field defaults
+ * to true. RPC/print/json/unknown mode, no-UI and worker windows are refused. */
+export function issueWindowFacts(ctx, env = process.env) {
+    const refuse = (reason) => ({
+        role: "unknown",
+        trustedWindow: false,
+        writeAuthorized: false,
+        reason,
+    });
+    if (typeof env.PI_WORKER_TASK === "string" && env.PI_WORKER_TASK.trim() !== "") {
+        return refuse("worker 窗口（PI_WORKER_TASK）不得注册或调用 /mw issue 写入口");
+    }
+    if (ctx.mode !== "tui") {
+        return refuse(`需要 pi 交互窗口 (mode=tui)；当前入口 mode=${String(ctx.mode)}（RPC/print/未知）不是可信人类窗口`);
+    }
+    if (ctx.hasUI !== true) {
+        return refuse("需要交互 UI 完成真实确认与完整预览展示；当前窗口无 UI");
+    }
+    return { role: "pm", trustedWindow: true, writeAuthorized: true, reason: null };
+}
+/** devRoot/dev actor ONLY when the real canonical current-project root equals
+ * the VALIDATED dev root (explicit pointer + repo markers). An ordinary project
+ * that merely holds a pointer to the dev repo resolves mode=external -> null,
+ * so update AND the dev-only inbox read are refused. bind is a first-time
+ * explicit candidate from the dev repo's OWN window (the binder still validates
+ * caller==candidate + markers + a real confirmation); it never declares the
+ * current project authoritative. T-09B: `inbox` uses the SAME validated local
+ * root as `update`, but only for a pure read of the authority events directory;
+ * the store re-checks the dev identity independently. */
+export function issueDevRootForSub(sub, projectRoot, pointerFile) {
+    if (sub === "update" || sub === "inbox") {
+        const resolved = resolveIssueDevRoot({ projectRoot, pointerFile });
+        return resolved.ok && resolved.mode === "local" ? resolved.canonicalRoot : null;
+    }
+    if (sub === "bind")
+        return projectRoot;
+    return null;
+}
+/** Real ctx.ui adapter. confirm forwards the EXACT full preview (never a
+ * summary) and returns the real boolean; present is a scrollable full-text
+ * overlay, not a truncating notify. */
+function makeIssueUIAdapter(ctx) {
+    return {
+        hasUI: ctx.hasUI,
+        confirm: (title, message, opts) => ctx.ui.confirm(title, message, opts),
+        input: (title, placeholder, opts) => ctx.ui.input(title, placeholder, opts),
+        editor: (title, prefill) => ctx.ui.editor(title, prefill),
+        select: (title, options, opts) => ctx.ui.select(title, [...options], opts),
+        notify: (message, type) => ctx.ui.notify(message, type),
+        present: (title, text) => presentIssueFullText(ctx, title, text),
+    };
+}
+/** Scrollable FULL-text TUI surface. The exact, never-truncated preview is also
+ * the message of the single real confirm dialog; this overlay only makes
+ * multi-KB text navigable (up/down/page/home/end) with the configurable
+ * KeybindingsManager.matches() API (no hardcoded matchesKey). Rendering wraps
+ * with wrapTextWithAnsi so every line stays within width and no text is lost. */
+async function presentIssueFullText(ctx, title, text) {
+    // `done` can only RESOLVE ctx.ui.custom, never reject it. A live resize into
+    // a degenerate window therefore records the refusal at close time and this
+    // wrapper throws after the overlay closes: showFull -> confirmExact takes the
+    // existing exception/zero-write path instead of reaching the final confirm.
+    // A resize BACK to a usable height leaves this null, so Esc/CtrlC/Enter keep
+    // their continue-to-confirm semantics.
+    let closeRefusal = null;
+    await ctx.ui.custom((tui, _theme, keybindings, done) => {
+        const source = text.replace(/\r\n/g, "\n").split("\n");
+        const overlayMaxHeight = ISSUE_PREVIEW_VIEWPORT_LINES + 4;
+        // compositeOverlays() slices an overlay to min(maxHeight, terminal
+        // rows) FROM THE TOP. A component that always renders a fixed number
+        // of content rows therefore loses its footer and its tail on short or
+        // narrow windows. Size every frame to the EFFECTIVE viewport instead.
+        // The factory's real TUI exposes a live Terminal; offline fakes may
+        // not, in which case the overlay cap is the safe fallback.
+        const terminalShape = tui;
+        const dimension = (value, fallback) => typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback;
+        const termRows = () => dimension(terminalShape.terminal?.rows, overlayMaxHeight);
+        const overlayWidth = () => {
+            const cols = dimension(terminalShape.terminal?.columns, 80);
+            return Math.max(1, Math.min(Math.floor((cols * 92) / 100), cols));
+        };
+        let cachedWidth = 80;
+        let lines = [];
+        let scrollTop = 0;
+        const wrap = (w) => {
+            lines = [];
+            for (const line of source) {
+                if (line === "") {
+                    lines.push("");
+                    continue;
+                }
+                lines.push(...wrapTextWithAnsi(line, w));
+            }
+        };
+        wrap(cachedWidth);
+        const footer = "完整脱敏预览，未截断；确认对话框使用同一段完整原文。";
+        const pad = (n, digits) => String(Math.max(0, n)).padStart(digits, "0");
+        const headerText = (start, end, digits) => `[${title}] ${lines.length} 行 · 第 ${pad(start, digits)}-${pad(end, digits)} 行 · ↑↓/PgUp/PgDn/Home/End 滚动 · Esc/Enter 继续确认`;
+        /** Recompute on EVERY render/input: terminal rows, resolved overlay
+         * width and the REAL wrapped header/footer row counts all change on
+         * resize. Fixed-width numbers keep the header row count stable so the
+         * content budget never depends on scrollTop. */
+        const viewport = (w) => {
+            const width = Math.max(1, w);
+            if (width !== cachedWidth) {
+                wrap(width);
+                cachedWidth = width;
+            }
+            const digits = String(Math.max(1, lines.length)).length;
+            const headerRowCount = wrapTextWithAnsi(headerText(lines.length, lines.length, digits), width).length;
+            const footerLines = wrapTextWithAnsi(footer, width);
+            const effectiveRows = Math.max(1, Math.min(overlayMaxHeight, termRows()));
+            const contentRows = Math.max(0, effectiveRows - headerRowCount - footerLines.length);
+            return { width, digits, headerRowCount, footerLines, effectiveRows, contentRows };
+        };
+        const currentWidth = () => (cachedWidth > 0 ? cachedWidth : overlayWidth());
+        const clampTop = (contentRows) => {
+            scrollTop = Math.max(0, Math.min(scrollTop, Math.max(0, lines.length - contentRows)));
+        };
+        const move = (delta) => {
+            const v = viewport(currentWidth());
+            clampTop(v.contentRows);
+            scrollTop += delta;
+            clampTop(v.contentRows);
+            tui.requestRender();
+        };
+        // Explicit refusal for a terminal too short to show ANY content row.
+        // Throwing before the overlay is registered reuses the existing
+        // exception -> confirmed:false -> zero-write path; Esc/CtrlC on a
+        // usable preview still closes it and continues to the final confirm.
+        const initial = viewport(overlayWidth());
+        if (initial.contentRows < 1) {
+            throw new Error(`终端高度 ${termRows()} 行不足以完整展示脱敏预览（至少需要 ${initial.headerRowCount + initial.footerLines.length + 1} 行）；已拒绝本次预览/提交`);
+        }
+        return {
+            /** Exact FULL text handed to this overlay (no-truncation proof). */
+            fullText: text,
+            get lineCount() {
+                return lines.length;
+            },
+            render(width) {
+                const v = viewport(width);
+                clampTop(v.contentRows);
+                if (v.contentRows < 1) {
+                    // Live resize into a degenerate window: show an EXPLICIT
+                    // degraded frame, never a silently incomplete "full" one.
+                    return wrapTextWithAnsi(`[${title}] 终端高度不足，无法完整展示脱敏预览；请放大窗口后重试，本次预览不声称完整。`, v.width).slice(0, v.effectiveRows);
+                }
+                const end = Math.min(lines.length, scrollTop + v.contentRows);
+                const headerLines = wrapTextWithAnsi(headerText(scrollTop + 1, end, v.digits), v.width);
+                const overflow = Math.max(0, headerLines.length - v.headerRowCount);
+                const allowed = Math.max(0, v.contentRows - overflow);
+                const windowLines = lines.slice(scrollTop, scrollTop + allowed);
+                while (windowLines.length < allowed)
+                    windowLines.push("");
+                return [...headerLines, ...windowLines, ...v.footerLines];
+            },
+            invalidate() {
+                cachedWidth = 0;
+            },
+            handleInput(data) {
+                if (keybindings.matches(data, "tui.select.cancel") ||
+                    keybindings.matches(data, "tui.select.confirm") ||
+                    keybindings.matches(data, "app.interrupt")) {
+                    const closing = viewport(overlayWidth());
+                    if (closing.contentRows < 1) {
+                        closeRefusal = `终端高度 ${termRows()} 行不足以完整展示脱敏预览（至少需要 ${closing.headerRowCount + closing.footerLines.length + 1} 行）；已拒绝本次预览/提交`;
+                    }
+                    done(undefined);
+                    return;
+                }
+                const v = viewport(currentWidth());
+                if (keybindings.matches(data, "tui.select.up") || keybindings.matches(data, "tui.editor.cursorUp")) {
+                    move(-1);
+                }
+                else if (keybindings.matches(data, "tui.select.down") ||
+                    keybindings.matches(data, "tui.editor.cursorDown")) {
+                    move(1);
+                }
+                else if (keybindings.matches(data, "tui.select.pageUp") ||
+                    keybindings.matches(data, "tui.editor.pageUp")) {
+                    move(-v.contentRows);
+                }
+                else if (keybindings.matches(data, "tui.select.pageDown") ||
+                    keybindings.matches(data, "tui.editor.pageDown")) {
+                    move(v.contentRows);
+                }
+                else if (keybindings.matches(data, "tui.altScreen.top")) {
+                    move(-lines.length);
+                }
+                else if (keybindings.matches(data, "tui.altScreen.bottom")) {
+                    move(lines.length);
+                }
+            },
+        };
+    }, {
+        overlay: true,
+        overlayOptions: { width: "92%", maxHeight: ISSUE_PREVIEW_VIEWPORT_LINES + 4, anchor: "center" },
+    });
+    if (closeRefusal !== null)
+        throw new Error(closeRefusal);
+}
+/** /mw issue <args> pi-window entry. Returns the user-facing text so a headless
+ * caller can put it in the transcript (no silent loss). */
+export async function runMwIssueCommand(ctx, projectDir, argsText, deps = {}) {
+    const facts = issueWindowFacts(ctx);
+    if (facts.reason !== null) {
+        const text = `# /mw issue — 拒绝\n- ${facts.reason}\n- 未注册/未调用任何写入口；共享端新增记录数为 0。`;
+        ctx.ui.notify(text, "warning");
+        return text;
+    }
+    const projectRoot = fs.realpathSync(projectDir);
+    const pointerFile = issueDevRootPointerPath({ pointerFile: deps.pointerFile });
+    const sub = parseIssueCommandArgs(argsText).sub;
+    const host = {
+        projectRoot,
+        projectLabel: path.basename(projectRoot),
+        by: `pm:${windowClaimId()}`,
+        role: facts.role,
+        trustedWindow: facts.trustedWindow,
+        writeAuthorized: facts.writeAuthorized,
+        devRoot: issueDevRootForSub(sub, projectRoot, deps.pointerFile),
+        pointerFile,
+        knownSecrets: [], // caller supplies NO transient secrets; no auth/env scan
+        localEvidence: null, // explicit unknown: never fabricate install/serve/bundle
+        observedEnvironment: null, // explicit unknown: never fabricate version/bundle/serve readings
+        now: deps.now ?? (() => new Date().toISOString()),
+    };
+    const ui = makeIssueUIAdapter(ctx);
+    const store = deps.store ?? createIssueCommandStore(projectRoot);
+    const result = await handleIssueCommand(argsText, { host, ui, store });
+    return result.text;
+}
+function registerOwnedPmStateCompaction(pi, projectDir, agenticdocRoot, indexStore, watch) {
+    const toolName = "submit_pm_state_summary";
+    let pending;
+    let sequence = 0;
+    pi.registerTool({
+        name: toolName,
+        label: "Apply PM state compaction",
+        description: "Submit the Markdown summary for a pending user-initiated /mw pm-state compact request.",
+        parameters: Type.Object({ request: Type.String(), summary: Type.String() }),
+        execute: async (_id, params, signal) => {
+            if (!pending || params.request !== pending.id || signal?.aborted) {
+                throw new Error("No matching PM state compaction request");
+            }
+            const { key, claim, sha } = pending;
+            const result = pmStateMw(projectDir, ["compact", "--key", key, "--summary", "-", "--apply", sha, "--window-claim-id", claim], params.summary);
+            if (!result.ok)
+                throw new Error(result.error);
+            pending = undefined;
+            return { content: [{ type: "text", text: result.output }], details: undefined };
+        },
+    });
+    pi.on("agent_end", (_event, ctx) => {
+        if (pending)
+            ctx.ui.notify("PM 状态压缩未完成。可在窗口空闲后重新运行命令。", "warning");
+        pending = undefined;
+    });
+    return (ctx) => {
+        if (!ctx.isIdle() || pending) {
+            ctx.ui.notify("请在当前 pi PM 窗口空闲时运行压缩。", "warning");
+            return;
+        }
+        try {
+            const claim = windowClaimId();
+            const rows = indexStore.readAuthorityRows();
+            const own = rows.filter((row) => row.status === "active" && row.claimId === claim);
+            const watchedKey = watch.key?.trim();
+            const chosen = watchedKey
+                ? own.find((row) => normalizeKey(row.key) === normalizeKey(watchedKey))
+                : own.length === 1
+                    ? own[0]
+                    : undefined;
+            if (!chosen ||
+                keyNameRefusal(chosen.key) ||
+                !PHASE_ORDER.some((phase) => phase === chosen.phase.toUpperCase()) ||
+                rows.filter((row) => normalizeKey(row.key) === normalizeKey(chosen.key)).length !== 1) {
+                ctx.ui.notify("请先在当前窗口选中并认领一个完整 SDD key。", "warning");
+                return;
+            }
+            const state = path.join(agenticdocRoot, chosen.key, "pm-state.md");
+            const sha = hashPmState("sha256").update(fs.readFileSync(state)).digest("hex");
+            const id = String(++sequence);
+            pending = { id, key: chosen.key, claim, sha };
+            const activeTools = pi.getActiveTools();
+            if (!activeTools.includes(toolName))
+                pi.setActiveTools([...activeTools, toolName]);
+            pi.sendUserMessage([
+                `压缩当前 key ${chosen.key} 的 PM 接续状态。源文件是 ${JSON.stringify(state)}。`,
+                "只读核对当前 Snapshot、在途任务、最新计划与必要证据。按需分段读原文件，历史全文由工具归档。",
+                "生成 UTF-8 Markdown，最多 8 KiB。依次用四个二级标题 Notes、Task Status、Decisions、Evidence Ledger，每节至少一条。",
+                "保留当前目标、阻塞、下一步、在途任务、有效决定和证据引用，区分自验、独立复核与待验证。正文不要加机器字段、PASS 标记或外层代码围栏。",
+                `生成后直接调用 ${toolName}，request 传 ${JSON.stringify(id)}，summary 传 Markdown 正文。`,
+                "由工具归档并替换原文。不要自行改文件、切换或释放认领。根据工具结果报告压缩大小和归档路径。",
+            ].join("\n"));
+        }
+        catch (error) {
+            pending = undefined;
+            ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+        }
+    };
+}
+/** `--module` value from split argv, for the UE-frame generation handoff. */
+function ueFrameModuleArg(args) {
+    const index = args.indexOf("--module");
+    if (index >= 0 && args[index + 1])
+        return args[index + 1];
+    const inline = args.find((arg) => arg.startsWith("--module="));
+    return inline?.slice("--module=".length) || undefined;
+}
+export function registerMwCommands(pi, projectDir, workerStore, ackStore, watch, agenticdocRoot, issueDeps, indexStore) {
+    const startPmStateCompaction = indexStore
+        ? registerOwnedPmStateCompaction(pi, projectDir, agenticdocRoot, indexStore, watch)
+        : undefined;
+    const startTrim = indexStore
+        ? registerTrim(pi, projectDir, agenticdocRoot, indexStore, () => watch.key, windowClaimId)
+        : undefined;
     pi.registerCommand("mw", {
         description: MW_COMMAND_DESCRIPTION,
         handler: async (_args, ctx) => {
             const trimmed = _args.trim();
             const sub = trimmed.split(/\s+/)[0] ?? "status";
+            if (sub === "version") {
+                const mwPy = findMwPy();
+                const bundled = mwPy && path.join(path.dirname(mwPy), "mw_version.py");
+                const script = bundled && fs.existsSync(bundled)
+                    ? bundled
+                    : path.join(os.homedir(), ".local", "share", "multi-workers", "bin", "mw_version.py");
+                const result = await pi.exec(PYTHON_EXE, [
+                    "-B",
+                    "-X",
+                    "utf8",
+                    script,
+                    `--project=${projectDir}`,
+                    `--pi-window=${process.pid}`,
+                    ...(process.argv[1] ? [`--pi-cli=${process.argv[1]}`] : []),
+                    ...(loadedExtension
+                        ? [`--pi-extension=${loadedExtension.path}`, `--pi-extension-hash=${loadedExtension.sha256}`]
+                        : []),
+                    ...(mwPy ? [`--pi-python=${mwPy}`] : []),
+                ], { cwd: projectDir, timeout: 10_000 });
+                ctx.ui.notify((result.code === 0 ? result.stdout : result.stderr).trim(), result.code === 0 ? "info" : "error");
+                return;
+            }
+            if (sub === "runtime") {
+                const python = findMwPy();
+                const capabilities = await probeDecisionCapabilities(python);
+                ctx.ui.notify(JSON.stringify({ pid: process.pid, loadedExtension, python, capabilities }, null, 2), "info");
+                return;
+            }
+            if (sub === "trim") {
+                if (!startTrim)
+                    ctx.ui.notify("当前窗口没有 MW PM 的 key 索引。", "warning");
+                else
+                    startTrim(trimmed.slice(sub.length).trim(), ctx);
+                return;
+            }
+            if (sub === "plan") {
+                runPlanModeCommand(ctx, agenticdocRoot, indexStore, windowClaimId(), trimmed.slice(sub.length).trim(), (key) => {
+                    if (indexStore && watch.key === key) {
+                        setWatchWidget(ctx, renderWatchLines(indexStore, workerStore, ackStore, agenticdocRoot, watch.key, watch.dispatchedTaskKeys));
+                    }
+                });
+                return;
+            }
+            if (sub === "replan") {
+                if (!watch.key) {
+                    ctx.ui.notify("请先选择当前 PM 认领的 key。", "warning");
+                    return;
+                }
+                const task = trimmed.slice(sub.length).trim();
+                pi.sendUserMessage(`对当前 key ${watch.key} 调用 replan_tasks inspect，检查${task ? `任务 ${task}` : "剩余计划"}。预览剩余验收项、阻塞和首批可派任务，按现有裁决流程推进。`);
+                return;
+            }
             if (sub === "context") {
                 await runContextCommand(pi, ctx, projectDir, trimmed.slice(sub.length).trim());
                 return;
@@ -4273,6 +5449,47 @@ export function registerMwCommands(pi, projectDir, workerStore, ackStore, watch,
                 await runMwTargetCommand(ctx, projectDir, trimmed.slice(sub.length).trim());
                 return;
             }
+            if (sub === "ue-deploy") {
+                await runMwUeDeployCommand(ctx, projectDir, trimmed.slice(sub.length).trim());
+                return;
+            }
+            if (sub === "ue-continue-develop-frame") {
+                // Thin wrapper: mw.py owns the dual/plugin/target/spec checks. Exit code 3 means
+                // "frame installed, module spec not generated yet" — that turn goes to the PM
+                // agent, which generates catalog.json and DESIGN.md from the real source and then
+                // verifies. The CLI never prints success for a draft install.
+                const args = splitCommandLine(trimmed.slice(sub.length).trim());
+                if (args[0] !== "install" && args[0] !== "verify") {
+                    ctx.ui.notify("用法：/mw ue-continue-develop-frame install|verify --module Plugins/<插件>", "warning");
+                    return;
+                }
+                const mwPy = findMwPy();
+                if (!mwPy) {
+                    ctx.ui.notify("找不到 mw.py，请检查 MW 安装。", "error");
+                    return;
+                }
+                const result = await pi.exec(PYTHON_EXE, ["-X", "utf8", "-B", mwPy, sub, ...args, `--project=${projectDir}`], { cwd: projectDir });
+                const output = `${result.stdout}${result.stderr}`.trim();
+                if (result.code === 0) {
+                    ctx.ui.notify(output, "info");
+                    return;
+                }
+                if (result.code === 3) {
+                    ctx.ui.notify(output, "info");
+                    const module = ueFrameModuleArg(args) ?? "Plugins/<插件>";
+                    deliverPmAlert(pi, [
+                        `[UE-FRAME] ${module} 的框架已安装，但模块规范尚未生成（mw 退出码 3）。请完成生成与验收：`,
+                        `1. 读取 ${module}/agent/GUIDE.md、agent/catalog.json、agent/module.json 与该插件真实源码；先运行 python agent/catalog.py --discover 获取真实符号与已注册 UE AutomationTest。`,
+                        "2. 在 agent/catalog.json 写入该插件的 terms（真实符号 + 中文解释）、testcases（已实现 UE 测试的目的/前置/动作/预期）、gates（always/conditional 影响面策略）；不得编造术语、用例或门禁。",
+                        "3. 按 agent/module.json 的 design_sections 补全 DESIGN.md（含 mermaid flow/state 图与 [T-...]、[N:qualified] 引用），完成后把 design_status 改为 ready。",
+                        "4. 依次运行 python agent/catalog.py --write、--check 与 agent/gates/package_gate.py。",
+                        `5. 运行 mw ue-continue-develop-frame verify --project ${projectDir} --module ${module}，汇报 terms/testcase/gates 数量与 agent/REVIEW.md 待审项；生成内容保持 proposed，不得自行批准，也不要改插件业务代码。`,
+                    ].join("\n"));
+                    return;
+                }
+                ctx.ui.notify(output || `UE 持续开发框架安装退出码：${result.code}`, "error");
+                return;
+            }
             if (sub === "partition") {
                 // Partition-workspace config (mw.py partition set/show/clear/on/off) —
                 // thin wrapper, Python stays the single source of parsing and validation.
@@ -4320,6 +5537,16 @@ export function registerMwCommands(pi, projectDir, workerStore, ackStore, watch,
                 await runMwStatsCommand(ctx, projectDir, trimmed.slice(sub.length).trim());
                 return;
             }
+            if (sub === "pm-state") {
+                const args = splitCommandLine(trimmed.slice(sub.length));
+                if (args.length === 1 && args[0] === "compact" && startPmStateCompaction) {
+                    startPmStateCompaction(ctx);
+                    return;
+                }
+                const result = pmStateMw(projectDir, args);
+                ctx.ui.notify(result.ok ? result.output : result.error, result.ok ? "info" : "error");
+                return;
+            }
             if (sub === "run-detached") {
                 // Background command dispatch (D-005/AC-008) — thin wrapper over
                 // shared/run-detached.ts; parsing stays here (usage-first), the
@@ -4353,7 +5580,17 @@ export function registerMwCommands(pi, projectDir, workerStore, ackStore, watch,
                 }
                 return;
             }
-            ctx.ui.notify("Usage: /mw build|init|start|stop|status|doctor [fix] | update [--apply] | target show|set|clear|on|off | partition show|set|clear|on|off | model show|set|clear|set-fallback|clear-fallback | thinking show|set <default|role> <level>|clear <default|role|all> | decide show|sign [--allow-empty] [--key <k>] | decide dp list|show <id>|export | decide monitor | rag <sub> | stats [--since <window>] [--key <k>] [--type <t>] [--model <m>] [--source worker|pm] [--json] | run-detached [--cwd <dir>] [--run-dir <dir>] [--timeout-min <n>] [--heartbeat-s <n>] -- <cmd...> | ack <task-key>|all", "warning");
+            if (sub === "issue") {
+                // T-05 (mw-issue-feedback): pi-window /mw issue entry. Registered
+                // only on the PM activation path; runMwIssueCommand derives every
+                // actor/trust/root fact from the real window (never from args or a
+                // model claim) and refuses worker/RPC/print/headless entries.
+                const text = await runMwIssueCommand(ctx, projectDir, trimmed.slice(sub.length).trim(), issueDeps);
+                if (!ctx.hasUI)
+                    displaySummary(pi, text);
+                return;
+            }
+            ctx.ui.notify("Usage: /mw version | build|init|start|stop|status|doctor [fix] | update [--apply] | target show|set|clear|on|off | ue-deploy diff|plan|history|execute [flags] (execute requires --plan <id> + confirmation) | partition show|set|clear|on|off | ue-continue-develop-frame install | model show|set|clear|set-fallback|clear-fallback | thinking show|set <default|role> <level>|clear <default|role|all> | decide show|sign [--allow-empty] [--key <k>] | decide dp list|show <id>|export | decide monitor | decide on|off|probe | decide dp on|off <id> | rag <sub> | stats [--since <window>] [--key <k>] [--type <t>] [--model <m>] [--source worker|pm] [--json] | pm-state compact --key <k> --summary <file> [--apply <sha256>] | run-detached [--cwd <dir>] [--run-dir <dir>] [--timeout-min <n>] [--heartbeat-s <n>] -- <cmd...> | ack <task-key>|all | issue report|retry|status|update|reply|bind | issue inbox [id] (dev-only read)", "warning");
         },
     });
 }

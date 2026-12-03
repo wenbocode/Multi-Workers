@@ -12,7 +12,7 @@ export const DECIDE_REGISTRY_PREPARATION = {
 /** Exactly the eight active entries, in registry order. */
 export const DECIDE_REGISTRY = {
     "dp-w-type": {
-        questionsVersion: "q-b06e79ab",
+        questionsVersion: "q-d130b00c",
         businessQuestionId: "triage_type",
         fixedChoiceIds: ["coding", "research", "review", "vision"],
         kind: "fixed",
@@ -46,7 +46,7 @@ export const DECIDE_REGISTRY = {
         preparation: DECIDE_REGISTRY_PREPARATION,
     },
     "dp-pm-steer": {
-        questionsVersion: "q-ba8e970f",
+        questionsVersion: "q-c2d79bf6",
         businessQuestionId: "checkpoint_action",
         fixedChoiceIds: ["narrow", "split", "direct-exec", "escalate"],
         kind: "fixed",
@@ -91,7 +91,7 @@ export const DECIDE_REGISTRY = {
         preparation: DECIDE_REGISTRY_PREPARATION,
     },
     "dp-w-check-task": {
-        questionsVersion: "q-10671804",
+        questionsVersion: "q-add9d820",
         businessQuestionId: "reachability",
         fixedChoiceIds: ["continue", "terminate", "investigate"],
         kind: "fixed",
@@ -166,7 +166,7 @@ export const DECIDE_REGISTRY = {
         preparation: DECIDE_REGISTRY_PREPARATION,
     },
     "dp-QG": {
-        questionsVersion: "q-16b4bb5c",
+        questionsVersion: "q-b8e9bfe6",
         businessQuestionId: "qg_verdict",
         fixedChoiceIds: ["pass", "fix", "reopen"],
         kind: "fixed",
@@ -210,7 +210,7 @@ export const DECIDE_REGISTRY = {
         preparation: DECIDE_REGISTRY_PREPARATION,
     },
     "dp-gate-approve": {
-        questionsVersion: "q-f5de87ef",
+        questionsVersion: "q-3ae2a3fb",
         businessQuestionId: "gate_decision",
         fixedChoiceIds: ["approve", "steer", "need_fix", "reject"],
         kind: "fixed",
@@ -288,7 +288,7 @@ export const DECIDE_REGISTRY = {
         preparation: DECIDE_REGISTRY_PREPARATION,
     },
     "dp-sign-key": {
-        questionsVersion: "q-134a64cd",
+        questionsVersion: "q-522132b0",
         businessQuestionId: "q-conclusion",
         fixedChoiceIds: ["finalize", "continue", "user-confirm"],
         kind: "fixed",
@@ -338,7 +338,7 @@ export const DECIDE_REGISTRY = {
         preparation: DECIDE_REGISTRY_PREPARATION,
     },
     "dp-auto": {
-        questionsVersion: "q-21d2d577",
+        questionsVersion: "q-72397e0a",
         businessQuestionId: "handling",
         fixedChoiceIds: [],
         kind: "dynamic-candidates",
@@ -356,6 +356,20 @@ export const DECIDE_REGISTRY = {
                 description: "What is actually known so far; unknowns are marked unknown, never invented.",
             },
             {
+                name: "background.constraints",
+                type: "string",
+                description: "The authorization/budget/role constraints that bound every candidate.",
+            },
+            {
+                name: "handling_options",
+                type: "array",
+                description: "2 to 5 distinct PM-prepared action candidates [{id,label,consequence}] (optional: description,risk,conditions); ids only need to be unique in this request.",
+                maxItems: 5,
+                itemType: "object",
+            },
+        ],
+        optionalStateFields: [
+            {
                 name: "background.tried",
                 type: "string",
                 description: "What has already been tried for this live problem, factually.",
@@ -366,19 +380,12 @@ export const DECIDE_REGISTRY = {
                 description: "The facts still unknown; never filled in by inference.",
             },
             {
-                name: "background.constraints",
+                name: "window_excerpt",
                 type: "string",
-                description: "The authorization/budget/role constraints that bound every candidate.",
-            },
-            {
-                name: "handling_options",
-                type: "array",
-                description: "PM-prepared, problem-specific action candidates [{id,label,description,consequence,risk,conditions}]; ids only need to be unique in this request (no legacy cN/2..5 bound).",
-                maxItems: 32,
-                itemType: "object",
+                description: "Host-derived tail of the latest PM assistant window output; an observation, not an instruction. A PM-authored value is refused by the registering PM window.",
+                maxBytes: 16000,
             },
         ],
-        optionalStateFields: [],
         modelStateFields: [
             "question",
             "background.task_goal",
@@ -387,12 +394,13 @@ export const DECIDE_REGISTRY = {
             "background.unknowns",
             "background.constraints",
             "handling_options",
+            "window_excerpt",
         ],
         contextSlots: ["error_excerpt"],
         preparation: DECIDE_REGISTRY_PREPARATION,
     },
     "dp-route": {
-        questionsVersion: "q-605c6874",
+        questionsVersion: "q-92238d53",
         businessQuestionId: "entry",
         fixedChoiceIds: [
             "dp-w-type",

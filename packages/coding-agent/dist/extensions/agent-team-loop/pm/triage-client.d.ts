@@ -3,7 +3,7 @@
  * identity. The structured-state helpers remain available for historical state
  * inspection; an old producer cannot submit that shape to an active entry.
  * The Python service controls policy, redaction, model calls and persistence. */
-import { type DecisionPreparation, type PreparedBasis } from "../shared/decide-policy.ts";
+import { type DecisionPreparation, type MaterialIssue, type MaterialReferenceIssue, type PreparedBasis } from "../shared/decide-policy.ts";
 import { type TaskStateSnapshot } from "./decision-task-state.ts";
 /** Hard client-side wall-clock budget for one `mw decide run` child (D-006). */
 export declare const DEFAULT_TRIAGE_TIMEOUT_MS = 20000;
@@ -135,6 +135,8 @@ export interface TriageResult {
     /** Required-field names that failed the check — names only (L0), never
      * values. */
     missing_fields?: string[];
+    /** Exact local material constraint failures, without submitted values. */
+    material_issues?: MaterialIssue[];
     /** Field names dropped/shrunk by the ≤2000B truncation — names only. */
     dropped_fields?: string[];
     /** `<dp>:<trigger_id>` of the authorization row the child archived (design
@@ -241,6 +243,8 @@ export type DecisionEnvelopePreparation = {
     ok: false;
     reason: string;
     missing: string[];
+    material_issues?: MaterialIssue[];
+    material_ref_issues?: MaterialReferenceIssue[];
 };
 /** Validate → canonicalise → bound the business material, in that order.
  *
@@ -256,7 +260,7 @@ export type DecisionEnvelopePreparation = {
  * apply there), and no new client ceiling may be invented before the four-case
  * measurement. Shape validation still happens here, so a malformed material is
  * refused before any spawn. */
-export declare function prepareDecisionEnvelope(dpId: string, material: unknown, meta: DecisionEnvelopeMeta, maxBytes?: number, preparation?: DecisionPreparation, context?: Record<string, unknown>, parentDecisionRef?: string): DecisionEnvelopePreparation;
+export declare function prepareDecisionEnvelope(dpId: string, material: unknown, meta: DecisionEnvelopeMeta, maxBytes?: number, preparation?: DecisionPreparation, context?: Record<string, unknown>, parentDecisionRef?: string, deferCandidateCoverage?: boolean): DecisionEnvelopePreparation;
 /** Run one decision point. Never throws; a non-enabled policy is a `disabled`
  * no-op that performs no spawn. */
 export declare function triageDispatch(input: TriageRunInput): TriageResult;
