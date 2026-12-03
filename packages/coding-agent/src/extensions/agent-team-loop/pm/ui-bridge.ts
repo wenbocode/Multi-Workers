@@ -118,6 +118,7 @@ import {
 	probeDecisionCapabilities,
 	writeDecisionLifecycle,
 } from "./decision-tool.ts";
+import { parallelReadyReceiptLine } from "./parallel-frontier.ts";
 import { formatDispatchAlarm, recordDispatchAlarm } from "./pm-orchestrator.ts";
 import { planReviewSplitGate } from "./review-split-gate.ts";
 import { StateManager } from "./state-manager.ts";
@@ -3582,8 +3583,11 @@ export function registerWorkerTools(
 		name: "dispatch_worker",
 		label: "dispatch_worker",
 		description:
-			"Dispatch a task to a background worker agent. Use the reviewed card's type for routine dispatch. Provide decision_preparation only when explicitly requesting a model comparison. Creates .agenticdoc/<owner key>/workers/<task_key>/task.md and queues it for execution by the mw worker service. Returns the task key on success. " +
+			"Dispatch a task to a background worker agent. In upfront mode (non-rolling), maximize parallelism: dispatch all dependency-ready, non-overlapping cards concurrently in the same turn before waiting. Use the reviewed card's type for routine dispatch. Provide decision_preparation only when explicitly requesting a model comparison. Creates .agenticdoc/<owner key>/workers/<task_key>/task.md and queues it for execution by the mw worker service. Returns the task key on success. " +
 			'Cross-key writes are refused: a key another window holds live is READ-ONLY here — read it with list_tasks { scope: "all" } and take it over with switch_key before writing into it.',
+		promptGuidelines: [
+			"In upfront mode, invoke dispatch_worker concurrently in the same turn for every ready card whose depends_on are satisfied and whose write_face does not overlap; if a receipt reports `[parallel] ... ready card(s) still undispatched`, dispatch the remaining ready cards before waiting.",
+		],
 		parameters: Type.Object({
 			task_key: Type.String({
 				description:
@@ -3968,6 +3972,7 @@ export function registerWorkerTools(
 							) +
 							claimsReceiptLine(cardGate) +
 							readPathsReceiptLine(cardGate, typeField) +
+							parallelReadyReceiptLine({ projectDir, agenticdocRoot, ownerKey, workerStore }) +
 							(dp1Feedback === "" ? "" : `\n${dp1Feedback}`),
 					},
 				],

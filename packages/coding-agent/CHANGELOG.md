@@ -4,6 +4,8 @@
 
 ### Added
 
+- Strengthened upfront maximum-parallelism dispatch (`mw-upfront-max-parallel`): promoted the maximum-parallelism rule to the top of `PARALLEL_PLAN_PROTOCOL` and `dispatch_worker` guidance, and added a host-computed `[parallel] N ready card(s) still undispatched (...)` receipt hint (`pm/parallel-frontier.ts`) in `upfront` mode whenever remaining cards under `<key>/tasks/` have satisfied `depends_on` and no `write_face` overlap with in-flight workers (`rolling` mode stays silent). Takes effect after a bundle rebuild and window `/reload`; source alone is not deployed.
+
 - Added `model: main` escalation support in `agent-team-loop` (`dispatch-models.ts`, `ui-bridge.ts`): pi PM windows resolve `main` via `.mw/window-model` -> `.mw/dispatch.yml` `models.main` -> role default, while Codex PM / MW Lite (`dispatchAdapter`) skips `.mw/window-model` and uses `models.main` only. `planDispatchFrontmatter` validates and image-checks the resolved concrete model, pins it into `task.md` with `main-alias: window|config` in `model-reason`, writes the resolved model to the queue row, and allows `model: main` to bypass `strict: true` role enforcement (requiring `model_reason` when deviating from the configured role default). Takes effect after a bundle rebuild and window `/reload`; source alone is not deployed.
 
 - Added `/mw ue-deploy diff|plan|history|execute` in the pi PM window as a fixed-argv wrapper over the dual deployment CLI. Execute requires explicit interactive confirmation; cancellation or timeout starts no deployment process. Verification remains in `mw ue-toolchain`, with no proactive P4 submission. Source changes require an authorized bundle rebuild, installation and window reload before use.

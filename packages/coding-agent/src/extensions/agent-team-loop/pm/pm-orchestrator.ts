@@ -2474,10 +2474,10 @@ const PM_COMMON_PROTOCOL_TAIL = [
  * ROLLING_PLAN_PROTOCOL). A static suffix keeps the PM prompt prefix cacheable. */
 export const PARALLEL_PLAN_PROTOCOL = [
 	`${PARALLEL_PLAN_PROTOCOL_MARKER}（PM 常驻规则）`,
+	"最大并行铁律：凡 depends_on 满足且 write_face 不重叠的就绪卡，同轮并发调用多个 dispatch_worker 一次全派，禁止只派 1 张就停等；research/review 默认全派，coding 按不重叠写面拆卡。",
 	...PM_COMMON_PROTOCOL_BEFORE_PLAN,
-	"在 plan.md 用“## 计划裁剪”说明取舍。用“## 保留任务”表列 | T-001-slug | 产出 |。用“## 闭环覆盖”表为每条 AC 和 FLOW 列 | AC-001 或 FLOW-001 | 逗号分隔的任务 ID 或 existing: evidence/文件 | 逗号分隔的 VC |。复用能力时先实测并保存证据。按 MW docs/plan-closure.md 写 scope-review.json。通过 PLAN → TASKS 门禁后按保留任务拆卡。",
+	"在 plan.md 用“## 计划裁剪”说明取舍；“## 保留任务”表列 | T-001-slug | 产出 |（注明依赖与并行波次）；“## 闭环覆盖”表为每条 AC/FLOW 列 | ID | 任务 ID 或 existing: evidence/文件 | VC |。复用先实测留证，按 docs/plan-closure.md 写 scope-review.json，过门禁后拆卡。",
 	PM_COMMON_PROTOCOL_CARD_RULE,
-	"按文件与模块划分写入边界。同一文件同一时刻只允许一个 worker。检查依赖、写入冲突和槽位，在同一轮派出所有同时就绪的卡，收到终态后续派下一批。",
 	...PM_COMMON_PROTOCOL_TAIL,
 ].join("\n");
 
