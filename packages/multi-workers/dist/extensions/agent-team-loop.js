@@ -36274,9 +36274,12 @@ ${jsonText({ reconciliation_status: reconciliation })}`;
           }
         });
       }
-      const existingRepair = !params.preview && !stop && !params.draft_ref && !options.runner && !options.signRunner && params.dp !== "dp-gate-approve" && fs12.existsSync(path13.join(projectDir, ".mw", "decision-drafts")) ? await inspectDraft(true) : void 0;
+      const configReader = options.configReader ?? (isolatedChild ? void 0 : readRealDecideConfigFacts);
+      const configFacts = params.dp === "dp-gate-approve" && initiatorRole === "pm" ? void 0 : configReader?.(params.dp, projectDir);
+      const entryDisabled = configFacts !== void 0 && (params.dp === SIGN_KEY_ID && configFacts.signoffDisabled || configFacts.dpDisabled || configFacts.transport === "off" || configFacts.transport === "unconfigured" || configFacts.mode === "invalid");
+      const existingRepair = !entryDisabled && !params.preview && !stop && !params.draft_ref && !options.runner && !options.signRunner && params.dp !== "dp-gate-approve" && fs12.existsSync(path13.join(projectDir, ".mw", "decision-drafts")) ? await inspectDraft(true) : void 0;
       if (existingRepair?.status === "unavailable") return draftResult(existingRepair);
-      if (params.preview || params.draft_ref || existingRepair?.status === "needs-repair" || existingRepair?.status === "paused" || params.dp === "dp-auto" && existingRepair?.status === "review" || existingRepair?.status === "effect-unknown" || existingRepair?.status === "recorded" || existingRepair?.status === "ready" && existingRepair.matches === true) {
+      if (!entryDisabled && (params.preview || params.draft_ref || existingRepair?.status === "needs-repair" || existingRepair?.status === "paused" || params.dp === "dp-auto" && existingRepair?.status === "review" || existingRepair?.status === "effect-unknown" || existingRepair?.status === "recorded" || existingRepair?.status === "ready" && existingRepair.matches === true)) {
         const info = await inspectDraft();
         if (params.dp === "dp-auto" && info.status === "paused") return repairLimitResult(info);
         if (params.preview) {
@@ -36344,32 +36347,34 @@ ${jsonText({ reconciliation_status: reconciliation })}`;
       }
       const replay = matterOutcomes.get(baseMatterRef);
       if (replay !== void 0) {
-        const revalidated = prepareDecisionEnvelope(
-          params.dp,
-          params.material,
-          buildDecisionToolMeta({
-            key: bound.key,
-            taskKey: requestedTask,
-            initiatorRole,
-            taskBefore: params.task_before
-          }),
-          0,
-          params.preparation,
-          params.context
-        );
-        if (!revalidated.ok) {
-          const refused3 = refusedWithFeedback(
-            refusalOutcome(
-              revalidated.reason,
-              params.dp,
-              revalidated.missing,
-              revalidated.material_ref_issues,
-              revalidated.material_issues
-            ),
-            hostContext,
-            "matter-recheck"
+        if (!entryDisabled) {
+          const revalidated = prepareDecisionEnvelope(
+            params.dp,
+            params.material,
+            buildDecisionToolMeta({
+              key: bound.key,
+              taskKey: requestedTask,
+              initiatorRole,
+              taskBefore: params.task_before
+            }),
+            0,
+            params.preparation,
+            params.context
           );
-          return publicResult(params.dp, refused3);
+          if (!revalidated.ok) {
+            const refused3 = refusedWithFeedback(
+              refusalOutcome(
+                revalidated.reason,
+                params.dp,
+                revalidated.missing,
+                revalidated.material_ref_issues,
+                revalidated.material_issues
+              ),
+              hostContext,
+              "matter-recheck"
+            );
+            return publicResult(params.dp, refused3);
+          }
         }
         let feedback = replay.feedback;
         if (replay.hostSignature !== hostSignature || trustedStop !== void 0) {
