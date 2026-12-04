@@ -26,6 +26,7 @@ import {
 	readDecideConfigFacts,
 	resolveDecidePolicy,
 } from "../../src/extensions/agent-team-loop/shared/decide-policy.ts";
+import { currentClaimId } from "../../src/extensions/agent-team-loop/shared/implementation-gate.ts";
 
 const tempDirs: string[] = [];
 
@@ -48,11 +49,20 @@ afterEach(() => {
 	for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 
+interface CapturedTool {
+	name: string;
+	promptGuidelines?: string[];
+	execute?: (
+		toolCallId: string,
+		params: Record<string, unknown>,
+	) => Promise<{ content: Array<{ type: "text"; text: string }>; details: unknown }>;
+}
+
 class CapturingApi {
-	readonly tools = new Map<string, { promptGuidelines?: string[] }>();
+	readonly tools = new Map<string, CapturedTool>();
 	active: string[] = [];
 
-	registerTool(tool: { name: string; promptGuidelines?: string[] }): void {
+	registerTool(tool: CapturedTool): void {
 		this.tools.set(tool.name, tool);
 	}
 
@@ -247,5 +257,133 @@ describe("ask_decision prompt lines follow the switches", () => {
 			runner: unusedRunner,
 		});
 		expect(isolated).toEqual(askDecisionGuidelines(all));
+	});
+});
+
+describe("disabled entries never enter draft repair", () => {
+	function makeClaimedPmProject(configFiles?: Record<string, unknown>): string {
+		const dir = project();
+		fs.mkdirSync(path.join(dir, ".agenticdoc"), { recursive: true });
+		fs.writeFileSync(
+			path.join(dir, ".agenticdoc", "_index.parallel"),
+			`| demo-key | active | VERIFY | ${currentClaimId()} | — | fixture | now |\n`,
+			"utf8",
+		);
+		if (configFiles) writeConfig(dir, configFiles);
+		return dir;
+	}
+
+	function pmAskTool(projectDir: string) {
+		const capture = new CapturingApi();
+		registerAskDecisionTool(capture as unknown as ExtensionAPI, {
+			initiatorRole: "pm",
+			projectDir,
+			tracePath: path.join(projectDir, "trace.log"),
+		});
+		const tool = capture.tools.get(ASK_DECISION_TOOL);
+		if (!tool?.execute) throw new Error("ask_decision execute was not registered");
+		return tool.execute;
+	}
+
+	it("blocks preview, draft_ref, and stale-draft calls without creating or mutating drafts", async () => {
+		const projectDir = makeClaimedPmProject();
+		const execute = pmAskTool(projectDir);
+
+		const previewRes = await execute("call-1", {
+			dp: "dp-QG",
+			trigger: "demo-key-final-qg",
+			preview: true,
+			material: { review_requirements: "check AC-001" },
+		});
+		expect(previewRes.details).toMatchObject({ available: false, unavailable: "disabled" });
+		expect(fs.existsSync(path.join(projectDir, ".mw", "decision-drafts"))).toBe(false);
+
+		// Even if a stale draft already sits on disk, neither draft_ref nor normal calls enter inspectDraft.
+		const draftDir = path.join(projectDir, ".mw", "decision-drafts");
+		fs.mkdirSync(draftDir, { recursive: true });
+		const staleFile = path.join(draftDir, "stale-draft.json");
+		const staleContent = JSON.stringify({ id: "stale-draft", repair_loop: { result: { status: "needs-repair" } } });
+		fs.writeFileSync(staleFile, staleContent, "utf8");
+
+		const refRes1 = await execute("call-2", {
+			dp: "dp-QG",
+			trigger: "demo-key-final-qg",
+			draft_ref: "stale-draft",
+			changes: [{ repair_id: "r1", value: "v1" }],
+		});
+		expect(refRes1.details).toMatchObject({ available: false, unavailable: "disabled" });
+
+		// Repeating the disabled draft_ref call replays the disabled verdict instead of input-incomplete.
+		const refRes2 = await execute("call-3", {
+			dp: "dp-QG",
+			trigger: "demo-key-final-qg",
+			draft_ref: "stale-draft",
+			changes: [{ repair_id: "r1", value: "v1" }],
+		});
+		expect(refRes2.details).toMatchObject({
+			available: false,
+			unavailable: "disabled",
+			matter_suppressed: true,
+		});
+
+		const normalRes = await execute("call-4", {
+			dp: "dp-QG",
+			trigger: "demo-key-final-qg",
+			material: { review_requirements: "check AC-001" },
+		});
+		expect(normalRes.details).toMatchObject({ available: false, unavailable: "disabled" });
+		expect(fs.readFileSync(staleFile, "utf8")).toBe(staleContent);
+	});
+
+	it("returns unconfigured when a point is enabled but transport decide.json is absent", async () => {
+		const projectDir = makeClaimedPmProject({
+			"decide-points.json": { points: { "dp-QG": { enabled: true } } },
+		});
+		const execute = pmAskTool(projectDir);
+
+		const res = await execute("call-1", {
+			dp: "dp-QG",
+			trigger: "demo-key-final-qg",
+			preview: true,
+			material: { review_requirements: "check AC-001" },
+		});
+		expect(res.details).toMatchObject({ available: false, unavailable: "unconfigured" });
+		expect(fs.existsSync(path.join(projectDir, ".mw", "decision-drafts"))).toBe(false);
+	});
+
+	it("preserves dp-auto decide-locally and PM dp-gate-approve routing when disabled", async () => {
+		const projectDir = makeClaimedPmProject();
+		const execute = pmAskTool(projectDir);
+
+		const autoRes = await execute("call-1", {
+			dp: "dp-auto",
+			trigger: "demo-key-auto",
+			preview: true,
+			material: {
+				question: "Next step?",
+				background: { task_goal: "goal", current_state: "state" },
+				constraints: ["c1"],
+				handling_options: [
+					{ id: "opt-a", label: "A", consequence: "a" },
+					{ id: "opt-b", label: "B", consequence: "b" },
+				],
+			},
+		});
+		expect(autoRes.details).toMatchObject({
+			available: false,
+			unavailable: "disabled",
+			status: "decide-locally",
+			action: "decide-locally",
+		});
+		expect(fs.existsSync(path.join(projectDir, ".mw", "decision-drafts"))).toBe(false);
+
+		const gateRes = await execute("call-2", {
+			dp: "dp-gate-approve",
+			trigger: "gate-0001",
+		});
+		expect(gateRes.details).toMatchObject({
+			available: false,
+			gate_route: expect.objectContaining({ status: "not-applicable" }),
+		});
 	});
 });

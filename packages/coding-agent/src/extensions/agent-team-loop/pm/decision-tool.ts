@@ -3652,7 +3652,20 @@ export function registerAskDecisionTool(pi: ExtensionAPI, options: AskDecisionTo
 					},
 				});
 			}
+			const configReader = options.configReader ?? (isolatedChild ? undefined : readRealDecideConfigFacts);
+			const configFacts =
+				params.dp === "dp-gate-approve" && initiatorRole === "pm"
+					? undefined
+					: configReader?.(params.dp, projectDir);
+			const entryDisabled =
+				configFacts !== undefined &&
+				((params.dp === SIGN_KEY_ID && configFacts.signoffDisabled) ||
+					configFacts.dpDisabled ||
+					configFacts.transport === "off" ||
+					configFacts.transport === "unconfigured" ||
+					configFacts.mode === "invalid");
 			const existingRepair =
+				!entryDisabled &&
 				!params.preview &&
 				!stop &&
 				!params.draft_ref &&
@@ -3664,14 +3677,15 @@ export function registerAskDecisionTool(pi: ExtensionAPI, options: AskDecisionTo
 					: undefined;
 			if (existingRepair?.status === "unavailable") return draftResult(existingRepair);
 			if (
-				params.preview ||
-				params.draft_ref ||
-				existingRepair?.status === "needs-repair" ||
-				existingRepair?.status === "paused" ||
-				(params.dp === "dp-auto" && existingRepair?.status === "review") ||
-				existingRepair?.status === "effect-unknown" ||
-				existingRepair?.status === "recorded" ||
-				(existingRepair?.status === "ready" && existingRepair.matches === true)
+				!entryDisabled &&
+				(params.preview ||
+					params.draft_ref ||
+					existingRepair?.status === "needs-repair" ||
+					existingRepair?.status === "paused" ||
+					(params.dp === "dp-auto" && existingRepair?.status === "review") ||
+					existingRepair?.status === "effect-unknown" ||
+					existingRepair?.status === "recorded" ||
+					(existingRepair?.status === "ready" && existingRepair.matches === true))
 			) {
 				const info = await inspectDraft();
 				if (params.dp === "dp-auto" && info.status === "paused") return repairLimitResult(info);
@@ -3765,33 +3779,36 @@ export function registerAskDecisionTool(pi: ExtensionAPI, options: AskDecisionTo
 			if (replay !== undefined) {
 				// The observation-time exclusions must not cancel real checks:
 				// re-validate material, preparation (incl. prepared_at shape) and
-				// task_before on every replay, with ZERO child traffic.
-				const revalidated = prepareDecisionEnvelope(
-					params.dp,
-					params.material,
-					buildDecisionToolMeta({
-						key: bound.key,
-						taskKey: requestedTask,
-						initiatorRole,
-						taskBefore: params.task_before,
-					}),
-					0,
-					params.preparation,
-					params.context,
-				);
-				if (!revalidated.ok) {
-					const refused = refusedWithFeedback(
-						refusalOutcome(
-							revalidated.reason,
-							params.dp,
-							revalidated.missing,
-							revalidated.material_ref_issues,
-							revalidated.material_issues,
-						),
-						hostContext,
-						"matter-recheck",
+				// task_before on every replay, with ZERO child traffic. A disabled
+				// entry already failed before material validation and replays its config refusal.
+				if (!entryDisabled) {
+					const revalidated = prepareDecisionEnvelope(
+						params.dp,
+						params.material,
+						buildDecisionToolMeta({
+							key: bound.key,
+							taskKey: requestedTask,
+							initiatorRole,
+							taskBefore: params.task_before,
+						}),
+						0,
+						params.preparation,
+						params.context,
 					);
-					return publicResult(params.dp, refused);
+					if (!revalidated.ok) {
+						const refused = refusedWithFeedback(
+							refusalOutcome(
+								revalidated.reason,
+								params.dp,
+								revalidated.missing,
+								revalidated.material_ref_issues,
+								revalidated.material_issues,
+							),
+							hostContext,
+							"matter-recheck",
+						);
+						return publicResult(params.dp, refused);
+					}
 				}
 				// A REAL host stop/budget/authority change reclassifies the SAME
 				// answer with its true scope; no new DP request is sent.

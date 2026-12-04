@@ -164,6 +164,8 @@
 
 ### Fixed
 
+- Fixed `ask_decision` entering the `mw decide draft` material-preparation and repair loop when the decision transport is unconfigured/off or the target decision point is disabled/exempt (`mw-decide-disabled-draft-gate`). `registerAskDecisionTool` now checks `readRealDecideConfigFacts` before `existingRepair` and `inspectDraft()`, returning the zero-spawn `disabled`/`unconfigured`/`signoff-disabled` verdict directly (preserving `dp-auto` `decide-locally`, `dp-w-type` `pm-select-type`, PM `dp-gate-approve` routing, and injected-runner test isolation) and skipping `prepareDecisionEnvelope` on disabled `matterOutcomes` replays so repeat calls do not turn into `input-incomplete`. Takes effect after a bundle rebuild and window `/reload`; source alone is not deployed.
+
 - The PM `ask_decision` dp-QG notice accepts two machine-readable codes: `qg-review-incomplete` (the PM's own review is missing or has non-met criteria) and `qg-independent-review-required` (all criteria are met but no current independent review is bound). Guidance states that zero findings without a binding is refused before any model call, and that a bound review keeps `pass` and `fix` on the ballot. Takes effect after a bundle rebuild and window restart; source alone is not deployed.
 
 - The PM `ask_decision` result now carries the frozen dp-QG `ballot_notice` through to the one-line JSON when `pass` was withheld for a missing current independent review. Malformed notices are dropped, and the PM guidance states that `model_context.reasons` does not decide whether `fix` is on the ballot. Takes effect after a bundle rebuild and window restart; source alone is not deployed.
