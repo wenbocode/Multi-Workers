@@ -1393,6 +1393,12 @@ export function renderWatchLines(
 	// and terminal rows read the pi-resolved id from trace.log [START]
 	// (launcher defaults included); pending rows fall back to the dispatch-time
 	// override from the queue row (no trace.log yet).
+	const resolveWatchModel = (traceModel: string | undefined, queueModel: string): string => {
+		if (!traceModel) return "";
+		if (traceModel.includes("/")) return traceModel;
+		if (queueModel.includes("/") && queueModel.endsWith(`/${traceModel}`)) return queueModel;
+		return traceModel;
+	};
 	const rowLine = (e: WorkerEntry): string => {
 		let detail = "";
 		let model = "";
@@ -1403,7 +1409,7 @@ export function renderWatchLines(
 			// [START] adds elapsed runtime ("up 6m") and the last [TOOL] line
 			// names what the worker is currently doing.
 			const prog = readTaskProgress(path.dirname(e.taskPath));
-			model = prog?.model ?? "";
+			model = resolveWatchModel(prog?.model, e.model);
 			const hb = prog?.heartbeat;
 			if (hb) {
 				const ph = hb.phase === "-" ? "ph -" : `ph ${hb.phase}/${hb.phaseTotal}`;
@@ -1435,7 +1441,7 @@ export function renderWatchLines(
 		} else {
 			// Terminal detail per status (D-004): spawn reason / Exit Reason /
 			// Questions / TL;DR with their fallback chains.
-			model = readTaskProgress(path.dirname(e.taskPath))?.model ?? "";
+			model = resolveWatchModel(readTaskProgress(path.dirname(e.taskPath))?.model, e.model);
 			detail = readTerminalDetail(path.dirname(e.taskPath), e.status);
 		}
 		const badge = model ? ` [${model}]` : "";

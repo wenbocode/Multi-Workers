@@ -12,6 +12,7 @@ worker.log tail so a human can tell "code broken" from "environment unavailable"
 """
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import time
@@ -199,8 +200,8 @@ class TestRealZaiDispatch:
         assert "## Summary" in content
         assert "ok" in content.lower()
 
-        # The worker ran glm-5.3 (trace [MODEL] lifecycle line).
+        # The worker ran glm-5.3 with its provider prefix (trace [MODEL] lifecycle line).
         trace = task_dir / "trace.log"
         if trace.exists():
             trace_text = trace.read_text(encoding="utf-8", errors="replace")
-            assert "model=glm-5.3" in trace_text
+            assert re.search(r"\[MODEL\] \S+ model=[^/\s]+/glm-5\.3\b", trace_text)

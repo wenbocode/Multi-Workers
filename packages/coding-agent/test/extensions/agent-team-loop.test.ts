@@ -769,23 +769,25 @@ describe("output-writer writeOutput", () => {
 		fs.rmSync(root, { recursive: true, force: true });
 	});
 
-	it("D-116: [MODEL] records the model id and readTaskProgress exposes it (old traces stay compatible)", () => {
+	it("D-116: [MODEL] records provider/id and readTaskProgress exposes it (old traces stay compatible)", () => {
 		const root = mkdtemp();
 		// Writer side: appendModel writes the machine-parseable record line.
 		const key = "task-model";
 		makeTaskDir(root, key);
-		appendModel(key, root, "glm-5.3");
-		expect(fs.readFileSync(path.join(root, key, "trace.log"), "utf8")).toMatch(/^\[MODEL\] \S+ model=glm-5\.3$/m);
-		// Reader side: [MODEL] exposes the model; pre-D-116 traces without it
+		appendModel(key, root, "zhient/gpt-6.1-sol");
+		expect(fs.readFileSync(path.join(root, key, "trace.log"), "utf8")).toMatch(
+			/^\[MODEL\] \S+ model=zhient\/gpt-6\.1-sol$/m,
+		);
+		// Reader side: [MODEL] exposes provider/id; pre-D-116 traces without it
 		// keep parsing (undefined).
 		const withModel = makeTaskDir(root, "task-m1");
 		fs.writeFileSync(
 			path.join(withModel, "trace.log"),
 			`[START] ${new Date(Date.now() - 5_000).toISOString()} task=task-m1 type=coding phases=1\n` +
-				`[MODEL] ${new Date(Date.now() - 4_000).toISOString()} model=claude-sonnet-4-5\n`,
+				`[MODEL] ${new Date(Date.now() - 4_000).toISOString()} model=zhient/gpt-6.1-sol\n`,
 			"utf8",
 		);
-		expect(readTaskProgress(withModel)?.model).toBe("claude-sonnet-4-5");
+		expect(readTaskProgress(withModel)?.model).toBe("zhient/gpt-6.1-sol");
 		const noModel = makeTaskDir(root, "task-m2");
 		fs.writeFileSync(
 			path.join(noModel, "trace.log"),
@@ -2495,6 +2497,53 @@ describe("startWorkerPollLoop summary scoping", () => {
 		expect(wait).toContain("mdl-wait [claude-sonnet-4-5]");
 		expect(bare).toBeDefined();
 		expect(bare).not.toMatch(/mdl-bare \[/);
+		fs.rmSync(root, { recursive: true, force: true });
+	});
+
+	it("monitor watch badge preserves provider/id from trace and qualifies matching bare ids from queue", async () => {
+		const root = mkdtemp();
+		const store = new WorkerStore(root);
+		const is = new IndexStore(root);
+		await activateKey(root, "key-a");
+
+		// New worker trace with provider/id wins directly.
+		await queueTask(root, "key-a", "mdl-qualified", "running");
+		fs.writeFileSync(
+			path.join(root, "key-a", "workers", "mdl-qualified", "trace.log"),
+			`[START] ${new Date(Date.now() - 10_000).toISOString()} task=mdl-qualified type=research phases=-\n` +
+				`[MODEL] ${new Date(Date.now() - 9_000).toISOString()} model=zhient/gpt-6.1-sol\n`,
+			"utf8",
+		);
+
+		// Legacy/in-flight bare trace id gets qualified when queue row e.model matches provider/<id>.
+		await queueTask(root, "key-a", "mdl-legacy-match", "running");
+		const matchEntry = store.findByKey("mdl-legacy-match");
+		if (!matchEntry) throw new Error("mdl-legacy-match missing from queue");
+		await store.upsert({ ...matchEntry, model: "zhient/gpt-6.1-sol" });
+		fs.writeFileSync(
+			path.join(root, "key-a", "workers", "mdl-legacy-match", "trace.log"),
+			`[START] ${new Date(Date.now() - 10_000).toISOString()} task=mdl-legacy-match type=research phases=-\n` +
+				`[MODEL] ${new Date(Date.now() - 9_000).toISOString()} model=gpt-6.1-sol\n`,
+			"utf8",
+		);
+
+		// Negative case: if fallback ran a different bare model than e.model, do NOT misattribute e.model's provider.
+		await queueTask(root, "key-a", "mdl-legacy-fallback", "done");
+		const fallbackEntry = store.findByKey("mdl-legacy-fallback");
+		if (!fallbackEntry) throw new Error("mdl-legacy-fallback missing from queue");
+		await store.upsert({ ...fallbackEntry, model: "timi/deepseek-v4.1-flash" });
+		fs.writeFileSync(
+			path.join(root, "key-a", "workers", "mdl-legacy-fallback", "trace.log"),
+			`[START] ${new Date(Date.now() - 10_000).toISOString()} task=mdl-legacy-fallback type=research phases=-\n` +
+				`[MODEL] ${new Date(Date.now() - 9_000).toISOString()} model=hy4-flash\n` +
+				`[END] ${new Date(Date.now() - 1_000).toISOString()} exit=0 elapsed=9s tools=1 phases=-\n`,
+			"utf8",
+		);
+
+		const lines = renderWatchLines(is, store, new AckStore(root), root, "key-a");
+		expect(lines.find((l) => l.includes("mdl-qualified"))).toContain("mdl-qualified [zhient/gpt-6.1-sol]");
+		expect(lines.find((l) => l.includes("mdl-legacy-match"))).toContain("mdl-legacy-match [zhient/gpt-6.1-sol]");
+		expect(lines.find((l) => l.includes("mdl-legacy-fallback"))).toContain("mdl-legacy-fallback [hy4-flash]");
 		fs.rmSync(root, { recursive: true, force: true });
 	});
 

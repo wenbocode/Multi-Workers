@@ -186,6 +186,11 @@ describe("model-error settle (AC-001/003/004)", () => {
 		// must never take the exit-0/done path.
 		expect(exitSpy).not.toHaveBeenCalledWith(0);
 
+		// AC-002: [MODEL] lifecycle line carries provider/id from session_start.
+		const modelLines = traceLinesContaining(readTrace(taskDir), "[MODEL]");
+		expect(modelLines).toHaveLength(1);
+		expect(modelLines[0]).toContain(`model=${FAUX_MODEL_LABEL}`);
+
 		// AC-002: exactly one [MODEL_ERR] line, written through appendTrace so it
 		// lands as `[FLOW] <iso> [MODEL_ERR] …` (prefix must NOT be anchored).
 		const errLines = traceLinesContaining(readTrace(taskDir), "[MODEL_ERR]");
