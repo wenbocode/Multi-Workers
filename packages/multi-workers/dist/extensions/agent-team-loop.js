@@ -46700,8 +46700,8 @@ function appendStart(taskKey, agenticdocRoot2, type, phaseTotal) {
     `[START] ${(/* @__PURE__ */ new Date()).toISOString()} task=${taskKey} type=${type} phases=${phaseTotal > 0 ? phaseTotal : "-"}`
   );
 }
-function appendModel(taskKey, agenticdocRoot2, modelId) {
-  appendLifecycleLine(taskKey, agenticdocRoot2, `[MODEL] ${(/* @__PURE__ */ new Date()).toISOString()} model=${modelId}`);
+function appendModel(taskKey, agenticdocRoot2, model) {
+  appendLifecycleLine(taskKey, agenticdocRoot2, `[MODEL] ${(/* @__PURE__ */ new Date()).toISOString()} model=${model}`);
 }
 function appendPhase(taskKey, agenticdocRoot2, state, idx, total, name = "") {
   const tail = state === "start" && name ? ` ${truncLine(name, 60)}` : "";
@@ -60793,8 +60793,8 @@ async function workerModeActivate(pi, options) {
   pi.on("session_start", (_event, ctx) => {
     const modelId = ctx.model?.id;
     if (modelId) {
-      appendModel(meta.taskKey, meta.agenticdocRoot, modelId);
       currentModelLabel = ctx.model?.provider ? `${ctx.model.provider}/${modelId}` : modelId;
+      appendModel(meta.taskKey, meta.agenticdocRoot, currentModelLabel);
       if (!triedModels.includes(currentModelLabel)) triedModels.push(currentModelLabel);
     }
     if (meta.images === true && ctx.model && Array.isArray(ctx.model.input) && !ctx.model.input.includes("image")) {
@@ -72997,12 +72997,18 @@ function renderWatchLines(indexStore, workerStore, ackStore, agenticdocRoot2, ke
     if (aggregate !== void 0) emptyLines.push(aggregate);
     return emptyLines;
   }
+  const resolveWatchModel = (traceModel, queueModel) => {
+    if (!traceModel) return "";
+    if (traceModel.includes("/")) return traceModel;
+    if (queueModel.includes("/") && queueModel.endsWith(`/${traceModel}`)) return queueModel;
+    return traceModel;
+  };
   const rowLine = (e) => {
     let detail = "";
     let model = "";
     if (e.status === "running") {
       const prog = readTaskProgress(path75.dirname(e.taskPath));
-      model = prog?.model ?? "";
+      model = resolveWatchModel(prog?.model, e.model);
       const hb = prog?.heartbeat;
       if (hb) {
         const ph = hb.phase === "-" ? "ph -" : `ph ${hb.phase}/${hb.phaseTotal}`;
@@ -73027,7 +73033,7 @@ function renderWatchLines(indexStore, workerStore, ackStore, agenticdocRoot2, ke
     } else if (e.status === "pending") {
       model = e.model;
     } else {
-      model = readTaskProgress(path75.dirname(e.taskPath))?.model ?? "";
+      model = resolveWatchModel(readTaskProgress(path75.dirname(e.taskPath))?.model, e.model);
       detail = readTerminalDetail(path75.dirname(e.taskPath), e.status);
     }
     const badge2 = model ? ` [${model}]` : "";

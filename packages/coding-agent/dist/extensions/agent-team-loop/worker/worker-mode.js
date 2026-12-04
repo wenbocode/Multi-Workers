@@ -2873,10 +2873,10 @@ export async function workerModeActivate(pi, options) {
     pi.on("session_start", (_event, ctx) => {
         const modelId = ctx.model?.id;
         if (modelId) {
-            appendModel(meta.taskKey, meta.agenticdocRoot, modelId);
             // Model-error perception: remember which model this run is on and make
             // sure it joins the launcher-seeded tried chain (D-116 `[MODEL]` source).
             currentModelLabel = ctx.model?.provider ? `${ctx.model.provider}/${modelId}` : modelId;
+            appendModel(meta.taskKey, meta.agenticdocRoot, currentModelLabel);
             if (!triedModels.includes(currentModelLabel))
                 triedModels.push(currentModelLabel);
         }

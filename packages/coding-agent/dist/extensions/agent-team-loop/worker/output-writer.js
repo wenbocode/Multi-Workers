@@ -490,13 +490,13 @@ function truncLine(s, max) {
 export function appendStart(taskKey, agenticdocRoot, type, phaseTotal) {
     appendLifecycleLine(taskKey, agenticdocRoot, `[START] ${new Date().toISOString()} task=${taskKey} type=${type} phases=${phaseTotal > 0 ? phaseTotal : "-"}`);
 }
-/** Model record (D-116: worker model visibility): `[MODEL] ts model=<id>` —
- * the pi-resolved model id captured at session start (ExtensionAPI exposes
+/** Model record (D-116: worker model visibility): `[MODEL] ts model=<provider/id>` —
+ * the pi-resolved model label captured at session start (ExtensionAPI exposes
  * the model only via event contexts, so this is written from the worker's
  * session_start handler, before the first turn). Consumed by the watch
  * widget's model badge; old bundles simply lack the line. */
-export function appendModel(taskKey, agenticdocRoot, modelId) {
-    appendLifecycleLine(taskKey, agenticdocRoot, `[MODEL] ${new Date().toISOString()} model=${modelId}`);
+export function appendModel(taskKey, agenticdocRoot, model) {
+    appendLifecycleLine(taskKey, agenticdocRoot, `[MODEL] ${new Date().toISOString()} model=${model}`);
 }
 /** Phase transition marker: `[PHASE] ts start|done <idx>/<total> [name]`. */
 export function appendPhase(taskKey, agenticdocRoot, state, idx, total, name = "") {
