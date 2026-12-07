@@ -18,6 +18,7 @@ import { registerModelConcurrency } from "./shared/model-concurrency-extension.t
 import { controlRootFromTaskPath } from "./shared/paths.ts";
 import { registerProtectedConfigGuard } from "./shared/protected-config.ts";
 import { registerToa } from "./shared/toa-provider.ts";
+import { registerUserEnvGuard } from "./shared/user-env-guard.ts";
 import { registerWorkspaceEngineGuard } from "./shared/workspace-engine-guard.ts";
 import { registerWorktreeJunctionGuard } from "./shared/worktree-junction-guard.ts";
 import { registerDecisionSignoffGuard, registerXkeyGateGuard } from "./shared/xkey-gate-guard.ts";
@@ -62,6 +63,12 @@ async function compose(pi: ExtensionAPI): Promise<AgentTeamLoopComposition> {
 	// register the listener. Hard block on write/edit/bash targeting the
 	// protected agent config; reads pass through.
 	registerProtectedConfigGuard(pi);
+
+	// Persistent host user/machine environment guard (2026-12-07 incident:
+	// ephemeral DOTNET_CLI_HOME runs appended 46 temporary .dotnet\tools entries
+	// to HKCU\Environment\Path, causing Windows to drop User Path after reboot).
+	// Registered in EVERY mode — PM, worker, and interactive windows.
+	registerUserEnvGuard(pi);
 
 	// XKEY gate-dir guard (xkey-repair-mechanism D-008, AC-004): gate files
 	// (.agenticdoc/_autopilot/gates/**) are the human-answer channel, so the

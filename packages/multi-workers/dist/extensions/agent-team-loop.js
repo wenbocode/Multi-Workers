@@ -51,8 +51,8 @@ var require_windows = __commonJS({
   "node_modules/isexe/windows.js"(exports, module) {
     module.exports = isexe;
     isexe.sync = sync;
-    var fs79 = __require("fs");
-    function checkPathExt(path91, options) {
+    var fs80 = __require("fs");
+    function checkPathExt(path92, options) {
       var pathext = options.pathExt !== void 0 ? options.pathExt : process.env.PATHEXT;
       if (!pathext) {
         return true;
@@ -63,25 +63,25 @@ var require_windows = __commonJS({
       }
       for (var i = 0; i < pathext.length; i++) {
         var p = pathext[i].toLowerCase();
-        if (p && path91.substr(-p.length).toLowerCase() === p) {
+        if (p && path92.substr(-p.length).toLowerCase() === p) {
           return true;
         }
       }
       return false;
     }
-    function checkStat(stat, path91, options) {
+    function checkStat(stat, path92, options) {
       if (!stat.isSymbolicLink() && !stat.isFile()) {
         return false;
       }
-      return checkPathExt(path91, options);
+      return checkPathExt(path92, options);
     }
-    function isexe(path91, options, cb) {
-      fs79.stat(path91, function(er, stat) {
-        cb(er, er ? false : checkStat(stat, path91, options));
+    function isexe(path92, options, cb) {
+      fs80.stat(path92, function(er, stat) {
+        cb(er, er ? false : checkStat(stat, path92, options));
       });
     }
-    function sync(path91, options) {
-      return checkStat(fs79.statSync(path91), path91, options);
+    function sync(path92, options) {
+      return checkStat(fs80.statSync(path92), path92, options);
     }
   }
 });
@@ -91,14 +91,14 @@ var require_mode = __commonJS({
   "node_modules/isexe/mode.js"(exports, module) {
     module.exports = isexe;
     isexe.sync = sync;
-    var fs79 = __require("fs");
-    function isexe(path91, options, cb) {
-      fs79.stat(path91, function(er, stat) {
+    var fs80 = __require("fs");
+    function isexe(path92, options, cb) {
+      fs80.stat(path92, function(er, stat) {
         cb(er, er ? false : checkStat(stat, options));
       });
     }
-    function sync(path91, options) {
-      return checkStat(fs79.statSync(path91), options);
+    function sync(path92, options) {
+      return checkStat(fs80.statSync(path92), options);
     }
     function checkStat(stat, options) {
       return stat.isFile() && checkMode(stat, options);
@@ -122,7 +122,7 @@ var require_mode = __commonJS({
 // node_modules/isexe/index.js
 var require_isexe = __commonJS({
   "node_modules/isexe/index.js"(exports, module) {
-    var fs79 = __require("fs");
+    var fs80 = __require("fs");
     var core;
     if (process.platform === "win32" || global.TESTING_WINDOWS) {
       core = require_windows();
@@ -131,7 +131,7 @@ var require_isexe = __commonJS({
     }
     module.exports = isexe;
     isexe.sync = sync;
-    function isexe(path91, options, cb) {
+    function isexe(path92, options, cb) {
       if (typeof options === "function") {
         cb = options;
         options = {};
@@ -140,17 +140,17 @@ var require_isexe = __commonJS({
         if (typeof Promise !== "function") {
           throw new TypeError("callback not provided");
         }
-        return new Promise(function(resolve43, reject) {
-          isexe(path91, options || {}, function(er, is) {
+        return new Promise(function(resolve44, reject) {
+          isexe(path92, options || {}, function(er, is) {
             if (er) {
               reject(er);
             } else {
-              resolve43(is);
+              resolve44(is);
             }
           });
         });
       }
-      core(path91, options || {}, function(er, is) {
+      core(path92, options || {}, function(er, is) {
         if (er) {
           if (er.code === "EACCES" || options && options.ignoreErrors) {
             er = null;
@@ -160,9 +160,9 @@ var require_isexe = __commonJS({
         cb(er, is);
       });
     }
-    function sync(path91, options) {
+    function sync(path92, options) {
       try {
-        return core.sync(path91, options || {});
+        return core.sync(path92, options || {});
       } catch (er) {
         if (options && options.ignoreErrors || er.code === "EACCES") {
           return false;
@@ -178,7 +178,7 @@ var require_isexe = __commonJS({
 var require_which = __commonJS({
   "node_modules/which/which.js"(exports, module) {
     var isWindows = process.platform === "win32" || process.env.OSTYPE === "cygwin" || process.env.OSTYPE === "msys";
-    var path91 = __require("path");
+    var path92 = __require("path");
     var COLON = isWindows ? ";" : ":";
     var isexe = require_isexe();
     var getNotFoundError = (cmd) => Object.assign(new Error(`not found: ${cmd}`), { code: "ENOENT" });
@@ -211,27 +211,27 @@ var require_which = __commonJS({
         opt = {};
       const { pathEnv, pathExt, pathExtExe } = getPathInfo(cmd, opt);
       const found = [];
-      const step = (i) => new Promise((resolve43, reject) => {
+      const step = (i) => new Promise((resolve44, reject) => {
         if (i === pathEnv.length)
-          return opt.all && found.length ? resolve43(found) : reject(getNotFoundError(cmd));
+          return opt.all && found.length ? resolve44(found) : reject(getNotFoundError(cmd));
         const ppRaw = pathEnv[i];
         const pathPart = /^".*"$/.test(ppRaw) ? ppRaw.slice(1, -1) : ppRaw;
-        const pCmd = path91.join(pathPart, cmd);
+        const pCmd = path92.join(pathPart, cmd);
         const p = !pathPart && /^\.[\\\/]/.test(cmd) ? cmd.slice(0, 2) + pCmd : pCmd;
-        resolve43(subStep(p, i, 0));
+        resolve44(subStep(p, i, 0));
       });
-      const subStep = (p, i, ii) => new Promise((resolve43, reject) => {
+      const subStep = (p, i, ii) => new Promise((resolve44, reject) => {
         if (ii === pathExt.length)
-          return resolve43(step(i + 1));
+          return resolve44(step(i + 1));
         const ext2 = pathExt[ii];
         isexe(p + ext2, { pathExt: pathExtExe }, (er, is) => {
           if (!er && is) {
             if (opt.all)
               found.push(p + ext2);
             else
-              return resolve43(p + ext2);
+              return resolve44(p + ext2);
           }
-          return resolve43(subStep(p, i, ii + 1));
+          return resolve44(subStep(p, i, ii + 1));
         });
       });
       return cb ? step(0).then((res) => cb(null, res), cb) : step(0);
@@ -243,7 +243,7 @@ var require_which = __commonJS({
       for (let i = 0; i < pathEnv.length; i++) {
         const ppRaw = pathEnv[i];
         const pathPart = /^".*"$/.test(ppRaw) ? ppRaw.slice(1, -1) : ppRaw;
-        const pCmd = path91.join(pathPart, cmd);
+        const pCmd = path92.join(pathPart, cmd);
         const p = !pathPart && /^\.[\\\/]/.test(cmd) ? cmd.slice(0, 2) + pCmd : pCmd;
         for (let j2 = 0; j2 < pathExt.length; j2++) {
           const cur = p + pathExt[j2];
@@ -291,7 +291,7 @@ var require_path_key = __commonJS({
 var require_resolveCommand = __commonJS({
   "node_modules/cross-spawn/lib/util/resolveCommand.js"(exports, module) {
     "use strict";
-    var path91 = __require("path");
+    var path92 = __require("path");
     var which = require_which();
     var getPathKey = require_path_key();
     function resolveCommandAttempt(parsed, withoutPathExt) {
@@ -309,7 +309,7 @@ var require_resolveCommand = __commonJS({
       try {
         resolved = which.sync(parsed.command, {
           path: env[getPathKey({ env })],
-          pathExt: withoutPathExt ? path91.delimiter : void 0
+          pathExt: withoutPathExt ? path92.delimiter : void 0
         });
       } catch (e) {
       } finally {
@@ -318,7 +318,7 @@ var require_resolveCommand = __commonJS({
         }
       }
       if (resolved) {
-        resolved = path91.resolve(hasCustomCwd ? parsed.options.cwd : "", resolved);
+        resolved = path92.resolve(hasCustomCwd ? parsed.options.cwd : "", resolved);
       }
       return resolved;
     }
@@ -372,8 +372,8 @@ var require_shebang_command = __commonJS({
       if (!match2) {
         return null;
       }
-      const [path91, argument] = match2[0].replace(/#! ?/, "").split(" ");
-      const binary = path91.split("/").pop();
+      const [path92, argument] = match2[0].replace(/#! ?/, "").split(" ");
+      const binary = path92.split("/").pop();
       if (binary === "env") {
         return argument;
       }
@@ -386,16 +386,16 @@ var require_shebang_command = __commonJS({
 var require_readShebang = __commonJS({
   "node_modules/cross-spawn/lib/util/readShebang.js"(exports, module) {
     "use strict";
-    var fs79 = __require("fs");
+    var fs80 = __require("fs");
     var shebangCommand = require_shebang_command();
     function readShebang(command) {
       const size = 150;
       const buffer = Buffer.alloc(size);
       let fd;
       try {
-        fd = fs79.openSync(command, "r");
-        fs79.readSync(fd, buffer, 0, size, 0);
-        fs79.closeSync(fd);
+        fd = fs80.openSync(command, "r");
+        fs80.readSync(fd, buffer, 0, size, 0);
+        fs80.closeSync(fd);
       } catch (e) {
       }
       return shebangCommand(buffer.toString());
@@ -408,7 +408,7 @@ var require_readShebang = __commonJS({
 var require_parse = __commonJS({
   "node_modules/cross-spawn/lib/parse.js"(exports, module) {
     "use strict";
-    var path91 = __require("path");
+    var path92 = __require("path");
     var resolveCommand = require_resolveCommand();
     var escape3 = require_escape();
     var readShebang = require_readShebang();
@@ -433,7 +433,7 @@ var require_parse = __commonJS({
       const needsShell = !isExecutableRegExp.test(commandFile);
       if (parsed.options.forceShell || needsShell) {
         const needsDoubleEscapeMetaChars = isCmdShimRegExp.test(commandFile);
-        parsed.command = path91.normalize(parsed.command);
+        parsed.command = path92.normalize(parsed.command);
         parsed.command = escape3.command(parsed.command);
         parsed.args = parsed.args.map((arg) => escape3.argument(arg, needsDoubleEscapeMetaChars));
         const shellCommand = [parsed.command].concat(parsed.args).join(" ");
@@ -620,17 +620,17 @@ var require_visit = __commonJS({
     visit.BREAK = BREAK;
     visit.SKIP = SKIP;
     visit.REMOVE = REMOVE;
-    function visit_(key, node, visitor, path91) {
-      const ctrl = callVisitor(key, node, visitor, path91);
+    function visit_(key, node, visitor, path92) {
+      const ctrl = callVisitor(key, node, visitor, path92);
       if (identity.isNode(ctrl) || identity.isPair(ctrl)) {
-        replaceNode(key, path91, ctrl);
-        return visit_(key, ctrl, visitor, path91);
+        replaceNode(key, path92, ctrl);
+        return visit_(key, ctrl, visitor, path92);
       }
       if (typeof ctrl !== "symbol") {
         if (identity.isCollection(node)) {
-          path91 = Object.freeze(path91.concat(node));
+          path92 = Object.freeze(path92.concat(node));
           for (let i = 0; i < node.items.length; ++i) {
-            const ci = visit_(i, node.items[i], visitor, path91);
+            const ci = visit_(i, node.items[i], visitor, path92);
             if (typeof ci === "number")
               i = ci - 1;
             else if (ci === BREAK)
@@ -641,13 +641,13 @@ var require_visit = __commonJS({
             }
           }
         } else if (identity.isPair(node)) {
-          path91 = Object.freeze(path91.concat(node));
-          const ck = visit_("key", node.key, visitor, path91);
+          path92 = Object.freeze(path92.concat(node));
+          const ck = visit_("key", node.key, visitor, path92);
           if (ck === BREAK)
             return BREAK;
           else if (ck === REMOVE)
             node.key = null;
-          const cv = visit_("value", node.value, visitor, path91);
+          const cv = visit_("value", node.value, visitor, path92);
           if (cv === BREAK)
             return BREAK;
           else if (cv === REMOVE)
@@ -668,17 +668,17 @@ var require_visit = __commonJS({
     visitAsync.BREAK = BREAK;
     visitAsync.SKIP = SKIP;
     visitAsync.REMOVE = REMOVE;
-    async function visitAsync_(key, node, visitor, path91) {
-      const ctrl = await callVisitor(key, node, visitor, path91);
+    async function visitAsync_(key, node, visitor, path92) {
+      const ctrl = await callVisitor(key, node, visitor, path92);
       if (identity.isNode(ctrl) || identity.isPair(ctrl)) {
-        replaceNode(key, path91, ctrl);
-        return visitAsync_(key, ctrl, visitor, path91);
+        replaceNode(key, path92, ctrl);
+        return visitAsync_(key, ctrl, visitor, path92);
       }
       if (typeof ctrl !== "symbol") {
         if (identity.isCollection(node)) {
-          path91 = Object.freeze(path91.concat(node));
+          path92 = Object.freeze(path92.concat(node));
           for (let i = 0; i < node.items.length; ++i) {
-            const ci = await visitAsync_(i, node.items[i], visitor, path91);
+            const ci = await visitAsync_(i, node.items[i], visitor, path92);
             if (typeof ci === "number")
               i = ci - 1;
             else if (ci === BREAK)
@@ -689,13 +689,13 @@ var require_visit = __commonJS({
             }
           }
         } else if (identity.isPair(node)) {
-          path91 = Object.freeze(path91.concat(node));
-          const ck = await visitAsync_("key", node.key, visitor, path91);
+          path92 = Object.freeze(path92.concat(node));
+          const ck = await visitAsync_("key", node.key, visitor, path92);
           if (ck === BREAK)
             return BREAK;
           else if (ck === REMOVE)
             node.key = null;
-          const cv = await visitAsync_("value", node.value, visitor, path91);
+          const cv = await visitAsync_("value", node.value, visitor, path92);
           if (cv === BREAK)
             return BREAK;
           else if (cv === REMOVE)
@@ -722,23 +722,23 @@ var require_visit = __commonJS({
       }
       return visitor;
     }
-    function callVisitor(key, node, visitor, path91) {
+    function callVisitor(key, node, visitor, path92) {
       if (typeof visitor === "function")
-        return visitor(key, node, path91);
+        return visitor(key, node, path92);
       if (identity.isMap(node))
-        return visitor.Map?.(key, node, path91);
+        return visitor.Map?.(key, node, path92);
       if (identity.isSeq(node))
-        return visitor.Seq?.(key, node, path91);
+        return visitor.Seq?.(key, node, path92);
       if (identity.isPair(node))
-        return visitor.Pair?.(key, node, path91);
+        return visitor.Pair?.(key, node, path92);
       if (identity.isScalar(node))
-        return visitor.Scalar?.(key, node, path91);
+        return visitor.Scalar?.(key, node, path92);
       if (identity.isAlias(node))
-        return visitor.Alias?.(key, node, path91);
+        return visitor.Alias?.(key, node, path92);
       return void 0;
     }
-    function replaceNode(key, path91, node) {
-      const parent = path91[path91.length - 1];
+    function replaceNode(key, path92, node) {
+      const parent = path92[path92.length - 1];
       if (identity.isCollection(parent)) {
         parent.items[key] = node;
       } else if (identity.isPair(parent)) {
@@ -1348,10 +1348,10 @@ var require_Collection = __commonJS({
     var createNode = require_createNode();
     var identity = require_identity();
     var Node = require_Node();
-    function collectionFromPath(schema, path91, value) {
+    function collectionFromPath(schema, path92, value) {
       let v2 = value;
-      for (let i = path91.length - 1; i >= 0; --i) {
-        const k = path91[i];
+      for (let i = path92.length - 1; i >= 0; --i) {
+        const k = path92[i];
         if (typeof k === "number" && Number.isInteger(k) && k >= 0) {
           const a = [];
           a[k] = v2;
@@ -1370,7 +1370,7 @@ var require_Collection = __commonJS({
         sourceObjects: /* @__PURE__ */ new Map()
       });
     }
-    var isEmptyPath = (path91) => path91 == null || typeof path91 === "object" && !!path91[Symbol.iterator]().next().done;
+    var isEmptyPath = (path92) => path92 == null || typeof path92 === "object" && !!path92[Symbol.iterator]().next().done;
     var Collection = class extends Node.NodeBase {
       constructor(type, schema) {
         super(type);
@@ -1400,11 +1400,11 @@ var require_Collection = __commonJS({
        * be a Pair instance or a `{ key, value }` object, which may not have a key
        * that already exists in the map.
        */
-      addIn(path91, value) {
-        if (isEmptyPath(path91))
+      addIn(path92, value) {
+        if (isEmptyPath(path92))
           this.add(value);
         else {
-          const [key, ...rest] = path91;
+          const [key, ...rest] = path92;
           const node = this.get(key, true);
           if (identity.isCollection(node))
             node.addIn(rest, value);
@@ -1418,8 +1418,8 @@ var require_Collection = __commonJS({
        * Removes a value from the collection.
        * @returns `true` if the item was found and removed.
        */
-      deleteIn(path91) {
-        const [key, ...rest] = path91;
+      deleteIn(path92) {
+        const [key, ...rest] = path92;
         if (rest.length === 0)
           return this.delete(key);
         const node = this.get(key, true);
@@ -1433,8 +1433,8 @@ var require_Collection = __commonJS({
        * scalar values from their surrounding node; to disable set `keepScalar` to
        * `true` (collections are always returned intact).
        */
-      getIn(path91, keepScalar) {
-        const [key, ...rest] = path91;
+      getIn(path92, keepScalar) {
+        const [key, ...rest] = path92;
         const node = this.get(key, true);
         if (rest.length === 0)
           return !keepScalar && identity.isScalar(node) ? node.value : node;
@@ -1452,8 +1452,8 @@ var require_Collection = __commonJS({
       /**
        * Checks if the collection includes a value with the key `key`.
        */
-      hasIn(path91) {
-        const [key, ...rest] = path91;
+      hasIn(path92) {
+        const [key, ...rest] = path92;
         if (rest.length === 0)
           return this.has(key);
         const node = this.get(key, true);
@@ -1463,8 +1463,8 @@ var require_Collection = __commonJS({
        * Sets a value in this collection. For `!!set`, `value` needs to be a
        * boolean to add/remove the item from the set.
        */
-      setIn(path91, value) {
-        const [key, ...rest] = path91;
+      setIn(path92, value) {
+        const [key, ...rest] = path92;
         if (rest.length === 0) {
           this.set(key, value);
         } else {
@@ -3979,9 +3979,9 @@ var require_Document = __commonJS({
           this.contents.add(value);
       }
       /** Adds a value to the document. */
-      addIn(path91, value) {
+      addIn(path92, value) {
         if (assertCollection(this.contents))
-          this.contents.addIn(path91, value);
+          this.contents.addIn(path92, value);
       }
       /**
        * Create a new `Alias` node, ensuring that the target `node` has the required anchor.
@@ -4056,14 +4056,14 @@ var require_Document = __commonJS({
        * Removes a value from the document.
        * @returns `true` if the item was found and removed.
        */
-      deleteIn(path91) {
-        if (Collection.isEmptyPath(path91)) {
+      deleteIn(path92) {
+        if (Collection.isEmptyPath(path92)) {
           if (this.contents == null)
             return false;
           this.contents = null;
           return true;
         }
-        return assertCollection(this.contents) ? this.contents.deleteIn(path91) : false;
+        return assertCollection(this.contents) ? this.contents.deleteIn(path92) : false;
       }
       /**
        * Returns item at `key`, or `undefined` if not found. By default unwraps
@@ -4078,10 +4078,10 @@ var require_Document = __commonJS({
        * scalar values from their surrounding node; to disable set `keepScalar` to
        * `true` (collections are always returned intact).
        */
-      getIn(path91, keepScalar) {
-        if (Collection.isEmptyPath(path91))
+      getIn(path92, keepScalar) {
+        if (Collection.isEmptyPath(path92))
           return !keepScalar && identity.isScalar(this.contents) ? this.contents.value : this.contents;
-        return identity.isCollection(this.contents) ? this.contents.getIn(path91, keepScalar) : void 0;
+        return identity.isCollection(this.contents) ? this.contents.getIn(path92, keepScalar) : void 0;
       }
       /**
        * Checks if the document includes a value with the key `key`.
@@ -4092,10 +4092,10 @@ var require_Document = __commonJS({
       /**
        * Checks if the document includes a value at `path`.
        */
-      hasIn(path91) {
-        if (Collection.isEmptyPath(path91))
+      hasIn(path92) {
+        if (Collection.isEmptyPath(path92))
           return this.contents !== void 0;
-        return identity.isCollection(this.contents) ? this.contents.hasIn(path91) : false;
+        return identity.isCollection(this.contents) ? this.contents.hasIn(path92) : false;
       }
       /**
        * Sets a value in this document. For `!!set`, `value` needs to be a
@@ -4112,13 +4112,13 @@ var require_Document = __commonJS({
        * Sets a value in this document. For `!!set`, `value` needs to be a
        * boolean to add/remove the item from the set.
        */
-      setIn(path91, value) {
-        if (Collection.isEmptyPath(path91)) {
+      setIn(path92, value) {
+        if (Collection.isEmptyPath(path92)) {
           this.contents = value;
         } else if (this.contents == null) {
-          this.contents = Collection.collectionFromPath(this.schema, Array.from(path91), value);
+          this.contents = Collection.collectionFromPath(this.schema, Array.from(path92), value);
         } else if (assertCollection(this.contents)) {
-          this.contents.setIn(path91, value);
+          this.contents.setIn(path92, value);
         }
       }
       /**
@@ -6078,9 +6078,9 @@ var require_cst_visit = __commonJS({
     visit.BREAK = BREAK;
     visit.SKIP = SKIP;
     visit.REMOVE = REMOVE;
-    visit.itemAtPath = (cst, path91) => {
+    visit.itemAtPath = (cst, path92) => {
       let item = cst;
-      for (const [field, index] of path91) {
+      for (const [field, index] of path92) {
         const tok = item?.[field];
         if (tok && "items" in tok) {
           item = tok.items[index];
@@ -6089,23 +6089,23 @@ var require_cst_visit = __commonJS({
       }
       return item;
     };
-    visit.parentCollection = (cst, path91) => {
-      const parent = visit.itemAtPath(cst, path91.slice(0, -1));
-      const field = path91[path91.length - 1][0];
+    visit.parentCollection = (cst, path92) => {
+      const parent = visit.itemAtPath(cst, path92.slice(0, -1));
+      const field = path92[path92.length - 1][0];
       const coll = parent?.[field];
       if (coll && "items" in coll)
         return coll;
       throw new Error("Parent collection not found");
     };
-    function _visit(path91, item, visitor) {
-      let ctrl = visitor(item, path91);
+    function _visit(path92, item, visitor) {
+      let ctrl = visitor(item, path92);
       if (typeof ctrl === "symbol")
         return ctrl;
       for (const field of ["key", "value"]) {
         const token = item[field];
         if (token && "items" in token) {
           for (let i = 0; i < token.items.length; ++i) {
-            const ci = _visit(Object.freeze(path91.concat([[field, i]])), token.items[i], visitor);
+            const ci = _visit(Object.freeze(path92.concat([[field, i]])), token.items[i], visitor);
             if (typeof ci === "number")
               i = ci - 1;
             else if (ci === BREAK)
@@ -6116,10 +6116,10 @@ var require_cst_visit = __commonJS({
             }
           }
           if (typeof ctrl === "function" && field === "key")
-            ctrl = ctrl(item, path91);
+            ctrl = ctrl(item, path92);
         }
       }
-      return typeof ctrl === "function" ? ctrl(item, path91) : ctrl;
+      return typeof ctrl === "function" ? ctrl(item, path92) : ctrl;
     }
     exports.visit = visit;
   }
@@ -7421,14 +7421,14 @@ var require_parser = __commonJS({
             case "scalar":
             case "single-quoted-scalar":
             case "double-quoted-scalar": {
-              const fs79 = this.flowScalar(this.type);
+              const fs80 = this.flowScalar(this.type);
               if (atNextItem || it.value) {
-                map.items.push({ start, key: fs79, sep: [] });
+                map.items.push({ start, key: fs80, sep: [] });
                 this.onKeyLine = true;
               } else if (it.sep) {
-                this.stack.push(fs79);
+                this.stack.push(fs80);
               } else {
-                Object.assign(it, { key: fs79, sep: [] });
+                Object.assign(it, { key: fs80, sep: [] });
                 this.onKeyLine = true;
               }
               return;
@@ -7556,13 +7556,13 @@ var require_parser = __commonJS({
             case "scalar":
             case "single-quoted-scalar":
             case "double-quoted-scalar": {
-              const fs79 = this.flowScalar(this.type);
+              const fs80 = this.flowScalar(this.type);
               if (!it || it.value)
-                fc.items.push({ start: [], key: fs79, sep: [] });
+                fc.items.push({ start: [], key: fs80, sep: [] });
               else if (it.sep)
-                this.stack.push(fs79);
+                this.stack.push(fs80);
               else
-                Object.assign(it, { key: fs79, sep: [] });
+                Object.assign(it, { key: fs80, sep: [] });
               return;
             }
             case "flow-map-end":
@@ -7885,8 +7885,8 @@ var init_event_stream = __esm({
         this.done = false;
         this.isComplete = isComplete;
         this.extractResult = extractResult;
-        this.finalResultPromise = new Promise((resolve43) => {
-          this.resolveFinalResult = resolve43;
+        this.finalResultPromise = new Promise((resolve44) => {
+          this.resolveFinalResult = resolve44;
         });
       }
       push(event) {
@@ -7919,7 +7919,7 @@ var init_event_stream = __esm({
           } else if (this.done) {
             return;
           } else {
-            const result3 = await new Promise((resolve43) => this.waiting.push(resolve43));
+            const result3 = await new Promise((resolve44) => this.waiting.push(resolve44));
             if (result3.done) return;
             yield result3.value;
           }
@@ -10012,12 +10012,12 @@ function validateRetryDelayMs(delayMs, options) {
   return delayMs;
 }
 function sleep2(ms, signal) {
-  return new Promise((resolve43, reject) => {
+  return new Promise((resolve44, reject) => {
     if (signal?.aborted) {
       reject(new Error("Request was aborted"));
       return;
     }
-    const timeout = setTimeout(resolve43, ms);
+    const timeout = setTimeout(resolve44, ms);
     signal?.addEventListener("abort", () => {
       clearTimeout(timeout);
       reject(new Error("Request was aborted"));
@@ -10377,7 +10377,7 @@ async function connectWebSocket(url, headers, signal, connectTimeoutMs = DEFAULT
   }
   const wsHeaders = headersToRecord(headers);
   delete wsHeaders["OpenAI-Beta"];
-  return new Promise((resolve43, reject) => {
+  return new Promise((resolve44, reject) => {
     let settled = false;
     let timeout;
     let socket;
@@ -10410,7 +10410,7 @@ async function connectWebSocket(url, headers, signal, connectTimeoutMs = DEFAULT
       if (settled) return;
       settled = true;
       cleanup();
-      resolve43(socket);
+      resolve44(socket);
     };
     const onError = (event) => {
       fail8(extractWebSocketError(event));
@@ -10577,9 +10577,9 @@ async function* parseWebSocket(socket, signal, idleTimeoutMs) {
   let sawCompletion = false;
   const wake = () => {
     if (!pending) return;
-    const resolve43 = pending;
+    const resolve44 = pending;
     pending = null;
-    resolve43();
+    resolve44();
   };
   const onMessage = (event) => {
     void (async () => {
@@ -10643,8 +10643,8 @@ async function* parseWebSocket(socket, signal, idleTimeoutMs) {
       }
       if (done) break;
       let timeout;
-      await new Promise((resolve43, reject) => {
-        pending = resolve43;
+      await new Promise((resolve44, reject) => {
+        pending = resolve44;
         if (idleTimeoutMs !== void 0 && idleTimeoutMs > 0) {
           timeout = setTimeout(() => {
             const error = new Error(`WebSocket idle timeout after ${idleTimeoutMs}ms`);
@@ -11424,7 +11424,7 @@ var init_values = __esm({
 var sleep4;
 var init_sleep = __esm({
   "node_modules/openai/internal/utils/sleep.mjs"() {
-    sleep4 = (ms) => new Promise((resolve43) => setTimeout(resolve43, ms));
+    sleep4 = (ms) => new Promise((resolve44) => setTimeout(resolve44, ms));
   }
 });
 
@@ -12585,8 +12585,8 @@ var init_api_promise = __esm({
     init_parse();
     APIPromise = class _APIPromise extends Promise {
       constructor(client, responsePromise, parseResponse2 = defaultParseResponse) {
-        super((resolve43) => {
-          resolve43(null);
+        super((resolve44) => {
+          resolve44(null);
         });
         this.responsePromise = responsePromise;
         this.parseResponse = parseResponse2;
@@ -12970,12 +12970,12 @@ var init_path = __esm({
   "node_modules/openai/internal/utils/path.mjs"() {
     init_error();
     EMPTY = /* @__PURE__ */ Object.freeze(/* @__PURE__ */ Object.create(null));
-    createPathTagFunction = (pathEncoder = encodeURIPath) => function path91(statics, ...params) {
+    createPathTagFunction = (pathEncoder = encodeURIPath) => function path92(statics, ...params) {
       if (statics.length === 1)
         return statics[0];
       let postPath = false;
       const invalidSegments = [];
-      const path92 = statics.reduce((previousValue, currentValue, index) => {
+      const path93 = statics.reduce((previousValue, currentValue, index) => {
         if (/[?#]/.test(currentValue)) {
           postPath = true;
         }
@@ -12992,7 +12992,7 @@ var init_path = __esm({
         }
         return previousValue + currentValue + (index === params.length ? "" : encoded);
       }, "");
-      const pathOnly = path92.split(/[?#]/, 1)[0];
+      const pathOnly = path93.split(/[?#]/, 1)[0];
       const invalidSegmentPattern = /(?<=^|\/)(?:\.|%2e){1,2}(?=\/|$)/gi;
       let match2;
       while ((match2 = invalidSegmentPattern.exec(pathOnly)) !== null) {
@@ -13013,10 +13013,10 @@ var init_path = __esm({
         }, "");
         throw new OpenAIError(`Path parameters result in path with invalid segments:
 ${invalidSegments.map((e) => e.error).join("\n")}
-${path92}
+${path93}
 ${underline}`);
       }
-      return path92;
+      return path93;
     };
     path84 = /* @__PURE__ */ createPathTagFunction(encodeURIPath);
   }
@@ -13208,12 +13208,12 @@ var init_EventStream = __esm({
         _EventStream_errored.set(this, false);
         _EventStream_aborted.set(this, false);
         _EventStream_catchingPromiseCreated.set(this, false);
-        __classPrivateFieldSet(this, _EventStream_connectedPromise, new Promise((resolve43, reject) => {
-          __classPrivateFieldSet(this, _EventStream_resolveConnectedPromise, resolve43, "f");
+        __classPrivateFieldSet(this, _EventStream_connectedPromise, new Promise((resolve44, reject) => {
+          __classPrivateFieldSet(this, _EventStream_resolveConnectedPromise, resolve44, "f");
           __classPrivateFieldSet(this, _EventStream_rejectConnectedPromise, reject, "f");
         }), "f");
-        __classPrivateFieldSet(this, _EventStream_endPromise, new Promise((resolve43, reject) => {
-          __classPrivateFieldSet(this, _EventStream_resolveEndPromise, resolve43, "f");
+        __classPrivateFieldSet(this, _EventStream_endPromise, new Promise((resolve44, reject) => {
+          __classPrivateFieldSet(this, _EventStream_resolveEndPromise, resolve44, "f");
           __classPrivateFieldSet(this, _EventStream_rejectEndPromise, reject, "f");
         }), "f");
         __classPrivateFieldGet2(this, _EventStream_connectedPromise, "f").catch(() => {
@@ -13297,11 +13297,11 @@ var init_EventStream = __esm({
        *   const message = await stream.emitted('message') // rejects if the stream errors
        */
       emitted(event) {
-        return new Promise((resolve43, reject) => {
+        return new Promise((resolve44, reject) => {
           __classPrivateFieldSet(this, _EventStream_catchingPromiseCreated, true, "f");
           if (event !== "error")
             this.once("error", reject);
-          this.once(event, resolve43);
+          this.once(event, resolve44);
         });
       }
       async done() {
@@ -14358,7 +14358,7 @@ var init_ChatCompletionStream = __esm({
               if (done) {
                 return { value: void 0, done: true };
               }
-              return new Promise((resolve43, reject) => readQueue.push({ resolve: resolve43, reject })).then((chunk2) => chunk2 ? { value: chunk2, done: false } : { value: void 0, done: true });
+              return new Promise((resolve44, reject) => readQueue.push({ resolve: resolve44, reject })).then((chunk2) => chunk2 ? { value: chunk2, done: false } : { value: void 0, done: true });
             }
             const chunk = pushQueue.shift();
             return { value: chunk, done: false };
@@ -15291,7 +15291,7 @@ var init_AssistantStream = __esm({
               if (done) {
                 return { value: void 0, done: true };
               }
-              return new Promise((resolve43, reject) => readQueue.push({ resolve: resolve43, reject })).then((chunk2) => chunk2 ? { value: chunk2, done: false } : { value: void 0, done: true });
+              return new Promise((resolve44, reject) => readQueue.push({ resolve: resolve44, reject })).then((chunk2) => chunk2 ? { value: chunk2, done: false } : { value: void 0, done: true });
             }
             const chunk = pushQueue.shift();
             return { value: chunk, done: false };
@@ -17516,7 +17516,7 @@ var init_ResponseStream = __esm({
               if (done) {
                 return { value: void 0, done: true };
               }
-              return new Promise((resolve43, reject) => readQueue.push({ resolve: resolve43, reject })).then((event2) => event2 ? { value: event2, done: false } : { value: void 0, done: true });
+              return new Promise((resolve44, reject) => readQueue.push({ resolve: resolve44, reject })).then((event2) => event2 ? { value: event2, done: false } : { value: void 0, done: true });
             }
             const event = pushQueue.shift();
             return { value: event, done: false };
@@ -18690,9 +18690,9 @@ var init_client = __esm({
         this.apiKey = token;
         return true;
       }
-      buildURL(path91, query, defaultBaseURL) {
+      buildURL(path92, query, defaultBaseURL) {
         const baseURL = !__classPrivateFieldGet2(this, _OpenAI_instances, "m", _OpenAI_baseURLOverridden).call(this) && defaultBaseURL || this.baseURL;
-        const url = isAbsoluteURL(path91) ? new URL(path91) : new URL(baseURL + (baseURL.endsWith("/") && path91.startsWith("/") ? path91.slice(1) : path91));
+        const url = isAbsoluteURL(path92) ? new URL(path92) : new URL(baseURL + (baseURL.endsWith("/") && path92.startsWith("/") ? path92.slice(1) : path92));
         const defaultQuery = this.defaultQuery();
         if (!isEmptyObj(defaultQuery)) {
           query = { ...defaultQuery, ...query };
@@ -18716,24 +18716,24 @@ var init_client = __esm({
        */
       async prepareRequest(request, { url, options }) {
       }
-      get(path91, opts) {
-        return this.methodRequest("get", path91, opts);
+      get(path92, opts) {
+        return this.methodRequest("get", path92, opts);
       }
-      post(path91, opts) {
-        return this.methodRequest("post", path91, opts);
+      post(path92, opts) {
+        return this.methodRequest("post", path92, opts);
       }
-      patch(path91, opts) {
-        return this.methodRequest("patch", path91, opts);
+      patch(path92, opts) {
+        return this.methodRequest("patch", path92, opts);
       }
-      put(path91, opts) {
-        return this.methodRequest("put", path91, opts);
+      put(path92, opts) {
+        return this.methodRequest("put", path92, opts);
       }
-      delete(path91, opts) {
-        return this.methodRequest("delete", path91, opts);
+      delete(path92, opts) {
+        return this.methodRequest("delete", path92, opts);
       }
-      methodRequest(method, path91, opts) {
+      methodRequest(method, path92, opts) {
         return this.request(Promise.resolve(opts).then((opts2) => {
-          return { method, path: path91, ...opts2 };
+          return { method, path: path92, ...opts2 };
         }));
       }
       request(options, remainingRetries = null) {
@@ -18837,8 +18837,8 @@ var init_client = __esm({
         }));
         return { response, options, controller, requestLogID, retryOfRequestLogID, startTime };
       }
-      getAPIList(path91, Page2, opts) {
-        return this.requestAPIList(Page2, opts && "then" in opts ? opts.then((opts2) => ({ method: "get", path: path91, ...opts2 })) : { method: "get", path: path91, ...opts });
+      getAPIList(path92, Page2, opts) {
+        return this.requestAPIList(Page2, opts && "then" in opts ? opts.then((opts2) => ({ method: "get", path: path92, ...opts2 })) : { method: "get", path: path92, ...opts });
       }
       requestAPIList(Page2, options) {
         const request = this.makeRequest(options, null, void 0);
@@ -18917,8 +18917,8 @@ var init_client = __esm({
       }
       async buildRequest(inputOptions, { retryCount = 0 } = {}) {
         const options = { ...inputOptions };
-        const { method, path: path91, query, defaultBaseURL } = options;
-        const url = this.buildURL(path91, query, defaultBaseURL);
+        const { method, path: path92, query, defaultBaseURL } = options;
+        const url = this.buildURL(path92, query, defaultBaseURL);
         if ("timeout" in options)
           validatePositiveInteger("timeout", options.timeout);
         options.timeout = options.timeout ?? this.timeout;
@@ -19101,7 +19101,7 @@ function createAbortError() {
   return error;
 }
 function abortableSleep(ms, signal) {
-  return new Promise((resolve43, reject) => {
+  return new Promise((resolve44, reject) => {
     if (signal?.aborted) {
       reject(createAbortError());
       return;
@@ -19113,7 +19113,7 @@ function abortableSleep(ms, signal) {
     const timeout = setTimeout(
       () => {
         signal?.removeEventListener("abort", onAbort);
-        resolve43();
+        resolve44();
       },
       Math.max(0, ms)
     );
@@ -20267,7 +20267,7 @@ ${rawMetadata}`;
 });
 
 // packages/coding-agent/src/extensions/agent-team-loop/index.ts
-import * as path90 from "node:path";
+import * as path91 from "node:path";
 
 // packages/coding-agent/src/extensions/agent-team-loop/pm/decision-tool.ts
 import { spawn as spawn2 } from "node:child_process";
@@ -29205,7 +29205,7 @@ async function acquireLock(lockPath, opts = {}) {
   throw new Error(`Could not acquire lock at ${lockPath}`);
 }
 function sleep(ms) {
-  return new Promise((resolve43) => setTimeout(resolve43, ms));
+  return new Promise((resolve44) => setTimeout(resolve44, ms));
 }
 
 // packages/coding-agent/src/extensions/agent-team-loop/shared/paths.ts
@@ -29862,9 +29862,9 @@ function decisionActorAllowed(dp, role) {
 function nonblank(value) {
   return typeof value === "string" && value.trim() !== "";
 }
-function fieldValue(material, path91) {
+function fieldValue(material, path92) {
   let value = material;
-  for (const name of path91.split(".")) {
+  for (const name of path92.split(".")) {
     if (!isRecord(value) || !Object.hasOwn(value, name)) return void 0;
     value = value[name];
   }
@@ -29943,10 +29943,10 @@ function validateDecisionMaterial(dp, material) {
   const issues = [];
   function checkKeys2(parent, prefix) {
     for (const [key, value] of Object.entries(parent)) {
-      const path91 = prefix + key;
-      if (!key.includes(".") && paths.includes(path91)) continue;
-      if (!key.includes(".") && paths.some((allowed) => allowed.startsWith(`${path91}.`)) && isRecord(value)) {
-        checkKeys2(value, `${path91}.`);
+      const path92 = prefix + key;
+      if (!key.includes(".") && paths.includes(path92)) continue;
+      if (!key.includes(".") && paths.some((allowed) => allowed.startsWith(`${path92}.`)) && isRecord(value)) {
+        checkKeys2(value, `${path92}.`);
       } else {
         issues.push({
           field: prefix.slice(0, -1) || "material",
@@ -29987,13 +29987,13 @@ function validateDecisionMaterial(dp, material) {
           issues.push({ field: `${field}.${key}`, rule: "must be nonblank" });
       const present = keys.slice(2).map((key) => item[key]).filter(nonblank);
       if (present.length) {
-        const path91 = JSON.stringify(
+        const path92 = JSON.stringify(
           present.map(
             (value) => value.trim().replace(/[ \t\r\n]+/g, " ").toLowerCase()
           )
         );
-        const previous = paths2.get(path91);
-        if (previous === void 0) paths2.set(path91, i);
+        const previous = paths2.get(path92);
+        if (previous === void 0) paths2.set(path92, i);
         else
           issues.push({
             field,
@@ -30053,41 +30053,41 @@ function preparationProblems(dp, material, preparation, context, materialRefIssu
   const choices = decisionChoices(dp, material);
   const covered = /* @__PURE__ */ new Set();
   for (const [i, item] of catalog.entries()) {
-    const path91 = `preparation.basis_catalog[${i}]`;
+    const path92 = `preparation.basis_catalog[${i}]`;
     if (!isRecord(item)) {
-      problems.push(path91);
+      problems.push(path92);
       continue;
     }
     if (Object.keys(item).some(
       (key) => key !== "finding_ids" && key !== "remaining_ids" && !entry.preparation.basisItemKeys.includes(key)
     ))
-      problems.push(path91);
+      problems.push(path92);
     for (const field2 of ["finding_ids", "remaining_ids"]) {
       const values = item[field2];
       if (values !== void 0 && (!Array.isArray(values) || values.length > 32 || values.some((id) => typeof id !== "string" || !/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(id)) || new Set(values).size !== values.length))
-        problems.push(`${path91}.${field2}`);
+        problems.push(`${path92}.${field2}`);
     }
-    if (!nonblank(item.id) || ids.has(item.id)) problems.push(`${path91}.id`);
+    if (!nonblank(item.id) || ids.has(item.id)) problems.push(`${path92}.id`);
     else ids.add(item.id);
-    if (!nonblank(item.text)) problems.push(`${path91}.text`);
+    if (!nonblank(item.text)) problems.push(`${path92}.text`);
     if (!Array.isArray(item.material_refs) || !item.material_refs.length || !item.material_refs.every((ref, index) => {
       const valid = nonblank(ref) && fieldValue(material, ref) !== void 0 && (Object.hasOwn(material, ref) || entry.modelStateFields?.includes(ref));
       if (!valid)
         referenceIssue(
-          `${path91}.material_refs[${index}]`,
+          `${path92}.material_refs[${index}]`,
           "must be a non-empty string referencing an existing field path in this material, without the material. prefix; repository file path:line belongs in evidence field values, not material_refs"
         );
       return valid;
     })) {
-      problems.push(`${path91}.material_refs`);
+      problems.push(`${path92}.material_refs`);
       if (!Array.isArray(item.material_refs) || !item.material_refs.length)
         referenceIssue(
-          `${path91}.material_refs`,
+          `${path92}.material_refs`,
           "must be a non-empty array of field paths in this material, without the material. prefix; repository file path:line belongs in evidence field values, not material_refs"
         );
     }
     const targets = item.applies_to;
-    const field = `${path91}.applies_to`;
+    const field = `${path92}.applies_to`;
     if (!Array.isArray(targets) || !targets.length) {
       problems.push(field);
       choiceIssues?.push({
@@ -31502,7 +31502,7 @@ async function waitForStart(statusFn, timeoutMs, stableMs, pollMs = 250) {
     } else {
       stableSince = null;
     }
-    await new Promise((resolve43) => setTimeout(resolve43, pollMs));
+    await new Promise((resolve44) => setTimeout(resolve44, pollMs));
   }
   return statusFn().running;
 }
@@ -31593,7 +31593,7 @@ async function restartSequence(isRunning, requestStop, start, waitUp, timeoutMs,
     requestStop();
     const deadline = Date.now() + timeoutMs;
     while (isRunning() && Date.now() < deadline) {
-      await new Promise((resolve43) => setTimeout(resolve43, pollMs));
+      await new Promise((resolve44) => setTimeout(resolve44, pollMs));
     }
     if (isRunning()) return "stop-failed";
   }
@@ -34778,7 +34778,7 @@ function spawnWithTimeout(argv, options = {}) {
   if (options.signal?.aborted)
     return Promise.resolve({ status: null, stdout: "", stderr: "", timedOut: false, error: "aborted-before-spawn" });
   const timeoutMs = options.timeoutMs ?? ASK_DECISION_TIMEOUT_MS;
-  return new Promise((resolve43) => {
+  return new Promise((resolve44) => {
     let settled = false;
     let stdout = "";
     let stderr = "";
@@ -34794,7 +34794,7 @@ function spawnWithTimeout(argv, options = {}) {
       options.signal?.removeEventListener("abort", onAbort);
       const result3 = { status, stdout, stderr, timedOut };
       if (spawnError !== void 0) result3.error = spawnError;
-      resolve43(result3);
+      resolve44(result3);
     };
     const append = (current, chunk) => {
       if (Buffer.byteLength(current, "utf8") >= MAX_CHILD_OUTPUT_BYTES) return current;
@@ -42206,14 +42206,14 @@ function flattenMaterialFields(material) {
   const out = {};
   const walk = (obj, prefix) => {
     for (const [key, value] of Object.entries(obj)) {
-      const path91 = prefix === "" ? key : `${prefix}.${key}`;
+      const path92 = prefix === "" ? key : `${prefix}.${key}`;
       if (isRecord6(value)) {
         const parent = asJsonValue(value);
-        if (parent !== void 0) out[path91] = parent;
-        walk(value, path91);
+        if (parent !== void 0) out[path92] = parent;
+        walk(value, path92);
       } else {
         const leaf = asJsonValue(value);
-        if (leaf !== void 0) out[path91] = leaf;
+        if (leaf !== void 0) out[path92] = leaf;
       }
     }
   };
@@ -42944,7 +42944,7 @@ async function manageProxy(project, action, model, deep = false) {
     if (!model || action !== "check") throw new Error("Select a Codex model before check --deep");
     args.push("--deep", "--model", model);
   }
-  return new Promise((resolve43, reject) => {
+  return new Promise((resolve44, reject) => {
     const child = spawn4(PYTHON_EXE, args, { windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
     let output = "";
     const timer = setTimeout(
@@ -42974,7 +42974,7 @@ async function manageProxy(project, action, model, deep = false) {
               result3.error ?? `Proxy check failed: login=${result3.login}, model=${result3.model_check ?? "not checked"}`
             )
           );
-        else resolve43(result3);
+        else resolve44(result3);
       } catch (error) {
         reject(error instanceof SyntaxError ? new Error(`Proxy manager failed (exit ${code})`) : error);
       }
@@ -45487,10 +45487,10 @@ function normalizeReadToken(raw) {
   if (/[\s|]/.test(raw) || raw.includes("://") || /[*?[\]{}<>~$]/.test(raw)) return void 0;
   const asWritten = raw.trim().replace(READ_LINE_SUFFIX_RE, "").replace(/\\/g, "/");
   if (asWritten === "" || !readPathExtOk(asWritten)) return void 0;
-  const path91 = READ_ABSOLUTE_RE.test(asWritten) ? asWritten : asWritten.toLowerCase();
-  if (READ_ABSOLUTE_RE.test(path91)) return { path: path91, asWritten, kind: "absolute" };
-  if (path91.includes("/")) return { path: path91, asWritten, kind: "relative" };
-  if (READ_BARE_NAME_RE.test(path91)) return { path: path91, asWritten, kind: "bare" };
+  const path92 = READ_ABSOLUTE_RE.test(asWritten) ? asWritten : asWritten.toLowerCase();
+  if (READ_ABSOLUTE_RE.test(path92)) return { path: path92, asWritten, kind: "absolute" };
+  if (path92.includes("/")) return { path: path92, asWritten, kind: "relative" };
+  if (READ_BARE_NAME_RE.test(path92)) return { path: path92, asWritten, kind: "bare" };
   return void 0;
 }
 function cardSectionSpans(lines) {
@@ -45574,8 +45574,8 @@ function declaredOutputs(sections, ownerKey) {
   }
   return { files, dirs };
 }
-function isDeclaredOutput(path91, outputs, ownerKey) {
-  const keyPath = keyRelative(path91, ownerKey);
+function isDeclaredOutput(path92, outputs, ownerKey) {
+  const keyPath = keyRelative(path92, ownerKey);
   if (outputs.files.has(keyPath) || outputs.dirs.includes(keyPath)) return true;
   return outputs.dirs.some((dir) => dir !== "" && keyPath.startsWith(`${dir}/`));
 }
@@ -51381,10 +51381,10 @@ var TuiBase = class _TuiBase extends Container {
    * @returns Promise containing the parsed RGB color, or undefined if it times out or fails to parse.
    */
   queryTerminalBackgroundColor({ timeoutMs }) {
-    return new Promise((resolve43) => {
+    return new Promise((resolve44) => {
       const query = {
         settled: false,
-        resolve: resolve43,
+        resolve: resolve44,
         timer: void 0
       };
       query.timer = setTimeout(() => {
@@ -51407,7 +51407,7 @@ var TuiBase = class _TuiBase extends Container {
    * `CSI ? 997 ; 1 n` for dark or `CSI ? 997 ; 2 n` for light.
    */
   queryTerminalColorScheme({ timeoutMs }) {
-    return new Promise((resolve43) => {
+    return new Promise((resolve44) => {
       let settled = false;
       let timer;
       let unsubscribe = () => {
@@ -51420,7 +51420,7 @@ var TuiBase = class _TuiBase extends Container {
           timer = void 0;
         }
         unsubscribe();
-        resolve43(scheme);
+        resolve44(scheme);
       };
       unsubscribe = this.onTerminalColorSchemeChange(settle);
       timer = setTimeout(() => settle(void 0), timeoutMs);
@@ -53712,19 +53712,19 @@ function buildSessionPath(entries, leafId, byId) {
   if (!leaf) {
     return [];
   }
-  const path91 = [];
+  const path92 = [];
   let current = leaf;
   while (current) {
-    path91.push(current);
+    path92.push(current);
     current = current.parentId ? index.get(current.parentId) : void 0;
   }
-  path91.reverse();
-  return path91;
+  path92.reverse();
+  return path92;
 }
-function getSessionContextSettings(path91) {
+function getSessionContextSettings(path92) {
   let thinkingLevel = "off";
   let model = null;
-  for (const entry of path91) {
+  for (const entry of path92) {
     if (entry.type === "thinking_level_change") {
       thinkingLevel = entry.thinkingLevel;
     } else if (entry.type === "model_change") {
@@ -53757,24 +53757,24 @@ function sessionEntryToContextMessages(entry) {
   return [];
 }
 function buildContextEntries(entries, leafId, byId) {
-  const path91 = buildSessionPath(entries, leafId, byId);
+  const path92 = buildSessionPath(entries, leafId, byId);
   let compaction = null;
-  for (const entry of path91) {
+  for (const entry of path92) {
     if (entry.type === "compaction") {
       compaction = entry;
     }
   }
   if (!compaction) {
-    return path91;
+    return path92;
   }
-  const compactionIdx = path91.findIndex((entry) => entry.id === compaction.id);
+  const compactionIdx = path92.findIndex((entry) => entry.id === compaction.id);
   if (compactionIdx < 0) {
-    return path91;
+    return path92;
   }
   const contextEntries = [compaction];
   let foundFirstKept = false;
   for (let i = 0; i < compactionIdx; i++) {
-    const entry = path91[i];
+    const entry = path92[i];
     if (entry.id === compaction.firstKeptEntryId) {
       foundFirstKept = true;
     }
@@ -53782,12 +53782,12 @@ function buildContextEntries(entries, leafId, byId) {
       contextEntries.push(entry);
     }
   }
-  contextEntries.push(...path91.slice(compactionIdx + 1));
+  contextEntries.push(...path92.slice(compactionIdx + 1));
   return contextEntries;
 }
 function buildSessionContext(entries, leafId, byId) {
-  const path91 = buildSessionPath(entries, leafId, byId);
-  const { thinkingLevel, model } = getSessionContextSettings(path91);
+  const path92 = buildSessionPath(entries, leafId, byId);
+  const { thinkingLevel, model } = getSessionContextSettings(path92);
   const messages2 = buildContextEntries(entries, leafId, byId).flatMap(sessionEntryToContextMessages);
   return { messages: messages2, thinkingLevel, model };
 }
@@ -54000,14 +54000,14 @@ function streamLocalCodex(model, context, options, project) {
       let pending = "";
       while (true) {
         const activeReader = reader;
-        const chunk = await new Promise((resolve43, reject) => {
+        const chunk = await new Promise((resolve44, reject) => {
           const abort = () => reject(signal.reason);
           if (signal.aborted) {
             abort();
             return;
           }
           signal.addEventListener("abort", abort, { once: true });
-          void activeReader.read().then(resolve43, reject).finally(() => signal.removeEventListener("abort", abort));
+          void activeReader.read().then(resolve44, reject).finally(() => signal.removeEventListener("abort", abort));
         });
         if (chunk.done) throw new Error("Local Codex relay ended before a result");
         pending += decoder.decode(chunk.value, { stream: true });
@@ -54235,7 +54235,7 @@ function projectNativeFileHistory(entry, maxBytes = DEFAULT_FILE_HISTORY_MAX_BYT
     /\n\n<(read-files|modified-files)>\n([\s\S]*?)\n<\/\1>/g,
     (block, tag, paths) => {
       const inventory = inventories[tag];
-      if (!paths.split("\n").every((path91) => inventory.has(path91))) return block;
+      if (!paths.split("\n").every((path92) => inventory.has(path92))) return block;
       bytes += Buffer.byteLength(block, "utf8");
       return "";
     }
@@ -54243,15 +54243,15 @@ function projectNativeFileHistory(entry, maxBytes = DEFAULT_FILE_HISTORY_MAX_BYT
   if (bytes <= maxBytes) return entry.summary;
   const modified = new Set(modifiedFiles);
   const ordered = /* @__PURE__ */ new Set([...readFiles, ...modifiedFiles]);
-  for (const path91 of recentPaths) {
-    if (!ordered.delete(path91)) continue;
-    ordered.add(path91);
+  for (const path92 of recentPaths) {
+    if (!ordered.delete(path92)) continue;
+    ordered.add(path92);
   }
   const keptRead = [];
   const keptModified = [];
-  for (const path91 of [...ordered].reverse()) {
-    const kept = modified.has(path91) ? keptModified : keptRead;
-    kept.push(path91);
+  for (const path92 of [...ordered].reverse()) {
+    const kept = modified.has(path92) ? keptModified : keptRead;
+    kept.push(path92);
     if (Buffer.byteLength(formatFileOperations(keptRead, keptModified), "utf8") > maxBytes) kept.pop();
   }
   return `${prose}${formatFileOperations(keptRead, keptModified)}
@@ -54268,10 +54268,10 @@ function projectFileHistoryMessages(messages2, entries, maxBytes = DEFAULT_FILE_
     if (entry.type === "message" && entry.message.role === "assistant") {
       for (const block of entry.message.content ?? []) {
         if (block.type !== "toolCall" || !["read", "write", "edit"].includes(block.name)) continue;
-        const path91 = block.arguments?.path;
-        if (typeof path91 !== "string") continue;
-        recentPaths.delete(path91);
-        recentPaths.add(path91);
+        const path92 = block.arguments?.path;
+        if (typeof path92 !== "string") continue;
+        recentPaths.delete(path92);
+        recentPaths.add(path92);
       }
     }
     if (entry.type !== "compaction" && entry.type !== "branch_summary") continue;
@@ -60774,11 +60774,11 @@ async function workerModeActivate(pi, options) {
     } catch {
       return;
     }
-    await new Promise((resolve43) => {
+    await new Promise((resolve44) => {
       const socket = createConnection(nativeReviewPipe);
       socket.setTimeout(1e3, () => socket.destroy());
       socket.on("error", () => socket.destroy());
-      socket.once("close", () => resolve43());
+      socket.once("close", () => resolve44());
       socket.once("connect", () => socket.end(frame));
     });
   }
@@ -62946,7 +62946,7 @@ async function callCli(cliEntry, name, args, opts) {
   const interpreter = resolveRagPython(opts.env);
   const server = cliEntry.cliEntry;
   if (opts.signal.aborted) throw cliError("timeout", server, name, "call cancelled before spawn");
-  return await new Promise((resolve43, reject) => {
+  return await new Promise((resolve44, reject) => {
     const child = spawn5(interpreter, argv, {
       cwd: cliEntry.dir,
       env: opts.env,
@@ -63004,7 +63004,7 @@ async function callCli(cliEntry, name, args, opts) {
           return;
         }
         try {
-          resolve43(JSON.parse(text));
+          resolve44(JSON.parse(text));
         } catch {
           reject(cliError("protocol", server, name, "cli stdout is not valid JSON", detail));
         }
@@ -63572,12 +63572,12 @@ async function runAgenticDone(projectDir, args, signal) {
     const repo = fs47.existsSync(markerPath) ? /^repo=(.+)$/m.exec(fs47.readFileSync(markerPath, "utf8"))?.[1]?.trim() : path56.join(projectDir, ".agents", "skills", "agentic-task");
     if (!repo || !path56.isAbsolute(repo))
       return { ok: false, output: "AgenticTask framework marker has no absolute repo path." };
-    const probe = await new Promise((resolve43, reject) => {
+    const probe = await new Promise((resolve44, reject) => {
       execFile(
         PYTHON_EXE,
         ["-X", "utf8", path56.join(repo, "scripts", "detect_root.py"), "--json"],
         { cwd: projectDir, encoding: "utf8", timeout: 1e4, windowsHide: true, signal },
-        (error, stdout) => error ? reject(error) : resolve43(stdout)
+        (error, stdout) => error ? reject(error) : resolve44(stdout)
       );
     });
     const { PROJECT_ROOT, PLATFORM_DIR } = JSON.parse(probe);
@@ -63591,26 +63591,26 @@ async function runAgenticDone(projectDir, args, signal) {
   const script = path56.join(dir, "advance_phase.py");
   const mw = findMwPy();
   if (mw) {
-    const preflight = await new Promise((resolve43) => {
+    const preflight = await new Promise((resolve44) => {
       execFile(
         PYTHON_EXE,
         ["-X", "utf8", mw, "decide", "sign", args[0], "--project", projectDir, "--for-done", "--json"],
         { cwd: projectDir, encoding: "utf8", timeout: 3e4, windowsHide: true, signal },
         (error, stdout, stderr) => {
-          resolve43({ ok: !error, output: `${stdout}${stderr}`.trim() || error?.message || "(no output)" });
+          resolve44({ ok: !error, output: `${stdout}${stderr}`.trim() || error?.message || "(no output)" });
         }
       );
     });
     if (!preflight.ok) return { ok: false, output: `Done sign-off blocked: ${preflight.output}` };
   }
-  return new Promise((resolve43) => {
+  return new Promise((resolve44) => {
     execFile(
       PYTHON_EXE,
       ["-X", "utf8", script, ...args],
       { cwd: projectDir, encoding: "utf8", timeout: 3e4, windowsHide: true, signal },
       (error, stdout, stderr) => {
         const output = `${stdout}${stderr}`.trim();
-        resolve43({ ok: !error, output: output || error?.message || "(no output)" });
+        resolve44({ ok: !error, output: output || error?.message || "(no output)" });
       }
     );
   });
@@ -69499,7 +69499,7 @@ function appendAuthorityEvent(devRoot, id, draft) {
   return event;
 }
 function sleep3(milliseconds) {
-  return new Promise((resolve43) => setTimeout(resolve43, milliseconds));
+  return new Promise((resolve44) => setTimeout(resolve44, milliseconds));
 }
 function lockIdentityFromStat(stat) {
   return { dev: stat.dev, ino: stat.ino, birthtimeMs: stat.birthtimeMs };
@@ -79327,12 +79327,12 @@ async function runOfflineSignoff(projectDir, key, readProof, signal) {
   });
   const address = `\\\\.\\pipe\\mw-local-sign-${process.pid}-${id}`;
   try {
-    await new Promise((resolve43, reject) => {
+    await new Promise((resolve44, reject) => {
       server.once("error", reject);
-      server.listen(address, resolve43);
+      server.listen(address, resolve44);
     });
     server.unref();
-    const run = (reconcile) => new Promise((resolve43) => {
+    const run = (reconcile) => new Promise((resolve44) => {
       const child = spawn6(PYTHON_EXE, [mw, "decide", "sign", key, "--project", projectDir, "--stdin", "--json"], {
         windowsHide: true,
         stdio: ["pipe", "pipe", "ignore"],
@@ -79344,7 +79344,7 @@ async function runOfflineSignoff(projectDir, key, readProof, signal) {
       });
       child.on("error", () => {
         clearTimeout(deadline);
-        resolve43(unavailable3);
+        resolve44(unavailable3);
       });
       child.stdout.setEncoding("utf8");
       child.stdout.on("data", (data) => {
@@ -79355,11 +79355,11 @@ async function runOfflineSignoff(projectDir, key, readProof, signal) {
         clearTimeout(deadline);
         try {
           const result4 = JSON.parse(stdout);
-          resolve43(
+          resolve44(
             result4 && typeof result4 === "object" && !Array.isArray(result4) ? result4 : unavailable3
           );
         } catch {
-          resolve43(unavailable3);
+          resolve44(unavailable3);
         }
       });
       child.stdin.end(
@@ -82252,8 +82252,79 @@ function registerToa(pi) {
   });
 }
 
-// packages/coding-agent/src/extensions/agent-team-loop/shared/workspace-engine-guard.ts
+// packages/coding-agent/src/extensions/agent-team-loop/shared/user-env-guard.ts
+import * as fs77 from "node:fs";
 import * as path87 from "node:path";
+var GUARD_EXPLANATION2 = "Agent sessions must not persistently mutate Windows User/Machine environment variables or registry Environment keys (mutating HKCU\\Environment\\Path can exceed the Windows Path limit and break global CLI tools such as pi/mw after reboot). Use process-scoped environment variables instead ($env:VAR = ..., export VAR=..., or SetEnvironmentVariable(..., 'Process')). Read-only queries are allowed.";
+var SETX_CMD_RE = /(?:^|[;&|(\n]\s*)(?:call\s+|&\s*)?["']?(?:[a-z]:[\\/][^"'\s]*[\\/])?setx(?:\.exe)?["']?(?=\s|$)/i;
+var DOTNET_SET_PERSISTENT_ENV_RE = /\bSetEnvironmentVariable\s*\([^)\n]*,\s*(?:["'](?:User|Machine)["']|\[?(?:System\.)?EnvironmentVariableTarget\]?::(?:User|Machine)\b|[12])\s*\)/i;
+var ENV_REG_KEY_RE = /(?:(?:HKCU|HKEY_CURRENT_USER):?[\\/]+Environment|(?:HKLM|HKEY_LOCAL_MACHINE):?[\\/]+SYSTEM[\\/]+CurrentControlSet[\\/]+Control[\\/]+Session Manager[\\/]+Environment|HKEY_CURRENT_USER\s*,\s*["']Environment["']|HKEY_LOCAL_MACHINE\s*,\s*["']SYSTEM[\\/]+CurrentControlSet[\\/]+Control[\\/]+Session Manager[\\/]+Environment["'])(?![\w-])/i;
+var REG_WRITE_CONSTRUCTS = [
+  { label: "reg write", re: /\breg(?:\.exe)?\s+(?:add|delete|import|restore)\b/i },
+  {
+    label: "powershell registry write",
+    re: /\b(?:set|new|remove|clear)-itemproperty\b|\b(?:new|remove)-item\b/i
+  },
+  {
+    label: "winreg write",
+    re: /\bwinreg\.(?:SetValue(?:Ex)?|DeleteValue|DeleteKey(?:Ex)?|CreateKey(?:Ex)?)\b/i
+  },
+  { label: "regedit import", re: /\bregedit(?:\.exe)?\s+[/-]s\b/i }
+];
+function checkUserEnvBashCommand(command) {
+  if (typeof command !== "string" || command === "") return { prohibited: false };
+  const reasons = [];
+  if (SETX_CMD_RE.test(command)) {
+    reasons.push("setx");
+  }
+  if (DOTNET_SET_PERSISTENT_ENV_RE.test(command)) {
+    reasons.push("Environment.SetEnvironmentVariable(User/Machine)");
+  }
+  if (ENV_REG_KEY_RE.test(command)) {
+    for (const item of REG_WRITE_CONSTRUCTS) {
+      if (item.re.test(command)) {
+        reasons.push(`${item.label} targeting Environment registry key`);
+      }
+    }
+  }
+  if (reasons.length === 0) return { prohibited: false };
+  return {
+    prohibited: true,
+    reason: `user-env-guard: blocked persistent environment mutation (${reasons.join(", ")}). ${GUARD_EXPLANATION2}`
+  };
+}
+function recordUserEnvBlockTrace(toolName, detail, taskPathEnv = process.env.PI_WORKER_TASK) {
+  if (!taskPathEnv) return;
+  try {
+    const dir = path87.dirname(path87.resolve(taskPathEnv));
+    fs77.mkdirSync(dir, { recursive: true });
+    const first = detail.split("\n")[0] ?? "";
+    fs77.appendFileSync(
+      path87.join(dir, "trace.log"),
+      `[USER_ENV_GUARD] ${(/* @__PURE__ */ new Date()).toISOString()} blocked tool=${toolName} command=${first}
+`,
+      "utf8"
+    );
+  } catch {
+  }
+}
+function registerUserEnvGuard(pi, env = process.env) {
+  env.DOTNET_ADD_GLOBAL_TOOLS_TO_PATH = "false";
+  pi.on("tool_call", (event) => {
+    if (event.toolName !== "bash") return void 0;
+    const command = event.input.command;
+    if (typeof command !== "string" || command === "") return void 0;
+    const verdict = checkUserEnvBashCommand(command);
+    if (verdict.prohibited) {
+      recordUserEnvBlockTrace(event.toolName, command);
+      return { block: true, reason: verdict.reason };
+    }
+    return void 0;
+  });
+}
+
+// packages/coding-agent/src/extensions/agent-team-loop/shared/workspace-engine-guard.ts
+import * as path88 from "node:path";
 function engineRootIdentity(config) {
   return config.engineRoot === null ? null : normalizeForCompare(config.controlRoot, config.engineRoot);
 }
@@ -82287,12 +82358,12 @@ function engineCopyBlockReason(config, cwd, command) {
     }
     if (commandPosition) {
       copying = copyCommands.has(
-        path87.basename(token.text.replaceAll("\\", "/")).toLowerCase().replace(/\.exe$/, "")
+        path88.basename(token.text.replaceAll("\\", "/")).toLowerCase().replace(/\.exe$/, "")
       );
       commandPosition = false;
       continue;
     }
-    const extension = path87.extname(token.text).toLowerCase();
+    const extension = path88.extname(token.text).toLowerCase();
     const source = token.verbatim ? token.text : /[$`~]/.test(token.text) ? void 0 : token.text.split(/[*?[{]/)[0];
     if (copying && source && (extension === "" || [".h", ".hpp", ".hh", ".cpp", ".c", ".cc", ".cxx", ".inl", ".ipp", ".cs", ".ixx", ".ush", ".usf"].includes(
       extension
@@ -82324,12 +82395,12 @@ ${lines.join("\n")}` };
       return { block: true, reason: `target-config-unusable: ${String(error)}` };
     }
     if (config.mode !== "dual") return void 0;
-    const cwd = detached ? typeof input.cwd === "string" ? path87.resolve(ctx.cwd, input.cwd) : config.controlRoot : ctx.cwd;
+    const cwd = detached ? typeof input.cwd === "string" ? path88.resolve(ctx.cwd, input.cwd) : config.controlRoot : ctx.cwd;
     const targets = [];
     let command;
     if (detached) {
       targets.push(
-        typeof input.run_dir === "string" ? path87.resolve(ctx.cwd, input.run_dir) : path87.join(cwd, ".mw", "runs")
+        typeof input.run_dir === "string" ? path88.resolve(ctx.cwd, input.run_dir) : path88.join(cwd, ".mw", "runs")
       );
       if (Array.isArray(input.cmd)) {
         const argv = input.cmd;
@@ -82360,9 +82431,9 @@ ${lines.join("\n")}` };
 
 // packages/coding-agent/src/extensions/agent-team-loop/shared/worktree-junction-guard.ts
 import { spawnSync as spawnSync11 } from "node:child_process";
-import * as fs77 from "node:fs";
+import * as fs78 from "node:fs";
 import * as os15 from "node:os";
-import * as path88 from "node:path";
+import * as path89 from "node:path";
 var MAX_SCAN_ENTRIES = 2e5;
 var GIT_GLOBAL_VALUE_OPTIONS = /* @__PURE__ */ new Set(["--git-dir", "--work-tree", "--namespace", "--exec-path"]);
 var ASSIGNMENT_RE = /^([^=\s]+)=(.*)$/;
@@ -82392,7 +82463,7 @@ function decideWorktreeRemove(command, cwd, env) {
         cwdMissing = expanded2.missing;
         effectiveCwd = void 0;
       } else if (effectiveCwd !== void 0) {
-        effectiveCwd = path88.resolve(effectiveCwd, expandTilde(expanded2.value));
+        effectiveCwd = path89.resolve(effectiveCwd, expandTilde(expanded2.value));
         cwdMissing = void 0;
       }
       continue;
@@ -82428,7 +82499,7 @@ function decideWorktreeRemove(command, cwd, env) {
     if (invocation.base !== void 0) {
       const expandedBase = expandToken(invocation.base, table);
       if (expandedBase.missing !== void 0) return unresolvedVerdict(expandedBase.missing, rawToken);
-      base = path88.resolve(effectiveCwd ?? cwd, expandTilde(expandedBase.value));
+      base = path89.resolve(effectiveCwd ?? cwd, expandTilde(expandedBase.value));
     }
     if (base === void 0) return unresolvedVerdict(cwdMissing ?? "cwd", rawToken);
     if (rawToken.includes("$(") || rawToken.includes("`")) return globVerdict(rawToken);
@@ -82438,7 +82509,7 @@ function decideWorktreeRemove(command, cwd, env) {
     if (hasGlobOrSubstitution(value)) return globVerdict(rawToken);
     if (hasTrailingSeparator(value)) return globVerdict(rawToken);
     if (isBareName(value)) return decideBareName(value, base);
-    return scanVerdict(path88.resolve(base, expandTilde(value)));
+    return scanVerdict(path89.resolve(base, expandTilde(value)));
   }
   return notRemove();
 }
@@ -82471,7 +82542,7 @@ function registerWorktreeJunctionGuard(pi) {
 function scanTree(root) {
   let rootStat;
   try {
-    rootStat = fs77.lstatSync(root);
+    rootStat = fs78.lstatSync(root);
   } catch (err) {
     if (errorCode(err) === "ENOENT") return { absent: true, hits: [] };
     return { absent: false, hits: [], error: errorCode(err) };
@@ -82484,17 +82555,17 @@ function scanTree(root) {
     const dir = stack.pop() ?? "";
     let listing;
     try {
-      listing = fs77.readdirSync(dir, { withFileTypes: true });
+      listing = fs78.readdirSync(dir, { withFileTypes: true });
     } catch (err) {
       return { absent: false, hits, error: errorCode(err) };
     }
     for (const entry of listing) {
       entries += 1;
       if (entries > MAX_SCAN_ENTRIES) return { absent: false, hits, error: "entry-budget" };
-      const full = path88.join(dir, entry.name);
+      const full = path89.join(dir, entry.name);
       let isLink2;
       try {
-        isLink2 = fs77.lstatSync(full).isSymbolicLink();
+        isLink2 = fs78.lstatSync(full).isSymbolicLink();
       } catch (err) {
         return { absent: false, hits, error: errorCode(err) };
       }
@@ -82523,7 +82594,7 @@ function deleteScanRoot(value) {
   const prefix = value.slice(0, match2.index);
   if (prefix === "") return ".";
   if (/[\\/]$/.test(prefix)) return prefix;
-  return path88.dirname(prefix);
+  return path89.dirname(prefix);
 }
 function decideDeletePenetration(rawToken, base, cwdMissing, table) {
   const expanded = expandToken(rawToken, table);
@@ -82534,7 +82605,7 @@ function decideDeletePenetration(rawToken, base, cwdMissing, table) {
   if (!hasPenetratingForm(value)) return notRemove();
   if (value.includes("$(") || value.includes("`")) return deleteGlobVerdict(rawToken);
   if (base === void 0) return unresolvedVerdict(cwdMissing ?? "cwd", rawToken);
-  const target = path88.resolve(base, expandTilde(deleteScanRoot(value)));
+  const target = path89.resolve(base, expandTilde(deleteScanRoot(value)));
   const outcome2 = scanTree(target);
   if (outcome2.absent) return { block: false, hits: [], basis: "target-absent", target };
   if (outcome2.error !== void 0) return scanErrorVerdict(target, outcome2.error, outcome2.hits);
@@ -82553,20 +82624,20 @@ function isRegisteredWorktree(target) {
   return matches2 === 1;
 }
 function canonicalComparePath(value) {
-  const dir = path88.dirname(value);
+  const dir = path89.dirname(value);
   let realDir;
   try {
-    realDir = fs77.realpathSync.native(dir);
+    realDir = fs78.realpathSync.native(dir);
   } catch {
-    realDir = path88.resolve(dir);
+    realDir = path89.resolve(dir);
   }
-  const joined = path88.join(realDir, path88.basename(value));
+  const joined = path89.join(realDir, path89.basename(value));
   return process.platform === "win32" ? joined.toLowerCase() : joined;
 }
 function decideBareName(token, base) {
   const listing = listWorktrees(base);
   if (listing.error !== void 0) return scanErrorVerdict(void 0, listing.error, []);
-  const matches2 = (listing.paths ?? []).filter((p) => path88.basename(p).toLowerCase() === token.toLowerCase());
+  const matches2 = (listing.paths ?? []).filter((p) => path89.basename(p).toLowerCase() === token.toLowerCase());
   if (matches2.length === 0) return { block: false, hits: [], basis: "target-absent" };
   if (matches2.length > 1) {
     return {
@@ -82576,7 +82647,7 @@ function decideBareName(token, base) {
       basis: "bare-name-ambiguous"
     };
   }
-  return scanVerdict(path88.resolve(matches2[0] ?? ""));
+  return scanVerdict(path89.resolve(matches2[0] ?? ""));
 }
 function listWorktrees(base) {
   const result3 = spawnSync11("git", ["-C", base, "worktree", "list", "--porcelain"], {
@@ -82692,7 +82763,7 @@ function parseDeleteInvocation(words) {
   return collectOperands(words.slice(1));
 }
 function basenameLower(word) {
-  const base = path88.basename(word).toLowerCase();
+  const base = path89.basename(word).toLowerCase();
   return base.endsWith(".exe") ? base.slice(0, -4) : base;
 }
 function createVarTable(env) {
@@ -82796,7 +82867,7 @@ function isBareName(value) {
 }
 function expandTilde(value) {
   if (value === "~") return os15.homedir();
-  if (value.startsWith("~/") || value.startsWith("~\\")) return path88.join(os15.homedir(), value.slice(2));
+  if (value.startsWith("~/") || value.startsWith("~\\")) return path89.join(os15.homedir(), value.slice(2));
   return value;
 }
 function notRemove() {
@@ -82850,7 +82921,7 @@ ${prescriptions.join("\n")}`;
 }
 function readLinkTarget(link) {
   try {
-    return stripExtendedPrefix(fs77.readlinkSync(link));
+    return stripExtendedPrefix(fs78.readlinkSync(link));
   } catch {
     return "<unreadable>";
   }
@@ -82879,11 +82950,11 @@ function recordWorktreeGuardBlockTrace(toolName, detail) {
   const taskPath = process.env.PI_WORKER_TASK;
   if (!taskPath) return;
   try {
-    const dir = path88.dirname(path88.resolve(taskPath));
-    fs77.mkdirSync(dir, { recursive: true });
+    const dir = path89.dirname(path89.resolve(taskPath));
+    fs78.mkdirSync(dir, { recursive: true });
     const first = detail.split("\n")[0] ?? "";
-    fs77.appendFileSync(
-      path88.join(dir, "trace.log"),
+    fs78.appendFileSync(
+      path89.join(dir, "trace.log"),
       `[WORKTREE_GUARD] ${(/* @__PURE__ */ new Date()).toISOString()} blocked tool=${toolName} target=${first}
 `,
       "utf8"
@@ -82893,16 +82964,16 @@ function recordWorktreeGuardBlockTrace(toolName, detail) {
 }
 
 // packages/coding-agent/src/extensions/agent-team-loop/shared/xkey-gate-guard.ts
-import * as fs78 from "node:fs";
+import * as fs79 from "node:fs";
 import * as os16 from "node:os";
-import * as path89 from "node:path";
+import * as path90 from "node:path";
 var IS_WIN324 = process.platform === "win32";
 var ENV_GATE_ROOT2 = "MW_XKEY_GATE_ROOT";
 var AGENTICDOC_DIR3 = ".agenticdoc";
 var AUTOPILOT_DIR = "_autopilot";
 var XKEY_DIR = "xkey";
 var AUTOPILOT_DIR_FRAGMENT = `${AGENTICDOC_DIR3}/${AUTOPILOT_DIR}`;
-var GUARD_EXPLANATION2 = "Autopilot state (.agenticdoc/_autopilot/**) is the conductor's audit and control channel: gates/** are answered only by a human (via the /autopilot gate console or by editing the file from outside the agent), and timeline.jsonl / config.json / auto-decisions.jsonl are written only by the conductor. An agent tool call must not write them. To propose a change, write .agenticdoc/_autopilot/xkey/evidence/<request_id>/proposal.md instead - the conductor validates proposals and applies them; ledger.json and tickets/ stay with the conductor. Reads remain allowed.";
+var GUARD_EXPLANATION3 = "Autopilot state (.agenticdoc/_autopilot/**) is the conductor's audit and control channel: gates/** are answered only by a human (via the /autopilot gate console or by editing the file from outside the agent), and timeline.jsonl / config.json / auto-decisions.jsonl are written only by the conductor. An agent tool call must not write them. To propose a change, write .agenticdoc/_autopilot/xkey/evidence/<request_id>/proposal.md instead - the conductor validates proposals and applies them; ledger.json and tickets/ stay with the conductor. Reads remain allowed.";
 function fold6(p) {
   return IS_WIN324 ? p.toLowerCase() : p;
 }
@@ -82924,33 +82995,33 @@ function guardedFragmentPresent(scan, fragment) {
 function expandTildePath3(p) {
   if (p === "~") return os16.homedir();
   if (p.startsWith("~/") || p.startsWith("~\\")) {
-    return path89.join(os16.homedir(), p.slice(2));
+    return path90.join(os16.homedir(), p.slice(2));
   }
   return p;
 }
 function resolveXkeyGateRoot(env = process.env) {
   const raw = env[ENV_GATE_ROOT2];
   if (typeof raw === "string" && raw !== "") {
-    return path89.resolve(expandTildePath3(raw));
+    return path90.resolve(expandTildePath3(raw));
   }
   return process.cwd();
 }
 function xkeyGuardedDir(root) {
-  return path89.join(root, AGENTICDOC_DIR3, AUTOPILOT_DIR);
+  return path90.join(root, AGENTICDOC_DIR3, AUTOPILOT_DIR);
 }
 function xkeySubtreeDir(root) {
-  return path89.join(xkeyGuardedDir(root), XKEY_DIR);
+  return path90.join(xkeyGuardedDir(root), XKEY_DIR);
 }
 function isUnder2(parent, child) {
-  const p = fold6(path89.normalize(parent));
-  const c = fold6(path89.normalize(child));
+  const p = fold6(path90.normalize(parent));
+  const c = fold6(path90.normalize(child));
   if (c === p) return true;
-  const prefix = p.endsWith(path89.sep) ? p : p + path89.sep;
+  const prefix = p.endsWith(path90.sep) ? p : p + path90.sep;
   return c.startsWith(prefix);
 }
 function isXkeyGatePath(root, rawPath, cwd = process.cwd()) {
   if (typeof rawPath !== "string" || rawPath === "") return false;
-  const target = path89.resolve(cwd, expandTildePath3(rawPath));
+  const target = path90.resolve(cwd, expandTildePath3(rawPath));
   if (isUnder2(xkeyGuardedDir(root), target) && !isUnder2(xkeySubtreeDir(root), target)) return true;
   return guardedFragmentPresent(toForwardSlashes3(fold6(target)), AUTOPILOT_DIR_FRAGMENT);
 }
@@ -82966,7 +83037,7 @@ function checkXkeyGateBashCommand(root, command) {
   const scan = toForwardSlashes3(fold6(command));
   const refs = [];
   if (guardedFragmentPresent(scan, AUTOPILOT_DIR_FRAGMENT)) refs.push(AUTOPILOT_DIR_FRAGMENT);
-  const dirFrag = toForwardSlashes3(fold6(path89.normalize(xkeyGuardedDir(root))));
+  const dirFrag = toForwardSlashes3(fold6(path90.normalize(xkeyGuardedDir(root))));
   if (dirFrag !== AUTOPILOT_DIR_FRAGMENT && guardedFragmentPresent(scan, dirFrag)) refs.push(dirFrag);
   if (refs.length === 0) return { prohibited: false };
   const constructs = [];
@@ -82982,17 +83053,17 @@ function checkXkeyGateBashCommand(root, command) {
   if (constructs.length === 0) return { prohibited: false };
   return {
     prohibited: true,
-    reason: `xkey-gate-guard: blocked a bash command referencing the autopilot directory (${refs.join(", ")}) with a write construct (${constructs.join(", ")}). ${GUARD_EXPLANATION2}`
+    reason: `xkey-gate-guard: blocked a bash command referencing the autopilot directory (${refs.join(", ")}) with a write construct (${constructs.join(", ")}). ${GUARD_EXPLANATION3}`
   };
 }
 function recordXkeyGateBlockTrace(toolName, detail, taskPathEnv = process.env.PI_WORKER_TASK) {
   if (!taskPathEnv) return;
   try {
-    const dir = path89.dirname(path89.resolve(taskPathEnv));
-    fs78.mkdirSync(dir, { recursive: true });
+    const dir = path90.dirname(path90.resolve(taskPathEnv));
+    fs79.mkdirSync(dir, { recursive: true });
     const first = detail.split("\n")[0] ?? "";
-    fs78.appendFileSync(
-      path89.join(dir, "trace.log"),
+    fs79.appendFileSync(
+      path90.join(dir, "trace.log"),
       `[XKEY_GATE] ${(/* @__PURE__ */ new Date()).toISOString()} blocked tool=${toolName} target=${first}
 `,
       "utf8"
@@ -83009,7 +83080,7 @@ function registerXkeyGateGuard(pi) {
         recordXkeyGateBlockTrace(event.toolName, rawPath);
         return {
           block: true,
-          reason: `xkey-gate-guard: blocked ${event.toolName} of ${rawPath}. ${GUARD_EXPLANATION2}`
+          reason: `xkey-gate-guard: blocked ${event.toolName} of ${rawPath}. ${GUARD_EXPLANATION3}`
         };
       }
       return void 0;
@@ -83093,11 +83164,11 @@ function checkDecisionSignoffBashCommand(command) {
 function recordDecisionSignoffBlockTrace(toolName, detail, taskPathEnv = process.env.PI_WORKER_TASK) {
   if (!taskPathEnv) return;
   try {
-    const dir = path89.dirname(path89.resolve(taskPathEnv));
-    fs78.mkdirSync(dir, { recursive: true });
+    const dir = path90.dirname(path90.resolve(taskPathEnv));
+    fs79.mkdirSync(dir, { recursive: true });
     const first = detail.split("\n")[0] ?? "";
-    fs78.appendFileSync(
-      path89.join(dir, "trace.log"),
+    fs79.appendFileSync(
+      path90.join(dir, "trace.log"),
       `${DECISION_SIGNOFF_TRACE_MARKER} ${(/* @__PURE__ */ new Date()).toISOString()} blocked tool=${toolName} target=${first}
 `,
       "utf8"
@@ -83197,12 +83268,13 @@ async function compose(pi) {
   registerModelConcurrency(pi);
   registerContextPolicy(pi);
   registerProtectedConfigGuard(pi);
+  registerUserEnvGuard(pi);
   registerXkeyGateGuard(pi);
   registerDecisionSignoffGuard(pi);
   registerImplementationGate(pi);
   registerWorktreeJunctionGuard(pi);
   const taskPath = process.env.PI_WORKER_TASK;
-  const projectDir = taskPath ? controlRootFromTaskPath(path90.resolve(taskPath)) : process.cwd();
+  const projectDir = taskPath ? controlRootFromTaskPath(path91.resolve(taskPath)) : process.cwd();
   registerWorkspaceEngineGuard(pi, projectDir);
   const host = new ProductionRuntimeHost(projectDir);
   registerProductionRuntimeEvents(pi, host, taskPath ? void 0 : { pmStage: { projectDir } });

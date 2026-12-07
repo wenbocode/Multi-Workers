@@ -221,11 +221,15 @@ def _marker_data(
 
 
 def _child_env() -> dict:
-    """Env for the user command: the caller's env plus, on win32 only, the
-    console guard (MW_CONSOLE_GUARD=1 + PYTHONPATH prefix). Skipped when
-    MW_CONSOLE_GUARD=0 is already set, and skipped on posix (design D-002:
-    explicit skip avoids PYTHONPATH pollution; the guard is win32-only)."""
+    """Env for the user command: the caller's env with
+    DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=false (prevents ephemeral DOTNET_CLI_HOME
+    runs from polluting HKCU\\Environment\\Path) plus, on win32 only, the
+    console guard (MW_CONSOLE_GUARD=1 + PYTHONPATH prefix). Console guard is
+    skipped when MW_CONSOLE_GUARD=0 is already set, and skipped on posix
+    (design D-002: explicit skip avoids PYTHONPATH pollution; the guard is
+    win32-only)."""
     env = dict(os.environ)
+    env["DOTNET_ADD_GLOBAL_TOOLS_TO_PATH"] = "false"
     if sys.platform != "win32":
         return env
     if os.environ.get("MW_CONSOLE_GUARD", "").strip() == "0":

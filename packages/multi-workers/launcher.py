@@ -742,7 +742,17 @@ def _build_env(
 
     ``rag_config`` only widens the credential strip set (``_stripped_env``);
     RAG injection itself is the post-step ``inject_rag_env`` so none of the
-    six return paths below needs to know about RAG (D-010)."""
+    six return paths below needs to know about RAG (D-010). Always forces
+    ``DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=false`` so ephemeral DOTNET_CLI_HOME runs
+    inside workers cannot append to the host user's persistent PATH."""
+    env = _build_env_base(entry, config, rag_config)
+    env["DOTNET_ADD_GLOBAL_TOOLS_TO_PATH"] = "false"
+    return env
+
+
+def _build_env_base(
+    entry: dict[str, str], config: dict, rag_config: dict | None = None
+) -> dict[str, str]:
     cli = entry["cli"].lower()
     provider = entry.get("provider", "").strip()
 

@@ -4435,6 +4435,76 @@ def _gates_text_alerted(section: dict) -> bool:
 # run permanently red (a stale alert is a new false-positive surface).
 TREE_WATCH_ISSUE_WINDOW_SEC = 3600
 
+# Windows drops HKCU\Environment\Path on login/reboot once it grows past the
+# shell expansion budget (2026-12-07 incident: 6,252 chars from 46 ephemeral
+# DOTNET_CLI_HOME runs broke `pi`/`mw` after reboot). Flag early at 2048 chars.
+USER_PATH_ISSUE_LENGTH = 2048
+_EPHEMERAL_DOTNET_TOOLS_RE = re.compile(
+    r"[\\/](\.agenticdoc|\.mw|Intermediate)[\\/].*[\\/]\.dotnet[\\/]tools$",
+    re.IGNORECASE,
+)
+
+
+def _read_windows_user_path() -> tuple[str | None, str | None]:
+    """Read raw HKCU\\Environment\\Path on Windows. Returns (value, error)."""
+    try:
+        import winreg
+    except ImportError as exc:
+        return None, str(exc)
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
+            value, _reg_type = winreg.QueryValueEx(key, "Path")
+            return str(value or ""), None
+    except FileNotFoundError:
+        return "", None
+    except OSError as exc:
+        return None, str(exc)
+
+
+def _doctor_user_path(
+    raw_path: str | None = None,
+    *,
+    is_win32: bool | None = None,
+) -> dict:
+    """Inspect Windows HKCU\\Environment\\Path for bloat or ephemeral
+    .dotnet\\tools pollution. ``raw_path`` and ``is_win32`` are injectable for
+    deterministic cross-platform tests."""
+    win32 = (sys.platform == "win32") if is_win32 is None else is_win32
+    if not win32:
+        return {
+            "applicable": False,
+            "length": 0,
+            "threshold": USER_PATH_ISSUE_LENGTH,
+            "polluted_entries": [],
+            "oversized": False,
+            "error": None,
+        }
+    if raw_path is None:
+        raw_path, err = _read_windows_user_path()
+        if err is not None or raw_path is None:
+            return {
+                "applicable": True,
+                "length": 0,
+                "threshold": USER_PATH_ISSUE_LENGTH,
+                "polluted_entries": [],
+                "oversized": False,
+                "error": err or "unreadable",
+            }
+    entries = [part.strip() for part in raw_path.split(";") if part.strip()]
+    polluted = [
+        entry
+        for entry in entries
+        if _EPHEMERAL_DOTNET_TOOLS_RE.search(entry.rstrip("\\/"))
+    ]
+    return {
+        "applicable": True,
+        "length": len(raw_path),
+        "threshold": USER_PATH_ISSUE_LENGTH,
+        "polluted_entries": polluted,
+        "oversized": len(raw_path) > USER_PATH_ISSUE_LENGTH,
+        "error": None,
+    }
+
 
 def _doctor_issues(report: dict) -> tuple[list[str], list[str]]:
     issues: list[str] = []
@@ -4829,6 +4899,22 @@ def _doctor_issues(report: dict) -> tuple[list[str], list[str]]:
                 f"{tree_watch.state_path(watched_project)} and clear leftovers with "
                 "'mw worktree rm'"
             )
+    user_path = report.get("user_path") or {}
+    if user_path.get("applicable"):
+        if user_path.get("oversized"):
+            issues.append(
+                f"user-path-oversized: HKCU\\Environment\\Path is {user_path.get('length')} chars "
+                f"(threshold {user_path.get('threshold', USER_PATH_ISSUE_LENGTH)}) - Windows drops "
+                "oversized User Path on login/reboot, breaking global pi/mw; remove stale or "
+                "ephemeral entries from User Path"
+            )
+        polluted = user_path.get("polluted_entries") or []
+        if polluted:
+            issues.append(
+                f"user-path-polluted: HKCU\\Environment\\Path contains {len(polluted)} ephemeral "
+                f".dotnet\\tools entry(ies) (first: {polluted[0]}) - remove them from User Path "
+                "and keep DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=false in managed runs"
+            )
     return issues, suggestions
 
 
@@ -4884,6 +4970,7 @@ def doctor_report(
     # Built here (the doctor assembly face) so `_doctor_issues` only consumes a
     # section and remains silent when handed a minimal report.
     report["activation"] = _doctor_activation(project_dir)
+    report["user_path"] = _doctor_user_path()
     issues, suggestions = _doctor_issues(report)
     report["summary"] = {"healthy": not issues, "issues": issues, "suggestions": suggestions}
     return report
@@ -5077,6 +5164,16 @@ def format_doctor_text(report: dict) -> str:
             lines.append("pi_shell: not applicable (non-Windows)")
         else:
             lines.append(f"pi_shell: {status} — {pi_shell.get('detail')}")
+    user_path = report.get("user_path")
+    if user_path and user_path.get("applicable"):
+        polluted = user_path.get("polluted_entries") or []
+        if user_path.get("error"):
+            lines.append(f"user_path: UNREADABLE ({user_path['error']})")
+        elif user_path.get("oversized") or polluted:
+            lines.append(
+                f"user_path: ALERT length={user_path.get('length')}/{user_path.get('threshold')} "
+                f"polluted_dotnet_tools={len(polluted)}"
+            )
     # dispatch model config row (silent when nothing is configured)
     dispatch = report.get("dispatch")
     if dispatch is not None and dispatch.get("exists"):
