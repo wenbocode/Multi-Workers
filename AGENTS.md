@@ -43,6 +43,8 @@
 ## Multi-Workers 运行版本
 
 - 项目运行默认使用用户级全局 `mw` 和 `pi`。只有用户明确授权时，才用工作树、旧包或其他版本覆盖项目的运行版本，或切换全局默认包。
+- 用户授权的“全局安装 / 更新全局默认包”必须执行全量快照安装，唯一入口为 `python packages/multi-workers/install_global_mw.py`（从指定 git ref 默认 `HEAD` 导出干净快照、同步全部 `packages/*/dist` 与 `node_modules/@earendil-works/*`、统一切换 `mw`/`pi`/`mw_version.py`/`agent-team-loop.js`/`.mw-py-path`/`.mw-pm-state-path` 六个入口并做 tracked `.py` 与扩展 bundle SHA-256 零漂移校验）。禁止以旧 release 为 `parent_release` 做局部文件 overlay，以免 JS 扩展与 Python 宿主版本错配。
+- 单窗口临时指定版本不改全局默认：在目标终端设置 `MW_PY=<目标版本>/packages/multi-workers/mw.py`，直接启动目标版本的 `packages/coding-agent/dist/cli.js --no-extensions -e <目标版本>/packages/multi-workers/dist/extensions/agent-team-loop.js`。
 - 仓库快捷入口应转发至全局入口。在 pi 窗口用 `/mw version` 核对全局默认、当前窗口和已注册窗口的实际运行路径。
 
 ## Dependency and Install Security

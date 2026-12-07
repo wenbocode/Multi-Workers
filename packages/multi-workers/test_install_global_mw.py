@@ -1,0 +1,176 @@
+"""End-to-end tests for packages/multi-workers/install_global_mw.py."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+import pytest
+
+import install_global_mw
+
+SCRIPT = Path(__file__).resolve().with_name("install_global_mw.py")
+
+
+def _write(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _git(repo: Path, *args: str) -> str:
+    res = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return res.stdout.strip()
+
+
+def _make_fake_repo(root: Path, *, py_version: str = "v1", bundle_text: str = "export default () => 'v1';\n") -> Path:
+    repo = root / "repo"
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test User")
+
+    # Tracked multi-workers Python files
+    _write(repo / "packages" / "multi-workers" / "mw.py", f'VERSION = "{py_version}"\n')
+    _write(repo / "packages" / "multi-workers" / "pm_state.py", f'STATE = "{py_version}"\n')
+    _write(repo / "packages" / "multi-workers" / "scope_review.py", f'SPEC_LINES = 2  # {py_version}\n')
+    _write(repo / "packages" / "multi-workers" / "mw_version.py", f'MW_VER = "{py_version}"\n')
+    _write(repo / "packages" / "multi-workers" / "autopilot" / "conductor.py", f'COND = "{py_version}"\n')
+
+    # Workspace packages + package.json
+    for pkg_name, pkg_rel in install_global_mw.WORKSPACE_PACKAGES.items():
+        _write(
+            repo / "packages" / pkg_rel / "package.json",
+            json.dumps({"name": f"@earendil-works/{pkg_name}", "version": "0.83.0"}),
+        )
+
+    # .agenticdoc should be excluded from release snapshot
+    _write(repo / ".agenticdoc" / "goal.md", "# secret repo process state\n")
+
+    # Built dist directories (gitignored or tracked)
+    for rel in install_global_mw.DIST_SUBDIRS:
+        _write(repo / "packages" / rel / "index.js", f"// dist {rel} {py_version}\n")
+    _write(repo / "packages" / "coding-agent" / "dist" / "cli.js", f"// cli {py_version}\n")
+    _write(repo / install_global_mw.EXTENSION_BUNDLE_REL, bundle_text)
+
+    # Fake third-party node_modules
+    _write(repo / "node_modules" / "some-dep" / "index.js", "module.exports = 1;\n")
+    _write(repo / "node_modules" / "@earendil-works" / "pi-tui" / "stale.txt", "stale\n")
+
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", f"commit {py_version}")
+    return repo
+
+
+def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), *args],
+        capture_output=True,
+        text=True,
+        errors="replace",
+    )
+
+
+def test_full_global_install_and_second_release_backup(tmp_path: Path) -> None:
+    repo = _make_fake_repo(tmp_path, py_version="v1", bundle_text="export default () => 'v1';\n")
+    home = tmp_path / "home"
+    home.mkdir()
+
+    # Dry-run writes nothing to home
+    dry = _run_cli("--repo", str(repo), "--home", str(home), "--dry-run", "--json")
+    assert dry.returncode == 0, dry.stderr
+    dry_info = json.loads(dry.stdout)
+    assert dry_info["dry_run"] is True
+    assert dry_info["mode"] == "full-head-snapshot"
+    assert not (home / ".local").exists()
+    assert not (home / ".pi").exists()
+
+    # First full install
+    res1 = _run_cli("--repo", str(repo), "--home", str(home), "--json")
+    assert res1.returncode == 0, res1.stderr
+    manifest1 = json.loads(res1.stdout)
+    assert manifest1["mode"] == "full-head-snapshot"
+    assert manifest1["verified_python_files"] == 5
+    assert manifest1["pi_version"] == "0.83.0"
+
+    release1 = Path(manifest1["active"])
+    assert release1.is_dir()
+    assert not (release1 / ".agenticdoc").exists()
+    assert (release1 / "packages" / "multi-workers" / "scope_review.py").read_text(encoding="utf-8") == (
+        "SPEC_LINES = 2  # v1\n"
+    )
+    # @earendil-works/pi-tui refreshed cleanly from release packages (no stale.txt)
+    assert not (release1 / "node_modules" / "@earendil-works" / "pi-tui" / "stale.txt").exists()
+    assert (release1 / "node_modules" / "@earendil-works" / "pi-tui" / "dist" / "index.js").is_file()
+    assert (release1 / "node_modules" / "some-dep" / "index.js").is_file()
+
+    # All 6 global entry points updated and consistent
+    ext_dir = home / ".pi" / "agent" / "extensions"
+    assert Path((ext_dir / ".mw-py-path").read_text(encoding="utf-8").strip()) == (
+        release1 / "packages" / "multi-workers" / "mw.py"
+    )
+    assert Path((ext_dir / ".mw-pm-state-path").read_text(encoding="utf-8").strip()) == (
+        release1 / "packages" / "multi-workers" / "pm_state.py"
+    )
+    expected_bundle_sha = hashlib.sha256(
+        (repo / install_global_mw.EXTENSION_BUNDLE_REL).read_bytes()
+    ).hexdigest()
+    assert hashlib.sha256((ext_dir / "agent-team-loop.js").read_bytes()).hexdigest() == expected_bundle_sha
+
+    bin_dir = home / ".local" / "share" / "multi-workers" / "bin"
+    mw_launcher = bin_dir / ("mw.cmd" if os.name == "nt" else "mw")
+    pi_launcher = bin_dir / ("pi.cmd" if os.name == "nt" else "pi")
+    assert manifest1["release_id"] in mw_launcher.read_text(encoding="utf-8")
+    assert manifest1["release_id"] in pi_launcher.read_text(encoding="utf-8")
+    assert (bin_dir / "mw_version.py").read_text(encoding="utf-8") == 'MW_VER = "v1"\n'
+
+    # Second commit + full install creates backup of previous entry points and updates all files
+    _write(repo / "packages" / "multi-workers" / "scope_review.py", "SPEC_LINES = 2  # v2\n")
+    _write(repo / "packages" / "multi-workers" / "mw_version.py", 'MW_VER = "v2"\n')
+    _write(repo / install_global_mw.EXTENSION_BUNDLE_REL, "export default () => 'v2';\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "commit v2")
+
+    res2 = _run_cli("--repo", str(repo), "--home", str(home), "--json")
+    assert res2.returncode == 0, res2.stderr
+    manifest2 = json.loads(res2.stdout)
+    assert manifest2["release_id"] != manifest1["release_id"]
+    release2 = Path(manifest2["active"])
+    backup_dir = Path(manifest2["backup"])
+    assert (backup_dir / mw_launcher.name).is_file()
+    assert manifest1["release_id"] in (backup_dir / mw_launcher.name).read_text(encoding="utf-8")
+    assert (release2 / "packages" / "multi-workers" / "scope_review.py").read_text(encoding="utf-8") == (
+        "SPEC_LINES = 2  # v2\n"
+    )
+    assert (bin_dir / "mw_version.py").read_text(encoding="utf-8") == 'MW_VER = "v2"\n'
+
+
+def test_missing_dist_fails_closed_without_touching_existing_entries(tmp_path: Path) -> None:
+    repo = _make_fake_repo(tmp_path, py_version="v1")
+    home = tmp_path / "home"
+    home.mkdir()
+
+    # Seed an existing global install
+    ok = _run_cli("--repo", str(repo), "--home", str(home), "--json")
+    assert ok.returncode == 0, ok.stderr
+    manifest1 = json.loads(ok.stdout)
+    mw_py_file = home / ".pi" / "agent" / "extensions" / ".mw-py-path"
+    before = mw_py_file.read_text(encoding="utf-8")
+
+    # Remove a required dist dir and attempt install
+    shutil.rmtree(repo / "packages" / "coding-agent" / "dist")
+    fail = _run_cli("--repo", str(repo), "--home", str(home), "--release-id", "mw-broken-test")
+    assert fail.returncode != 0
+    assert "Missing built dist directories" in fail.stderr
+    assert mw_py_file.read_text(encoding="utf-8") == before
+    assert not (home / ".local" / "share" / "multi-workers" / "releases" / "mw-broken-test").exists()
+    assert Path(manifest1["active"]).is_dir()
