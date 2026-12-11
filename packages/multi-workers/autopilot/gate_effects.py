@@ -966,13 +966,26 @@ for _slot in _PATH_SLOT_NAMES:
     if type(_descriptor) is not types.MemberDescriptorType:
         raise RuntimeError("unsupported pathlib slot layout: " + _slot)
     dict.__setitem__(_PATH_SLOT_DESCRIPTORS, _slot, _descriptor)
-_PATH_FLAVOUR = pathlib.PureWindowsPath.__dict__.get("_flavour") \
+_PATH_PURE_CLASS = pathlib.PureWindowsPath \
     if _EXACT_PATH_CLASS is getattr(pathlib, "WindowsPath", None) \
-    else pathlib.PurePosixPath.__dict__.get("_flavour")
+    else pathlib.PurePosixPath
+_PATH_FLAVOUR = _PATH_PURE_CLASS.__dict__.get("_flavour")
+if _PATH_FLAVOUR is None:
+    _PATH_FLAVOUR = _PATH_PURE_CLASS.__dict__.get("parser")
+if type(_PATH_FLAVOUR) is not types.ModuleType:
+    raise RuntimeError("unsupported pathlib flavour layout")
 _PATH_SEP = dict.__getitem__(_PATH_FLAVOUR.__dict__, "sep")
 _PATH_ALTSEP = dict.__getitem__(_PATH_FLAVOUR.__dict__, "altsep")
 if type(_PATH_SEP) is not str or (_PATH_ALTSEP is not None and type(_PATH_ALTSEP) is not str):
     raise RuntimeError("unsupported pathlib flavour layout")
+_PATH_STR_CACHE_SLOTS = tuple(
+    _slot for _slot in ("_drv", "_root", "_str", "_str_normcase_cached")
+    if dict.__contains__(_PATH_SLOT_DESCRIPTORS, _slot)
+)
+_PATH_SEQ_CACHE_SLOTS = tuple(
+    _slot for _slot in ("_tail_cached", "_parts_normcase_cached", "_lines_cached")
+    if dict.__contains__(_PATH_SLOT_DESCRIPTORS, _slot)
+)
 _PATH_DRIVE_PROPERTY = pathlib.PurePath.__dict__["drive"]
 _PATH_ROOT_PROPERTY = pathlib.PurePath.__dict__["root"]
 _PATH_TAIL_PROPERTY = pathlib.PurePath.__dict__["_tail"]
@@ -981,7 +994,7 @@ _PATH_NAMESPACE_PINS = {}
 for _base in _EXACT_PATH_MRO:
     _pins = {}
     _namespace = type.__dict__["__dict__"].__get__(_base, type(_base))
-    for _name in ("_flavour", "__str__", "as_posix", "_parse_path", "_load_parts",
+    for _name in ("_flavour", "parser", "__str__", "as_posix", "_parse_path", "_load_parts",
                   "_format_parsed_parts", *_PATH_SLOT_NAMES):
         if dict.__contains__(dict(_namespace), _name):
             dict.__setitem__(_pins, _name, types.MappingProxyType.__getitem__(_namespace, _name))
@@ -1114,11 +1127,11 @@ def _exact_path_state(value: object) -> tuple[str, object]:
     if raw_paths is _UNSET or type(raw_paths) is not list:
         raise GateBlocked("final authority Path raw paths are not an exact list")
     parts = _exact_str_sequence(raw_paths, allow_tuple=False)
-    for name in ("_drv", "_root", "_str", "_str_normcase_cached"):
+    for name in _PATH_STR_CACHE_SLOTS:
         slot = _path_slot(value, name)
         if slot is not _UNSET and type(slot) is not str:
             raise GateBlocked("final authority Path cache leaf is not an exact str")
-    for name in ("_tail_cached", "_parts_normcase_cached", "_lines_cached"):
+    for name in _PATH_SEQ_CACHE_SLOTS:
         slot = _path_slot(value, name)
         if slot is not _UNSET:
             _exact_str_sequence(slot)
