@@ -423,7 +423,7 @@ toolchain 模板不只是注入 task.md 的文档——PM 直执时用 `mw ue-to
 - `python mw.py ue-toolchain targets --project <dir>` —— 从 `<game>/Source/*.Target.cs` 现查构建目标名（`*Editor` = editor target），勿猜。
 - `python mw.py ue-toolchain hash <file>...` —— EOL 归一化 sha256（引擎仓 `core.autocrlf=input` 会在 checkout/rebase 时把 CRLF 翻成 LF，字节级哈希会假漂移）。
 
-dual 模式的部署统一走 `mw ue-deploy execute`：先用 `diff` 复核实际差异、`plan` 冻结计划，`history` 查记录；execute 验证调用上述 `mw ue-toolchain targets` / `run` 并留证，未配置、错误签名、非零退出码或 `--watch` 漂移均失败，不报就绪。VCS 模式支持 `p4`（默认，需编号 pending CL）、`git`（校验 Git 仓库/可选 `--branch` 与 `--stage` 暂存）和 `none`/`local`（本地隔离，无外部 VCS 依赖），均永远不要主动提交；机器本地部署配置不纳入版本控制。A 方案仅约束规约与任务卡控制区源码写入面，不宣称宿主硬拦游戏根、不自动改写其他项目配置。配置、四子命令及 UE Game 通用/项目级经验见 [ue-deploy.md](docs/ue-deploy.md)，对应的构建、哈希与留证依据见 [dual-toolchain-practice-guide.md](docs/dual-toolchain-practice-guide.md)；pi 窗口使用 `/mw ue-deploy`，execute 需明确 UI 确认。
+dual 模式的部署统一走 `mw ue-deploy execute`：先用 `diff` 复核实际差异、`plan` 冻结计划，`history` 查记录；execute 验证调用上述 `mw ue-toolchain targets` / `run` 并留证，未配置、错误签名、非零退出码或 `--watch` 漂移均失败，不报就绪。VCS 模式统一跟随项目 `.agenticdoc/target.yml`（在项目 pi 窗口用 `/mw target vcs p4|git|none` 一键切换，默认 `p4`）：`p4` 支持传 `--cl` 复用或未传时经 `p4 change -i` 自动新建 pending CL，`git` 校验仓库/可选 `--branch` 与 `--stage` 暂存，`none`/`local` 为本地隔离，均永远不要主动提交；机器本地部署配置不纳入版本控制。A 方案仅约束规约与任务卡控制区源码写入面，不宣称宿主硬拦游戏根、不自动改写其他项目配置。配置、四子命令及 UE Game 通用/项目级经验见 [ue-deploy.md](docs/ue-deploy.md)，对应的构建、哈希与留证依据见 [dual-toolchain-practice-guide.md](docs/dual-toolchain-practice-guide.md)；pi 窗口使用 `/mw ue-deploy`，execute 需明确 UI 确认。
 
 ## pi 窗口命令
 

@@ -74,34 +74,46 @@ def cli(dual, action, *extra):
 
 
 def args(dual, action, **changes):
-    values = dict(deploy_action=action, project=str(dual["control"]), vcs=None, cl=None, branch=None,
+    values = dict(deploy_action=action, project=str(dual["control"]), cl=None, cl_desc=None, branch=None,
                   stage=None, toolchain=None, plan=None, reconcile_from=None, limit=20, json=True, stat=False)
     values.update(changes)
     return argparse.Namespace(**values)
 
 
 class FakeP4:
-    def __init__(self, *, missing=False, fail=None):
+    def __init__(self, *, missing=False, fail=None, created_cl="5678"):
         self.calls = []
+        self.specs = []
         self.opened = {}
+        self.opened_cl = {}
         self.missing = missing
         self.fail = fail
+        self.created_cl = created_cl
 
     def __call__(self, argv, **kwargs):
         self.calls.append(argv)
         assert argv[0] == "p4"
         verb = argv[2] if argv[1] == "-ztag" else argv[1]
-        assert verb in {"opened", "edit", "add", "reopen"}
+        assert verb in {"opened", "edit", "add", "reopen", "change"}
         assert "submit" not in argv
-        path = os.path.normcase(argv[-1])
         if self.fail == verb:
             return subprocess.CompletedProcess(argv, 1, "", "unavailable fake P4")
+        if verb == "change":
+            assert argv == ["p4", "change", "-i"]
+            self.specs.append(kwargs.get("input", ""))
+            return subprocess.CompletedProcess(argv, 0, f"Change {self.created_cl} created.\n", "")
+        path = os.path.normcase(argv[-1])
+        cl_num = argv[argv.index("-c") + 1] if "-c" in argv else "1234"
         if verb in {"edit", "add"}:
             self.opened[path] = verb
+            self.opened_cl[path] = cl_num
+        if verb == "reopen":
+            self.opened_cl[path] = cl_num
         if verb == "opened":
             action = self.opened.get(path)
-            if action and not self.missing:
-                return subprocess.CompletedProcess(argv, 0, f"... depotFile //depot/arbitrary-name\n... action {action}\n... change 1234\n", "")
+            recorded_cl = self.opened_cl.get(path, "1234")
+            if action and not self.missing and recorded_cl == cl_num:
+                return subprocess.CompletedProcess(argv, 0, f"... depotFile //depot/arbitrary-name\n... action {action}\n... change {recorded_cl}\n", "")
             return subprocess.CompletedProcess(argv, 1, "", "file(s) not opened on this client.")
         return subprocess.CompletedProcess(argv, 0, "", "")
 
@@ -455,19 +467,52 @@ def test_execute_removed_requires_preopened_delete_and_tracks_cl(dual):
     assert all(argv[1] == "-ztag" for argv in p4.calls)
 
 
-def test_execute_requires_numbered_cl_and_project_lock(dual):
+def test_execute_auto_creates_pending_cl_reuses_at_execute_and_enforces_lock(dual):
     configure(dual, cl=None)
     config, plan = planned(dual)
-    before = snapshot(dual["game"])
-    with pytest.raises(deploy.DeployError, match="numbered CL"):
-        deploy.execute_plan(config, plan["id"], runner=FakeP4())
+    assert plan["cl"] is None
+
+    # 1) No CL -> auto-creates a pending CL via `p4 change -i` (never submits)
+    p4 = FakeP4(created_cl="9001")
+    cfg_desc = deploy.load_deploy_config(dual["control"], cl_desc="feat: sample deploy")
+    result = deploy.execute_plan(cfg_desc, plan["id"], runner=p4, toolchain_runner=mw.cmd_toolchain)
+    assert result["verdict"] == "success" and result["cl"] == "9001" and result["cl_created"] is True
+    assert result["cl_coverage"] == 2
+    assert p4.calls[0] == ["p4", "change", "-i"]
+    assert "feat: sample deploy" in p4.specs[0]
+
+    # 2) Plan with cl=None allows passing --cl at execute time without re-planning
+    put(dual["source"], "changed.txt", b"v2\n")
+    plan2 = deploy.make_plan(deploy.load_deploy_config(dual["control"]))
+    assert plan2["cl"] is None
+    p4_reuse = FakeP4()
+    cfg_reuse = deploy.load_deploy_config(dual["control"], cl="4321")
+    res_reuse = deploy.execute_plan(cfg_reuse, plan2["id"], runner=p4_reuse, toolchain_runner=mw.cmd_toolchain)
+    assert res_reuse["verdict"] == "success" and res_reuse["cl"] == "4321" and res_reuse["cl_created"] is False
+    assert all(call[1] != "change" for call in p4_reuse.calls)
+
+    # 3) Removed file with cl=None fails closed before creating any CL or touching mirror
+    put(dual["mirror"], "orphan.txt", b"old\n")
+    plan_rm = deploy.make_plan(deploy.load_deploy_config(dual["control"]))
+    p4_rm = FakeP4()
+    with pytest.raises(deploy.DeployError, match="removed files require an existing CL"):
+        deploy.execute_plan(deploy.load_deploy_config(dual["control"]), plan_rm["id"], runner=p4_rm)
+    assert not p4_rm.calls and (dual["mirror"] / "orphan.txt").exists()
+    (dual["mirror"] / "orphan.txt").unlink()
+
+    # 4) Closed P4 command table rejects non-`-i` change commands
+    with pytest.raises(deploy.DeployError, match="p4 change -i"):
+        deploy.run_p4(["change", "-d", "9001"], cwd=dual["game"], runner=FakeP4())
+
+    # 5) Project execute.lock prevents concurrent deployments
     configure(dual, cl="1234")
     config = deploy.load_deploy_config(dual["control"])
-    plan = deploy.make_plan(config)
+    plan_lock = deploy.make_plan(config)
+    before = snapshot(dual["game"])
     lock = dual["control"] / ".mw/ue-deploy/execute.lock"
     lock.write_text("another deployment", encoding="utf-8")
     with pytest.raises(deploy.DeployError):
-        deploy.execute_plan(config, plan["id"], runner=FakeP4())
+        deploy.execute_plan(config, plan_lock["id"], runner=FakeP4())
     assert lock.read_text(encoding="utf-8") == "another deployment"
     assert snapshot(dual["game"]) == before
 
@@ -607,46 +652,78 @@ def _init_git_repo(repo: Path, branch: str = "main"):
     return git
 
 
-def test_vcs_resolution_precedence_aliases_and_cross_mode_rejection(dual):
-    # Default when neither target.yml nor ue-deploy.json specifies vcs -> p4
+def test_vcs_follows_target_yml_and_mw_target_vcs_updates_in_place(dual):
+    # Default when target.yml omits vcs -> p4
     _set_target_vcs(dual, None)
     assert deploy.load_deploy_config(dual["control"])["vcs"] == "p4"
 
-    # target.yml vcs: none -> none (and clears cl)
-    _set_target_vcs(dual, "none")
+    # mw target vcs switches v1 target.yml in-place while preserving game/engine/toolchain
+    res = subprocess.run(
+        [sys.executable, "-X", "utf8", str(Path(mw.__file__)), "target", "vcs", "local", "--project", str(dual["control"])],
+        capture_output=True, text=True, encoding="utf-8", check=False,
+    )
+    assert res.returncode == 0, res.stderr
     cfg = deploy.load_deploy_config(dual["control"])
-    assert cfg["vcs"] == "none" and cfg["cl"] is None and cfg["branch"] is None and cfg["stage"] is False
+    assert cfg["vcs"] == "none" and cfg["cl"] is None and cfg["toolchain"] == "ping"
+    assert Path(cfg["roots"]["game"]) == Path(os.path.normcase(os.path.realpath(dual["game"])))
 
-    # ue-deploy.json vcs overrides target.yml; local normalizes to none
-    configure(dual, vcs="local", cl=None)
-    assert deploy.load_deploy_config(dual["control"])["vcs"] == "none"
+    # mw target vcs (no value) prints current vcs
+    res_show = subprocess.run(
+        [sys.executable, "-X", "utf8", str(Path(mw.__file__)), "target", "vcs", "--project", str(dual["control"])],
+        capture_output=True, text=True, encoding="utf-8", check=False,
+    )
+    assert res_show.returncode == 0 and "vcs: none" in res_show.stdout
 
-    # CLI --vcs overrides ue-deploy.json
-    cfg = deploy.load_deploy_config(dual["control"], vcs="git", branch="feat/test", stage=True)
-    assert cfg["vcs"] == "git" and cfg["branch"] == "feat/test" and cfg["stage"] is True and cfg["cl"] is None
+    # v2 target.yml: mw target vcs updates only dual.vcs, preserving comments and toolchain
+    target_yml = dual["control"] / ".agenticdoc/target.yml"
+    target_yml.write_text(
+        f"active: dual\ndual:\n  # keep comment\n  game: '{dual['game']}'\n  engine: '{dual['engine']}'\n"
+        f"  toolchain:\n    ping: '\"{sys.executable}\" -c \"print(1)\"'\n",
+        encoding="utf-8",
+    )
+    res_v2 = subprocess.run(
+        [sys.executable, "-X", "utf8", str(Path(mw.__file__)), "target", "vcs", "git", "--project", str(dual["control"])],
+        capture_output=True, text=True, encoding="utf-8", check=False,
+    )
+    assert res_v2.returncode == 0, res_v2.stderr
+    v2_text = target_yml.read_text(encoding="utf-8")
+    assert "# keep comment" in v2_text and "  vcs: git" in v2_text
+    assert deploy.load_deploy_config(dual["control"])["vcs"] == "git"
 
-    # Invalid vcs value fails closed
-    with pytest.raises(deploy.DeployError, match="vcs must be"):
-        deploy.load_deploy_config(dual["control"], vcs="svn")
+    # ue-deploy.json vcs is rejected (VCS lives in target.yml)
+    configure(dual, vcs="none")
+    with pytest.raises(deploy.DeployError, match="target.yml"):
+        deploy.load_deploy_config(dual["control"])
+    configure(dual, vcs=None)
 
-    # Cross-mode flag rejections
+    # Cross-mode flag rejections (using mw target vcs on the v2 target.yml)
+    def set_vcs_cli(val):
+        r = subprocess.run(
+            [sys.executable, "-X", "utf8", str(Path(mw.__file__)), "target", "vcs", val, "--project", str(dual["control"])],
+            capture_output=True, text=True, encoding="utf-8", check=False,
+        )
+        assert r.returncode == 0, r.stderr
+
+    set_vcs_cli("none")
     with pytest.raises(deploy.DeployError, match="--cl is only valid in p4"):
-        deploy.load_deploy_config(dual["control"], vcs="none", cl="1234")
-    with pytest.raises(deploy.DeployError, match="--cl is only valid in p4"):
-        deploy.load_deploy_config(dual["control"], vcs="git", cl="1234")
-    with pytest.raises(deploy.DeployError, match="--branch is only valid in git"):
-        deploy.load_deploy_config(dual["control"], vcs="p4", branch="main")
+        deploy.load_deploy_config(dual["control"], cl="1234")
+    with pytest.raises(deploy.DeployError, match="--cl-desc is only valid in p4"):
+        deploy.load_deploy_config(dual["control"], cl_desc="desc")
     with pytest.raises(deploy.DeployError, match="--stage is only valid in git"):
-        deploy.load_deploy_config(dual["control"], vcs="none", stage=True)
+        deploy.load_deploy_config(dual["control"], stage=True)
+    set_vcs_cli("p4")
+    with pytest.raises(deploy.DeployError, match="--branch is only valid in git"):
+        deploy.load_deploy_config(dual["control"], branch="main")
+    set_vcs_cli("git")
     with pytest.raises(deploy.DeployError, match="valid git branch"):
-        deploy.load_deploy_config(dual["control"], vcs="git", branch="-bad")
+        deploy.load_deploy_config(dual["control"], branch="-bad")
     with pytest.raises(deploy.DeployError, match="valid git branch"):
-        deploy.load_deploy_config(dual["control"], vcs="git", branch="HEAD")
+        deploy.load_deploy_config(dual["control"], branch="HEAD")
 
 
 def test_local_isolation_mode_executes_without_vcs_commands(dual):
     _set_target_vcs(dual, "none")
-    configure(dual, cl=None, vcs="local")
+    configure(dual, cl=None)
     put(dual["source"], "changed.txt", b"new\n")
     put(dual["mirror"], "changed.txt", b"old\r\n")
     put(dual["source"], "nested/added.txt", b"added\n")
@@ -673,13 +750,13 @@ def test_local_isolation_cli_end_to_end(dual):
     _set_target_vcs(dual, "none")
     configure(dual, cl=None)
     put(dual["source"], "a.txt", b"hello\n")
-    diff_res = cli(dual, "diff", "--vcs", "local", "--json")
+    diff_res = cli(dual, "diff", "--json")
     assert diff_res.returncode == 0, diff_res.stderr
     assert json.loads(diff_res.stdout)["vcs"] == "none"
-    plan_res = cli(dual, "plan", "--vcs", "local", "--json")
+    plan_res = cli(dual, "plan", "--json")
     assert plan_res.returncode == 0, plan_res.stderr
     plan_id = json.loads(plan_res.stdout)["plan_id"]
-    exec_res = cli(dual, "execute", "--vcs", "local", "--plan", plan_id, "--json")
+    exec_res = cli(dual, "execute", "--plan", plan_id, "--json")
     assert exec_res.returncode == 0, exec_res.stderr
     rec = json.loads(exec_res.stdout)
     assert rec["verdict"] == "success" and rec["vcs"] == "none"
@@ -694,7 +771,7 @@ def test_git_closed_command_table_blocks_mutating_and_commit_commands(dual):
 
 def test_git_mode_unstaged_and_staged_never_commits(dual):
     _set_target_vcs(dual, "git")
-    configure(dual, cl=None, vcs="git")
+    configure(dual, cl=None)
     put(dual["mirror"], "changed.txt", b"old\n")
     put(dual["mirror"], "removed.txt", b"remove-me\n")
     git = _init_git_repo(dual["game"], branch="dev/dual")
@@ -723,7 +800,7 @@ def test_git_mode_unstaged_and_staged_never_commits(dual):
 
 def test_git_mode_refuses_non_repo_wrong_branch_and_gitignored_file(dual):
     _set_target_vcs(dual, "git")
-    configure(dual, cl=None, vcs="git")
+    configure(dual, cl=None)
     put(dual["source"], "a.txt", b"hello\n")
 
     # Non-git directory fails before backup/write
@@ -745,12 +822,14 @@ def test_git_mode_refuses_non_repo_wrong_branch_and_gitignored_file(dual):
     assert snapshot(dual["game"]) == before
     assert not (dual["control"] / ".mw/ue-deploy" / plan_wrong["id"] / "before").exists()
 
-    # Plan frozen with vcs=git cannot be executed under vcs=none
-    cfg_none = deploy.load_deploy_config(dual["control"], vcs="none")
+    # Plan frozen with vcs=git cannot be executed after switching project target.yml to vcs=none
+    _set_target_vcs(dual, "none")
+    cfg_none = deploy.load_deploy_config(dual["control"])
     with pytest.raises(deploy.DeployError, match="plan vcs differs"):
         deploy.load_plan(cfg_none, plan_wrong["id"])
 
     # Gitignored deployed file fails coverage check
+    _set_target_vcs(dual, "git")
     put(dual["game"], ".gitignore", b"*.ignored\n")
     put(dual["source"], "secret.ignored", b"hidden\n")
     cfg_ok = deploy.load_deploy_config(dual["control"], branch="main")

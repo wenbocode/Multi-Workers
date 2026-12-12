@@ -10,6 +10,7 @@ import type {
 import {
 	MW_COMMAND_DESCRIPTION,
 	registerMwCommands,
+	runMwTargetCommand,
 	runMwUeDeployCommand,
 } from "../../src/extensions/agent-team-loop/pm/ui-bridge.ts";
 import type { AckStore } from "../../src/extensions/agent-team-loop/shared/ack-store.ts";
@@ -86,7 +87,7 @@ describe("AC-003 / VC-012: closed argv forwarding", () => {
 		await runMwUeDeployCommand(
 			ctx,
 			CONTROL_DIR,
-			'execute --json --vcs git --branch main --stage --cl 123 --toolchain "build editor" --plan "plan id" --reconcile-from "history id" --limit 5 --json',
+			'execute --json --cl 123 --cl-desc "new feature" --branch main --stage --toolchain "build editor" --plan "plan id" --reconcile-from "history id" --limit 5 --json',
 			runner,
 		);
 		expect(calls).toEqual([
@@ -95,13 +96,13 @@ describe("AC-003 / VC-012: closed argv forwarding", () => {
 				args: [
 					"execute",
 					"--json",
-					"--vcs",
-					"git",
+					"--cl",
+					"123",
+					"--cl-desc",
+					"new feature",
 					"--branch",
 					"main",
 					"--stage",
-					"--cl",
-					"123",
 					"--toolchain",
 					"build editor",
 					"--plan",
@@ -123,6 +124,7 @@ describe("AC-003 / VC-012: closed argv forwarding", () => {
 		"DIFF",
 		"diff extra",
 		"diff --unknown value",
+		"diff --vcs git",
 		"diff --project other-root",
 		"diff --json extra",
 		"diff --json=true",
@@ -131,7 +133,7 @@ describe("AC-003 / VC-012: closed argv forwarding", () => {
 		"execute --json",
 		"execute --plan p extra",
 		"execute --plan p --unknown",
-		...["--vcs", "--cl", "--branch", "--toolchain", "--plan", "--reconcile-from", "--limit"].flatMap((flag) => [
+		...["--cl", "--cl-desc", "--branch", "--toolchain", "--plan", "--reconcile-from", "--limit"].flatMap((flag) => [
 			`diff ${flag}`,
 			`diff ${flag} --json`,
 			`diff ${flag} ""`,
@@ -342,5 +344,30 @@ describe("ueDeployMw and actual /mw registration (mock process boundary)", () =>
 		expect(notifications.at(-1)?.message).toContain("ue-deploy diff|plan|history|execute");
 		expect(MW_COMMAND_DESCRIPTION).toContain("ue-deploy");
 		process.stdout.write("[VERIFY] /mw ue-deploy registered: four_actions=pass cancellation_spawn=0\n");
+	});
+
+	it("/mw target vcs queries or updates VCS in current project without re-entering paths", async () => {
+		const { calls, runner } = recordingRunner({ ok: true, output: "[mw target vcs] vcs: none" });
+		const { ctx, notifications } = fakeCtx();
+		await runMwTargetCommand(ctx, CONTROL_DIR, "vcs", runner);
+		await runMwTargetCommand(ctx, CONTROL_DIR, "vcs none", runner);
+		await runMwTargetCommand(ctx, CONTROL_DIR, "vcs local", runner);
+		await runMwTargetCommand(ctx, CONTROL_DIR, "vcs git", runner);
+		await runMwTargetCommand(ctx, CONTROL_DIR, "vcs p4", runner);
+		expect(calls).toEqual([
+			{ projectDir: CONTROL_DIR, args: ["vcs"] },
+			{ projectDir: CONTROL_DIR, args: ["vcs", "none"] },
+			{ projectDir: CONTROL_DIR, args: ["vcs", "local"] },
+			{ projectDir: CONTROL_DIR, args: ["vcs", "git"] },
+			{ projectDir: CONTROL_DIR, args: ["vcs", "p4"] },
+		]);
+		expect(notifications.every((n) => n.type === "info")).toBe(true);
+
+		const bad = recordingRunner();
+		const badCtx = fakeCtx();
+		await runMwTargetCommand(badCtx.ctx, CONTROL_DIR, "vcs svn", bad.runner);
+		await runMwTargetCommand(badCtx.ctx, CONTROL_DIR, "vcs git extra", bad.runner);
+		expect(bad.calls).toEqual([]);
+		expect(badCtx.notifications.every((n) => n.type === "warning")).toBe(true);
 	});
 });

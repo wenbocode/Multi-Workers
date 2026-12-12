@@ -57,8 +57,8 @@
 - dual 模式下所有游戏根部署只经 `mw ue-deploy execute`；先用 `mw ue-deploy diff` 复核实际差异、`plan` 冻结计划，`history` 查留证，再执行 `execute`。控制区是源码权威，游戏根只是部署镜像。
 - 任务卡 `write_face` 写控制区源码，不再直接声明游戏根部署路径。这是 A 方案的规约约束，不表示宿主 write-face 已硬拦游戏根，也不自动改写其他项目的 `target.yml`。
 - 部署验证使用 `mw ue-toolchain targets` 与 `mw ue-toolchain run <name> --out <run dir>` 并留证；未配置、非零退出码、错误签名或 `--watch` 漂移均失败，不报就绪。pi `/mw ue-deploy execute` 必须经明确 UI 确认；取消或超时不启动部署。
-- dual 支持三种 VCS 模式（按 `CLI --vcs > .mw/ue-deploy.json vcs > .agenticdoc/target.yml vcs > 默认 p4` 解析）：
-  - **`p4`（默认 / P4 CL）**：执行前按项目规则创建或复用编号 pending CL，全部产品改动纳入 CL；工具只 `edit/add/reopen` 并核对归属，不自动创建 CL，禁止主动执行 `p4 submit`。
+- dual 支持三种项目级 VCS 模式（在 `.agenticdoc/target.yml` 配置，默认 `p4`；在项目 pi 窗口用 `/mw target vcs p4|git|none` 一键切换，无需重填路径）：
+  - **`p4`（默认 / P4 CL）**：CL 按功能/任务生命周期管理，不写死在静态配置中；已有同功能 pending CL 时传 `--cl <编号>` 复用，未指定 `--cl` 时 `execute` 会经 `p4 change -i` 自动新建编号 pending CL（仍禁止主动执行 `p4 submit`）。
   - **`git`**：游戏根须为有效 Git 仓库（可选 `--branch` 分支核对与 `--stage` 暂存）；工具只做只读检查与可选 `git add`，禁止主动 `git commit` / `git push`。**无需也不应要求创建 P4 CL**。
   - **`none` / `local`（本地隔离）**：无外部 VCS 依赖，跳过 P4/Git 命令，完整保留冻结计划、reconcile 闸、备份、原子写入读回与 `ue-toolchain` 验证留证。**无需也不应要求创建 P4 CL 或配置 Git**。
 - 操作与 UE Game 开发经验见 MW checkout 的 `packages/multi-workers/docs/ue-deploy.md`；工具链留证纪律见 `packages/multi-workers/docs/dual-toolchain-practice-guide.md`。机器本地 `.mw/ue-deploy.json` 不纳入版本控制提交。

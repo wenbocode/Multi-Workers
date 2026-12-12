@@ -1,9 +1,12 @@
 """Frozen, fail-closed control-source -> dual-game deployment.
 
-Only execute mutates the mirror. Supports three VCS modes (resolved via
-CLI --vcs > ue-deploy.json vcs > target.yml vcs > default 'p4'):
-- p4: explicit numbered pending CL ownership; removals require an already-open
-  delete in the selected CL (this tool never issues delete or submit).
+Only execute mutates the mirror. The VCS mode follows the project's
+`.agenticdoc/target.yml` `vcs` setting (default 'p4'; switch via
+`/mw target vcs p4|git|none`):
+- p4: numbered pending CL ownership. Reuses `--cl <N>` when supplied, or
+  creates a new numbered pending CL via `p4 change -i` when omitted; removals
+  still require an already-open delete in an existing CL (never issues delete
+  or submit).
 - git: verifies the mirror is inside a git work tree (and optional branch),
   optionally stages changed files via `git add`, never commits or pushes.
 - none (alias: local): local isolation with no external VCS commands while
@@ -124,8 +127,17 @@ def _stage(value: object) -> bool:
     return value
 
 
+def _cl_desc(value: object) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, str) or not value.strip() or "\x00" in value:
+        raise DeployError("cl-desc must be a nonempty string")
+    return " ".join(value.replace("\r", " ").replace("\n", " ").split())
+
+
 def load_deploy_config(project: Path | str, *, cl: str | None = None, toolchain: str | None = None,
-                       vcs: str | None = None, branch: str | None = None, stage: bool | None = None) -> dict:
+                       branch: str | None = None, stage: bool | None = None,
+                       cl_desc: str | None = None) -> dict:
     """Read the existing target resolver and local config without creating files."""
     target = mw_common.load_target_config(Path(project).resolve())
     if target["mode"] != "dual":
@@ -138,6 +150,8 @@ def load_deploy_config(project: Path | str, *, cl: str | None = None, toolchain:
     raw = json.loads(_under(control, ".mw/ue-deploy.json").read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise DeployError("ue-deploy.json must be an object")
+    if raw.get("vcs") is not None:
+        raise DeployError("vcs is configured at project level in target.yml (use /mw target vcs p4|git|none), not in ue-deploy.json")
     source_rel = _relative(raw.get("source"), "source")
     mirror_rel = _relative(raw.get("mirror"), "mirror")
     source, mirror = _under(control, source_rel), _under(game, mirror_rel)
@@ -166,23 +180,22 @@ def load_deploy_config(project: Path | str, *, cl: str | None = None, toolchain:
         for item in include:
             _under(source, item)
             _under(mirror, item)
-    vcs_raw = vcs if vcs is not None else (raw["vcs"] if raw.get("vcs") is not None else target.get("vcs"))
-    vcs_mode = _vcs(vcs_raw)
+    vcs_mode = _vcs(target.get("vcs"))
     if vcs_mode != "p4":
         if cl is not None:
             raise DeployError("--cl is only valid in p4 VCS mode")
-        if vcs is None and raw.get("vcs") is not None and raw.get("cl") is not None:
-            raise DeployError("cl in ue-deploy.json is only valid in p4 VCS mode")
+        if cl_desc is not None:
+            raise DeployError("--cl-desc is only valid in p4 VCS mode")
         resolved_cl = None
+        resolved_cl_desc = None
     else:
         resolved_cl = _cl(cl if cl is not None else raw.get("cl"))
+        resolved_cl_desc = _cl_desc(cl_desc)
     if vcs_mode != "git":
         if branch is not None:
             raise DeployError("--branch is only valid in git VCS mode")
         if stage is True:
             raise DeployError("--stage is only valid in git VCS mode")
-        if vcs is None and raw.get("vcs") is not None and (raw.get("branch") is not None or raw.get("stage") is True):
-            raise DeployError("branch/stage in ue-deploy.json are only valid in git VCS mode")
         resolved_branch = None
         resolved_stage = False
     else:
@@ -191,7 +204,8 @@ def load_deploy_config(project: Path | str, *, cl: str | None = None, toolchain:
     return {
         "roots": {"control": str(control), "game": str(game), "engine": str(engine) if engine else None,
                   "source": _identity(source), "mirror": _identity(mirror)},
-        "toolchain": name, "vcs": vcs_mode, "cl": resolved_cl,
+        "source_rel": source_rel,
+        "toolchain": name, "vcs": vcs_mode, "cl": resolved_cl, "cl_desc": resolved_cl_desc,
         "branch": resolved_branch, "stage": resolved_stage, "include": include,
     }
 
@@ -221,13 +235,19 @@ def _inventory(root: Path, include: list[str] | None) -> dict[str, Path]:
     return files
 
 
-def run_p4(args: list[str], *, cwd: Path | str, runner: Runner | None = None) -> str:
+def run_p4(args: list[str], *, cwd: Path | str, runner: Runner | None = None, stdin: str | None = None) -> str:
     """The closed command table is also enforced for injected runners."""
     verb = args[1] if args and args[0] == "-ztag" and len(args) > 1 else (args[0] if args else "")
-    if verb not in {"opened", "edit", "add", "reopen"}:
+    if verb == "change":
+        if args != ["change", "-i"]:
+            raise DeployError("P4 change is only allowed as `p4 change -i` to create a pending CL")
+    elif verb not in {"opened", "edit", "add", "reopen"}:
         raise DeployError(f"P4 command is not allowed: {verb}")
-    result = (runner or subprocess.run)(["p4", *args], cwd=str(cwd), capture_output=True,
-                                        text=True, encoding="utf-8", errors="replace", check=False)
+    kwargs: dict = {"cwd": str(cwd), "capture_output": True, "text": True,
+                    "encoding": "utf-8", "errors": "replace", "check": False}
+    if stdin is not None:
+        kwargs["input"] = stdin
+    result = (runner or subprocess.run)(["p4", *args], **kwargs)
     if result.returncode != 0:
         # `opened` reports an unopened file with exit 1; all other failures
         # (connection/auth/client errors) remain hard failures.
@@ -237,14 +257,27 @@ def run_p4(args: list[str], *, cwd: Path | str, runner: Runner | None = None) ->
     return result.stdout or ""
 
 
-def _opened(config: dict, path: Path, runner: Runner | None) -> str | None:
+def create_pending_cl(description: str, *, cwd: Path | str, runner: Runner | None = None) -> str:
+    """Create a new numbered pending P4 changelist (never submits)."""
+    clean_desc = _cl_desc(description)
+    assert clean_desc is not None
+    spec = f"Change: new\nDescription:\n\t{clean_desc}\n"
+    out = run_p4(["change", "-i"], cwd=cwd, runner=runner, stdin=spec)
+    match = re.search(r"\bChange\s+([1-9][0-9]*)\s+created\b", out)
+    if not match:
+        raise DeployError(f"P4 change -i did not report a created changelist number: {out.strip()!r}")
+    return match.group(1)
+
+
+def _opened(config: dict, path: Path, runner: Runner | None, *, cl: str | None = None) -> str | None:
     # Query by exact local file, not guessed suffixes of depot/client paths.
     # P4 resolves the client view; tagged change/action prove CL membership.
-    text = run_p4(["-ztag", "opened", "-c", config["cl"], str(path)],
+    target_cl = cl if cl is not None else config["cl"]
+    text = run_p4(["-ztag", "opened", "-c", target_cl, str(path)],
                   cwd=config["roots"]["game"], runner=runner)
     changes = re.findall(r"^\.\.\. change (\S+)\s*$", text, re.MULTILINE)
     actions = re.findall(r"^\.\.\. action (\S+)\s*$", text, re.MULTILINE)
-    if changes == [config["cl"]] and len(actions) == 1:
+    if changes == [target_cl] and len(actions) == 1:
         return actions[0]
     return None
 
@@ -398,6 +431,8 @@ def load_plan(config: dict, plan_id: str) -> dict:
     if plan["id"] != plan_id:
         raise DeployError("plan id mismatch")
     for key in ("roots", "toolchain", "vcs", "cl", "branch", "stage", "include"):
+        if key == "cl" and plan["cl"] is None and config["vcs"] == "p4":
+            continue
         if plan[key] != config[key]:
             raise DeployError(f"plan {key} differs from current configuration; create a new plan")
     try:
@@ -533,15 +568,16 @@ def execute_plan(config: dict, plan_id: str, *, reconcile_from: str | None = Non
                  runner: Runner | None = None, toolchain_runner: Callable | None = None) -> dict:
     plan = load_plan(config, plan_id)
     vcs_mode = config["vcs"]
-    if vcs_mode == "p4" and config["cl"] is None:
-        raise DeployError("execute requires an existing numbered CL; create a CL and re-plan")
     control = config["roots"]["control"]
     directory = _under(_state(control), plan_id)
     run_dir = _under(directory, "run")
     run_dir.mkdir(exist_ok=False)  # single attempt: preserve previous evidence
+    active_cl = config["cl"]
     record = {"id": uuid.uuid4().hex, "plan_id": plan_id, "created_at": datetime.now(timezone.utc).isoformat(),
-              "verdict": "failed", "roots": config["roots"], "vcs": vcs_mode, "cl": config["cl"],
+              "verdict": "failed", "roots": config["roots"], "vcs": vcs_mode, "cl": active_cl,
               "run_dir": str(run_dir), "reconcile_from": reconcile_from, "cl_coverage": 0}
+    if vcs_mode == "p4":
+        record["cl_created"] = False
     if vcs_mode == "git":
         record.update(git_branch=config["branch"], git_staged=config["stage"], git_coverage=0)
     lock = _under(_state(control), "execute.lock")
@@ -561,8 +597,16 @@ def execute_plan(config: dict, plan_id: str, *, reconcile_from: str | None = Non
             # Deletion cannot be put in a CL by edit/add/reopen. Require explicit
             # human ownership first, rather than silently lose untracked files.
             for entry in changes:
-                if entry["status"] == "removed" and _opened(config, _under(mirror, entry["path"]), runner) not in {"delete", "move/delete"}:
-                    raise DeployError("removed files must already be opened for delete in the selected CL")
+                if entry["status"] == "removed":
+                    if active_cl is None:
+                        raise DeployError("removed files require an existing CL with those files already opened for delete")
+                    if _opened(config, _under(mirror, entry["path"]), runner, cl=active_cl) not in {"delete", "move/delete"}:
+                        raise DeployError("removed files must already be opened for delete in the selected CL")
+            if active_cl is None and changes:
+                desc = config.get("cl_desc") or f"mw ue-deploy: {config.get('source_rel') or source.name}"
+                active_cl = create_pending_cl(desc, cwd=config["roots"]["game"], runner=runner)
+                record["cl"] = active_cl
+                record["cl_created"] = True
         elif vcs_mode == "git":
             git_toplevel, current_branch = _git_validate_repo(config, runner)
             record["git_branch"] = current_branch
@@ -603,16 +647,17 @@ def execute_plan(config: dict, plan_id: str, *, reconcile_from: str | None = Non
             actual = mw_common.sha256_eol_normalized(path) if path.is_file() else None
             if actual != entry["after"]:
                 raise DeployError(f"readback mismatch: {entry['path']}")
-        if vcs_mode == "p4":
+        if vcs_mode == "p4" and changes:
+            assert active_cl is not None
             for entry in changes:
                 if entry["after"] is None:
                     continue
                 path = str(_under(mirror, entry["path"]))
                 verb = "add" if entry["before"] is None else "edit"
-                run_p4([verb, "-c", config["cl"], path], cwd=config["roots"]["game"], runner=runner)
-                run_p4(["reopen", "-c", config["cl"], path], cwd=config["roots"]["game"], runner=runner)
+                run_p4([verb, "-c", active_cl, path], cwd=config["roots"]["game"], runner=runner)
+                run_p4(["reopen", "-c", active_cl, path], cwd=config["roots"]["game"], runner=runner)
             for entry in changes:
-                action = _opened(config, _under(mirror, entry["path"]), runner)
+                action = _opened(config, _under(mirror, entry["path"]), runner, cl=active_cl)
                 expected = {"delete", "move/delete"} if entry["after"] is None else {"add", "edit", "move/add", "integrate", "branch"}
                 if action not in expected:
                     raise DeployError(f"CL coverage missing: {entry['path']}")
@@ -670,9 +715,9 @@ def cmd_ue_deploy(args: argparse.Namespace) -> int:
             args.project,
             cl=args.cl,
             toolchain=args.toolchain,
-            vcs=getattr(args, "vcs", None),
             branch=getattr(args, "branch", None),
             stage=getattr(args, "stage", None),
+            cl_desc=getattr(args, "cl_desc", None),
         )
         if action == "history":
             if args.limit < 0:
