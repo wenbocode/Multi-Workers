@@ -71,6 +71,7 @@ import pm_state
 import rag_templates
 import replan_tasks
 import thinking_config
+import ue_build
 import ue_deploy
 import usage
 import worktree_cmd
@@ -9002,6 +9003,11 @@ def cmd_ue_deploy(args: argparse.Namespace) -> int:
     return ue_deploy.cmd_ue_deploy(args)
 
 
+def cmd_ue_build(args: argparse.Namespace) -> int:
+    """Forward dual coalescing UE build queue commands to ue_build."""
+    return ue_build.cmd_ue_build(args)
+
+
 # ── Subcommand: rag (RAG server config + skill sync, mw-rag-integration) ────
 #
 # Verbs (D-010): list / probe / sync (`audit` is added by T-10). `sync` is the
@@ -16332,6 +16338,36 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     deploy_p.add_argument("--stat", action="store_true", help="Only render the diff stat")
     deploy_p.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
 
+    ue_build_p = sub.add_parser(
+        "ue-build",
+        help="Dual-mode UE coalescing build queue (active + single next slot) with done receipts",
+    )
+    ue_build_sub = ue_build_p.add_subparsers(dest="build_action", required=True)
+    ub_submit_p = ue_build_sub.add_parser("submit", help="Enqueue a build (starts active or coalesces into next)")
+    ub_submit_p.add_argument("--project", required=True, help="Control workspace directory")
+    ub_submit_p.add_argument("--key", required=True, help="Owning project key")
+    ub_submit_p.add_argument("--toolchain", required=True, help="Configured toolchain.<NAME> command")
+    ub_submit_p.add_argument("--args", default=None, help="Extra arguments forwarded to ue-toolchain run")
+    ub_submit_p.add_argument("--no-spawn", action="store_true", help=argparse.SUPPRESS)
+    ub_submit_p.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
+    ub_status_p = ue_build_sub.add_parser("status", help="Show active/next queue slots and recent done receipts")
+    ub_status_p.add_argument("--project", required=True, help="Control workspace directory")
+    ub_status_p.add_argument("--toolchain", required=True, help="Configured toolchain.<NAME> command")
+    ub_status_p.add_argument("--key", default=None, help="Filter recent done receipts by key")
+    ub_status_p.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
+    ub_wait_p = ue_build_sub.add_parser("wait", help="Wait for a queued build receipt by --key or --batch")
+    ub_wait_p.add_argument("--project", required=True, help="Control workspace directory")
+    ub_wait_p.add_argument("--toolchain", required=True, help="Configured toolchain.<NAME> command")
+    ub_wait_p.add_argument("--key", default=None, help="Wait for the batch covering this key")
+    ub_wait_p.add_argument("--batch", default=None, help="Wait for a specific batch_id")
+    ub_wait_p.add_argument("--timeout", type=float, default=3600.0, help="Max wait seconds (default: 3600)")
+    ub_wait_p.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
+    ub_run_p = ue_build_sub.add_parser("_run", help=argparse.SUPPRESS)
+    ub_run_p.add_argument("--queue-dir", required=True, help=argparse.SUPPRESS)
+
     toolchain_p = sub.add_parser(
         "ue-toolchain",
         help="Dual-mode UE toolchain discipline (practice guide; UE game dev: game repo + "
@@ -16900,6 +16936,7 @@ if __name__ == "__main__":
         "update-env": cmd_update_env,
         "ue-toolchain": cmd_toolchain,
         "ue-deploy": cmd_ue_deploy,
+        "ue-build": cmd_ue_build,
         "worktree": cmd_worktree,
         "rag": cmd_rag,
         "scope-review": cmd_scope_review,

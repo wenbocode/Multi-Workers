@@ -1,0 +1,161 @@
+import { spawnSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import {
+	computeUeBuildTargetId,
+	createUeBuildNotifyState,
+	ENV_UE_BUILD_DIR,
+	formatUeBuildAlert,
+	takeNewUeBuildReceipts,
+	type UeBuildReceipt,
+} from "../../src/extensions/agent-team-loop/pm/ue-build-notify.ts";
+
+describe("ue-build-notify", () => {
+	let tmpDir: string;
+	let brokerDir: string;
+	let ctrlDir: string;
+	let gameDir: string;
+	let engineDir: string;
+	let prevEnv: string | undefined;
+
+	beforeEach(() => {
+		tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mw-ue-build-notify-"));
+		brokerDir = path.join(tmpDir, "broker");
+		ctrlDir = path.join(tmpDir, "ctrl");
+		gameDir = path.join(tmpDir, "Game");
+		engineDir = path.join(tmpDir, "Engine");
+		fs.mkdirSync(path.join(ctrlDir, ".agenticdoc"), { recursive: true });
+		fs.mkdirSync(gameDir, { recursive: true });
+		fs.mkdirSync(engineDir, { recursive: true });
+		fs.writeFileSync(
+			path.join(ctrlDir, ".agenticdoc", "target.yml"),
+			[
+				"active: dual",
+				"dual:",
+				`  game: '${gameDir}'`,
+				`  engine: '${engineDir}'`,
+				"  toolchain:",
+				"    build_editor: 'echo ok'",
+				"",
+			].join("\n"),
+			"utf8",
+		);
+		prevEnv = process.env[ENV_UE_BUILD_DIR];
+		process.env[ENV_UE_BUILD_DIR] = brokerDir;
+	});
+
+	afterEach(() => {
+		if (prevEnv === undefined) delete process.env[ENV_UE_BUILD_DIR];
+		else process.env[ENV_UE_BUILD_DIR] = prevEnv;
+		fs.rmSync(tmpDir, { recursive: true, force: true });
+	});
+
+	function writeReceipt(receipt: UeBuildReceipt): void {
+		const doneDir = path.join(brokerDir, receipt.target_id, "done");
+		fs.mkdirSync(doneDir, { recursive: true });
+		fs.writeFileSync(path.join(doneDir, `${receipt.batch_id}.json`), `${JSON.stringify(receipt, null, 2)}\n`, "utf8");
+	}
+
+	it("matches Python ue_build.compute_target_id byte-for-byte", () => {
+		const tsId = computeUeBuildTargetId(gameDir, engineDir, "build_editor");
+		const mwDir = path.resolve(import.meta.dirname, "../../../multi-workers");
+		const script = [
+			"import sys",
+			`sys.path.insert(0, ${JSON.stringify(mwDir)})`,
+			"import ue_build",
+			`print(ue_build.compute_target_id(${JSON.stringify(gameDir)}, ${JSON.stringify(engineDir)}, 'build_editor'))`,
+		].join("\n");
+		const res = spawnSync("python", ["-c", script], { encoding: "utf8" });
+		expect(res.status).toBe(0);
+		expect(tsId).toBe(res.stdout.trim());
+	});
+
+	it("delivers only new receipts for watched key and persists dedup across restarts", () => {
+		const targetId = computeUeBuildTargetId(gameDir, engineDir, "build_editor");
+		// Pre-existing receipt before window opens should be baselined, not replayed.
+		writeReceipt({
+			batch_id: "b-old",
+			target_id: targetId,
+			toolchain: "build_editor",
+			keys: ["key-a"],
+			ok: true,
+			exit_code: 0,
+			error_line_count: 0,
+			errors_file: null,
+			run_dir: "/tmp/old",
+			reason: null,
+			started_at: "2026-12-12T00:00:00Z",
+			finished_at: "2026-12-12T00:01:00Z",
+			seconds: 10,
+		});
+
+		const state = createUeBuildNotifyState();
+		expect(takeNewUeBuildReceipts(ctrlDir, "key-a", state)).toEqual([]);
+
+		// New receipts: one for another key (ignored), one for key-a (delivered).
+		writeReceipt({
+			batch_id: "b-other",
+			target_id: targetId,
+			toolchain: "build_editor",
+			keys: ["key-b"],
+			ok: true,
+			exit_code: 0,
+			error_line_count: 0,
+			errors_file: null,
+			run_dir: "/tmp/other",
+			reason: null,
+			started_at: "2026-12-12T00:02:00Z",
+			finished_at: "2026-12-12T00:03:00Z",
+			seconds: 12,
+		});
+		writeReceipt({
+			batch_id: "b-new",
+			target_id: targetId,
+			toolchain: "build_editor",
+			keys: ["key-a", "key-c"],
+			ok: false,
+			exit_code: 6,
+			error_line_count: 2,
+			errors_file: "/tmp/new/errors.txt",
+			run_dir: "/tmp/new",
+			reason: "toolchain-failed",
+			started_at: "2026-12-12T00:04:00Z",
+			finished_at: "2026-12-12T00:05:00Z",
+			seconds: 25,
+		});
+
+		const delivered = takeNewUeBuildReceipts(ctrlDir, "key-a", state);
+		expect(delivered.map((r) => r.batch_id)).toEqual(["b-new"]);
+		const msg = formatUeBuildAlert(delivered[0]);
+		expect(msg).toContain("b-new");
+		expect(msg).toContain("FAIL");
+		expect(msg).toContain("/tmp/new");
+		expect(msg).toContain("errors.txt");
+
+		// Second poll in same session does not duplicate.
+		expect(takeNewUeBuildReceipts(ctrlDir, "key-a", state)).toEqual([]);
+
+		// Simulated restart loads persisted ack file and still does not replay b-new,
+		// while a batch completed while the window was closed IS delivered.
+		writeReceipt({
+			batch_id: "b-after-restart",
+			target_id: targetId,
+			toolchain: "build_editor",
+			keys: ["key-a"],
+			ok: true,
+			exit_code: 0,
+			error_line_count: 0,
+			errors_file: null,
+			run_dir: "/tmp/after",
+			reason: null,
+			started_at: "2026-12-12T00:06:00Z",
+			finished_at: "2026-12-12T00:07:00Z",
+			seconds: 8,
+		});
+		const restarted = createUeBuildNotifyState();
+		const afterRestart = takeNewUeBuildReceipts(ctrlDir, "key-a", restarted);
+		expect(afterRestart.map((r) => r.batch_id)).toEqual(["b-after-restart"]);
+	});
+});

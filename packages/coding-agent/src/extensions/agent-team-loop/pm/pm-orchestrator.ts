@@ -99,6 +99,7 @@ import {
 import { StateManager } from "./state-manager.ts";
 import { type DispatchRefusal, dispatchTask } from "./task-dispatcher.ts";
 import { canonicalStateJson } from "./triage-client.ts";
+import { createUeBuildNotifyState, formatUeBuildAlert, takeNewUeBuildReceipts } from "./ue-build-notify.ts";
 import {
 	applyWatchWidget,
 	claimState,
@@ -2181,6 +2182,8 @@ export function startWorkerPollLoop(
 		for (const r of rows) if (r.seq > reminderWatermark) reminderWatermark = r.seq;
 	}
 	let reminderHistoryRead = false;
+	const ueBuildState = createUeBuildNotifyState();
+	const ueBuildControlRoot = path.dirname(agenticdocRoot);
 	// dp2 is PM-initiated only (T03 / design D-003): this loop has no decision
 	// hook and no project-dir seam for one.
 	return setInterval(() => {
@@ -2427,6 +2430,11 @@ export function startWorkerPollLoop(
 						`（判定由 conductor 完成；用 /autopilot gates 查看，/autopilot gate ${reminder.gateId} approve|reject 应答。）` +
 						(reminder.detail ? ` ${reminder.detail}` : ""),
 				);
+			}
+
+			// Dual-mode UE coalescing build queue receipts (mw-dual-ue-build-queue).
+			for (const receipt of takeNewUeBuildReceipts(ueBuildControlRoot, watch.key, ueBuildState)) {
+				deliverPmAlert(pi, formatUeBuildAlert(receipt));
 			}
 		} catch (err) {
 			// Transient I/O error (e.g. EACCES during concurrent rename) — skip this
