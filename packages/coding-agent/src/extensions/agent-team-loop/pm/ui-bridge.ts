@@ -4857,7 +4857,7 @@ export async function runMwUeDeployCommand(
 	runner: (projectDir: string, args: string[]) => MwCliResult = ueDeployMw,
 ): Promise<void> {
 	const usage =
-		"Usage: /mw ue-deploy diff|plan|history|execute [--cl <CL>] [--toolchain <name>] [--plan <id>] [--reconcile-from <history-id>] [--limit <N>] [--json] — execute requires --plan <id>";
+		"Usage: /mw ue-deploy diff|plan|history|execute [--vcs p4|git|none|local] [--cl <CL>] [--branch <name>] [--stage] [--toolchain <name>] [--plan <id>] [--reconcile-from <history-id>] [--limit <N>] [--json] — execute requires --plan <id>";
 	const args = splitCommandLine(argsText);
 	const action = args[0] ?? "";
 	if (!["diff", "plan", "history", "execute"].includes(action)) {
@@ -4867,8 +4867,8 @@ export async function runMwUeDeployCommand(
 	let plan: string | undefined;
 	for (let i = 1; i < args.length; i++) {
 		const flag = args[i] ?? "";
-		if (flag === "--json") continue;
-		if (!["--cl", "--toolchain", "--plan", "--reconcile-from", "--limit"].includes(flag)) {
+		if (flag === "--json" || flag === "--stage") continue;
+		if (!["--vcs", "--cl", "--branch", "--toolchain", "--plan", "--reconcile-from", "--limit"].includes(flag)) {
 			ctx.ui.notify(`${usage}\nUnexpected argument: ${flag}`, "warning");
 			return;
 		}
@@ -4893,7 +4893,7 @@ export async function runMwUeDeployCommand(
 		try {
 			confirmed = await ctx.ui.confirm(
 				"/mw ue-deploy execute",
-				`确认执行部署？\nControl root: ${projectDir}\nPlan id: ${plan}\n会部署到游戏根、验证、加入 CL、不提交；需要你本人明确确认。`,
+				`确认执行部署？\nControl root: ${projectDir}\nPlan id: ${plan}\n会部署到游戏根、执行工具链验证并按配置的 VCS 模式（p4/git/none）处理变更，绝不自动提交；需要你本人明确确认。`,
 				{ timeout: 60_000 },
 			);
 		} catch (error) {

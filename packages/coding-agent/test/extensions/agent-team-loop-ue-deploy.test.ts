@@ -86,7 +86,7 @@ describe("AC-003 / VC-012: closed argv forwarding", () => {
 		await runMwUeDeployCommand(
 			ctx,
 			CONTROL_DIR,
-			'execute --json --cl 123 --toolchain "build editor" --plan "plan id" --reconcile-from "history id" --limit 5 --json',
+			'execute --json --vcs git --branch main --stage --cl 123 --toolchain "build editor" --plan "plan id" --reconcile-from "history id" --limit 5 --json',
 			runner,
 		);
 		expect(calls).toEqual([
@@ -95,6 +95,11 @@ describe("AC-003 / VC-012: closed argv forwarding", () => {
 				args: [
 					"execute",
 					"--json",
+					"--vcs",
+					"git",
+					"--branch",
+					"main",
+					"--stage",
 					"--cl",
 					"123",
 					"--toolchain",
@@ -121,11 +126,12 @@ describe("AC-003 / VC-012: closed argv forwarding", () => {
 		"diff --project other-root",
 		"diff --json extra",
 		"diff --json=true",
+		"diff --stage=true",
 		"execute",
 		"execute --json",
 		"execute --plan p extra",
 		"execute --plan p --unknown",
-		...["--cl", "--toolchain", "--plan", "--reconcile-from", "--limit"].flatMap((flag) => [
+		...["--vcs", "--cl", "--branch", "--toolchain", "--plan", "--reconcile-from", "--limit"].flatMap((flag) => [
 			`diff ${flag}`,
 			`diff ${flag} --json`,
 			`diff ${flag} ""`,
@@ -161,7 +167,9 @@ describe("AC-003 / VC-013: execute confirmation gate", () => {
 			expect.stringContaining(`Control root: ${CONTROL_DIR}\nPlan id: plan id`),
 			{ timeout: 60_000 },
 		);
-		expect(confirm.mock.calls[0]?.[1]).toContain("会部署到游戏根、验证、加入 CL、不提交");
+		expect(confirm.mock.calls[0]?.[1]).toContain(
+			"会部署到游戏根、执行工具链验证并按配置的 VCS 模式（p4/git/none）处理变更，绝不自动提交",
+		);
 		if (!answer) throw new Error("Confirmation was not awaited");
 		answer(true);
 		await pending;

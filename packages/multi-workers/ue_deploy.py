@@ -1,7 +1,15 @@
 """Frozen, fail-closed control-source -> dual-game deployment.
 
-Only execute mutates the mirror. P4 ownership is explicit; removals require an
-already-open delete in the selected CL (this tool never issues a delete command).
+Only execute mutates the mirror. Supports three VCS modes (resolved via
+CLI --vcs > ue-deploy.json vcs > target.yml vcs > default 'p4'):
+- p4: explicit numbered pending CL ownership; removals require an already-open
+  delete in the selected CL (this tool never issues delete or submit).
+- git: verifies the mirror is inside a git work tree (and optional branch),
+  optionally stages changed files via `git add`, never commits or pushes.
+- none (alias: local): local isolation with no external VCS commands while
+  keeping the full frozen-plan, reconcile, backup, atomic readback, toolchain
+  verification and history chain.
+
 Plans expire after 24 hours and are single-attempt: re-plan after any attempt.
 """
 from __future__ import annotations
@@ -74,6 +82,10 @@ def _state(control: Path | str) -> Path:
     return _under(control, ".mw/ue-deploy")
 
 
+VCS_MODES = {"p4": "p4", "p4cl": "p4", "git": "git", "none": "none", "local": "none"}
+BRANCH_RE = re.compile(r"[A-Za-z0-9._/+-]+")
+
+
 def _cl(value: object) -> str | None:
     if value is None:
         return None
@@ -82,7 +94,38 @@ def _cl(value: object) -> str | None:
     return str(value)
 
 
-def load_deploy_config(project: Path | str, *, cl: str | None = None, toolchain: str | None = None) -> dict:
+def _vcs(value: object) -> str:
+    if value is None:
+        return "p4"
+    if isinstance(value, bool) or not isinstance(value, str):
+        raise DeployError("vcs must be one of p4, git, none (or local)")
+    normalized = VCS_MODES.get(value.strip().lower())
+    if normalized is None:
+        raise DeployError(f"vcs must be one of p4, git, none (or local), got {value!r}")
+    return normalized
+
+
+def _branch(value: object) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, str) or not value.strip():
+        raise DeployError("branch must be a valid git branch name")
+    if (BRANCH_RE.fullmatch(value) is None or value == "HEAD" or value.startswith(("-", "/"))
+            or value.endswith(("/", ".lock")) or ".." in value or "//" in value):
+        raise DeployError(f"branch must be a valid git branch name: {value!r}")
+    return value
+
+
+def _stage(value: object) -> bool:
+    if value is None:
+        return False
+    if not isinstance(value, bool):
+        raise DeployError("stage must be a boolean")
+    return value
+
+
+def load_deploy_config(project: Path | str, *, cl: str | None = None, toolchain: str | None = None,
+                       vcs: str | None = None, branch: str | None = None, stage: bool | None = None) -> dict:
     """Read the existing target resolver and local config without creating files."""
     target = mw_common.load_target_config(Path(project).resolve())
     if target["mode"] != "dual":
@@ -123,10 +166,33 @@ def load_deploy_config(project: Path | str, *, cl: str | None = None, toolchain:
         for item in include:
             _under(source, item)
             _under(mirror, item)
+    vcs_raw = vcs if vcs is not None else (raw["vcs"] if raw.get("vcs") is not None else target.get("vcs"))
+    vcs_mode = _vcs(vcs_raw)
+    if vcs_mode != "p4":
+        if cl is not None:
+            raise DeployError("--cl is only valid in p4 VCS mode")
+        if vcs is None and raw.get("vcs") is not None and raw.get("cl") is not None:
+            raise DeployError("cl in ue-deploy.json is only valid in p4 VCS mode")
+        resolved_cl = None
+    else:
+        resolved_cl = _cl(cl if cl is not None else raw.get("cl"))
+    if vcs_mode != "git":
+        if branch is not None:
+            raise DeployError("--branch is only valid in git VCS mode")
+        if stage is True:
+            raise DeployError("--stage is only valid in git VCS mode")
+        if vcs is None and raw.get("vcs") is not None and (raw.get("branch") is not None or raw.get("stage") is True):
+            raise DeployError("branch/stage in ue-deploy.json are only valid in git VCS mode")
+        resolved_branch = None
+        resolved_stage = False
+    else:
+        resolved_branch = _branch(branch if branch is not None else raw.get("branch"))
+        resolved_stage = _stage(raw.get("stage") if stage is None else stage)
     return {
         "roots": {"control": str(control), "game": str(game), "engine": str(engine) if engine else None,
                   "source": _identity(source), "mirror": _identity(mirror)},
-        "toolchain": name, "cl": _cl(cl if cl is not None else raw.get("cl")), "include": include,
+        "toolchain": name, "vcs": vcs_mode, "cl": resolved_cl,
+        "branch": resolved_branch, "stage": resolved_stage, "include": include,
     }
 
 
@@ -183,6 +249,71 @@ def _opened(config: dict, path: Path, runner: Runner | None) -> str | None:
     return None
 
 
+def run_git(args: list[str], *, cwd: Path | str, runner: Runner | None = None) -> str:
+    """The closed git command table is also enforced for injected runners.
+
+    Never allows commit, push, reset, checkout, clean, rebase, merge, or stash.
+    """
+    verb = args[0] if args else ""
+    if verb not in {"rev-parse", "status", "ls-files", "add"}:
+        raise DeployError(f"Git command is not allowed: {verb}")
+    result = (runner or subprocess.run)(["git", *args], cwd=str(cwd), capture_output=True,
+                                        text=True, encoding="utf-8", errors="replace", check=False)
+    if result.returncode != 0:
+        raise DeployError(f"Git {verb} failed ({result.returncode}): {result.stderr or result.stdout}")
+    return result.stdout or ""
+
+
+def _git_key(repo_rel: str) -> str:
+    rel = repo_rel.replace("\\", "/")
+    return rel.casefold() if os.name == "nt" else rel
+
+
+def _git_validate_repo(config: dict, runner: Runner | None) -> tuple[Path, str]:
+    mirror = Path(config["roots"]["mirror"])
+    inside = run_git(["rev-parse", "--is-inside-work-tree"], cwd=mirror, runner=runner).strip().lower()
+    if inside != "true":
+        raise DeployError("mirror is not inside a git work tree")
+    toplevel_raw = run_git(["rev-parse", "--show-toplevel"], cwd=mirror, runner=runner).strip()
+    if not toplevel_raw:
+        raise DeployError("git rev-parse --show-toplevel returned empty output")
+    toplevel = Path(os.path.realpath(toplevel_raw))
+    if not _contains(toplevel, mirror):
+        raise DeployError(f"mirror is outside git toplevel: {toplevel}")
+    current_branch = run_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=mirror, runner=runner).strip()
+    if not current_branch:
+        raise DeployError("unable to determine current git branch")
+    if config["branch"] is not None:
+        if current_branch == "HEAD" or current_branch != config["branch"]:
+            raise DeployError(f"git branch mismatch: expected {config['branch']!r}, got {current_branch!r}")
+    return toplevel, current_branch
+
+
+def _git_status_map(toplevel: Path, repo_rels: list[str], runner: Runner | None) -> dict[str, str]:
+    if not repo_rels:
+        return {}
+    raw = run_git(["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", *repo_rels],
+                  cwd=toplevel, runner=runner)
+    entries: dict[str, str] = {}
+    tokens = raw.split("\x00")
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        index += 1
+        if not token or len(token) < 4 or token[2] != " ":
+            continue
+        xy = token[:2]
+        rel = _git_key(token[3:])
+        entries[rel] = xy
+        if xy[0] in {"R", "C"} or xy[1] in {"R", "C"}:
+            index += 1  # skip source path of rename/copy
+    return entries
+
+
+def _git_is_tracked(toplevel: Path, repo_rel: str, runner: Runner | None) -> bool:
+    return bool(run_git(["ls-files", "--", repo_rel], cwd=toplevel, runner=runner).strip())
+
+
 def build_diff(config: dict, *, check_cl: bool = False, runner: Runner | None = None) -> dict:
     source, mirror = Path(config["roots"]["source"]), Path(config["roots"]["mirror"])
     before, after = _inventory(mirror, config["include"]), _inventory(source, config["include"])
@@ -194,6 +325,8 @@ def build_diff(config: dict, *, check_cl: bool = False, runner: Runner | None = 
         files.append({"path": relative, "status": status, "before": old, "after": new})
     missing = []
     if check_cl:
+        if config["vcs"] != "p4":
+            raise DeployError("CL ownership checks require p4 VCS mode")
         if config["cl"] is None:
             raise DeployError("a numbered CL is required for ownership checks")
         for entry in files:
@@ -202,7 +335,7 @@ def build_diff(config: dict, *, check_cl: bool = False, runner: Runner | None = 
                 expected = {"delete", "move/delete"} if entry["status"] == "removed" else {"add", "edit", "move/add", "integrate", "branch"}
                 if action not in expected:
                     missing.append(entry["path"])
-    return {"roots": config["roots"], "files": files, "cl_missing": missing}
+    return {"roots": config["roots"], "vcs": config["vcs"], "files": files, "cl_missing": missing}
 
 
 def render_diff(diff: dict, *, stat_only: bool = False) -> str:
@@ -243,7 +376,8 @@ def make_plan(config: dict, diff: dict | None = None) -> dict:
     diff = build_diff(config) if diff is None else diff
     plan = {"id": uuid.uuid4().hex, "created_at": datetime.now(timezone.utc).isoformat(),
             "roots": diff["roots"], "files": diff["files"], "toolchain": config["toolchain"],
-            "cl": config["cl"], "include": config["include"]}
+            "vcs": config["vcs"], "cl": config["cl"], "branch": config["branch"],
+            "stage": config["stage"], "include": config["include"]}
     plan["diff_sha256"] = _digest(plan)
     directory = _under(_state(config["roots"]["control"]), plan["id"])
     directory.mkdir(parents=True, exist_ok=False)
@@ -258,12 +392,12 @@ def load_plan(config: dict, plan_id: str) -> dict:
         raise DeployError("--plan must be a plan id, not a path")
     path = _under(_state(config["roots"]["control"]), plan_id + "/plan.json")
     plan = json.loads(path.read_text(encoding="utf-8"))
-    expected = {"id", "created_at", "roots", "files", "toolchain", "cl", "include", "diff_sha256"}
+    expected = {"id", "created_at", "roots", "files", "toolchain", "vcs", "cl", "branch", "stage", "include", "diff_sha256"}
     if not isinstance(plan, dict) or set(plan) != expected or plan.get("diff_sha256") != _digest(plan):
         raise DeployError("plan diff_sha256 mismatch or invalid schema (plan edited)")
     if plan["id"] != plan_id:
         raise DeployError("plan id mismatch")
-    for key in ("roots", "toolchain", "cl", "include"):
+    for key in ("roots", "toolchain", "vcs", "cl", "branch", "stage", "include"):
         if plan[key] != config[key]:
             raise DeployError(f"plan {key} differs from current configuration; create a new plan")
     try:
@@ -398,15 +532,18 @@ def _reconcile(config: dict, plan: dict, current: dict, history_id: str | None) 
 def execute_plan(config: dict, plan_id: str, *, reconcile_from: str | None = None,
                  runner: Runner | None = None, toolchain_runner: Callable | None = None) -> dict:
     plan = load_plan(config, plan_id)
-    if config["cl"] is None:
+    vcs_mode = config["vcs"]
+    if vcs_mode == "p4" and config["cl"] is None:
         raise DeployError("execute requires an existing numbered CL; create a CL and re-plan")
     control = config["roots"]["control"]
     directory = _under(_state(control), plan_id)
     run_dir = _under(directory, "run")
     run_dir.mkdir(exist_ok=False)  # single attempt: preserve previous evidence
     record = {"id": uuid.uuid4().hex, "plan_id": plan_id, "created_at": datetime.now(timezone.utc).isoformat(),
-              "verdict": "failed", "roots": config["roots"], "cl": config["cl"], "run_dir": str(run_dir),
-              "reconcile_from": reconcile_from, "cl_coverage": 0}
+              "verdict": "failed", "roots": config["roots"], "vcs": vcs_mode, "cl": config["cl"],
+              "run_dir": str(run_dir), "reconcile_from": reconcile_from, "cl_coverage": 0}
+    if vcs_mode == "git":
+        record.update(git_branch=config["branch"], git_staged=config["stage"], git_coverage=0)
     lock = _under(_state(control), "execute.lock")
     locked = False
     try:
@@ -419,11 +556,16 @@ def execute_plan(config: dict, plan_id: str, *, reconcile_from: str | None = Non
         changes = [entry for entry in files if entry["status"] != "identical"]
         mirror = Path(config["roots"]["mirror"])
         source = Path(config["roots"]["source"])
-        # Deletion cannot be put in a CL by edit/add/reopen. Require explicit
-        # human ownership first, rather than silently lose untracked files.
-        for entry in changes:
-            if entry["status"] == "removed" and _opened(config, _under(mirror, entry["path"]), runner) not in {"delete", "move/delete"}:
-                raise DeployError("removed files must already be opened for delete in the selected CL")
+        git_toplevel: Path | None = None
+        if vcs_mode == "p4":
+            # Deletion cannot be put in a CL by edit/add/reopen. Require explicit
+            # human ownership first, rather than silently lose untracked files.
+            for entry in changes:
+                if entry["status"] == "removed" and _opened(config, _under(mirror, entry["path"]), runner) not in {"delete", "move/delete"}:
+                    raise DeployError("removed files must already be opened for delete in the selected CL")
+        elif vcs_mode == "git":
+            git_toplevel, current_branch = _git_validate_repo(config, runner)
+            record["git_branch"] = current_branch
         before_dir = _under(directory, "before")
         before_dir.mkdir(exist_ok=False)
         for entry in changes:
@@ -461,19 +603,45 @@ def execute_plan(config: dict, plan_id: str, *, reconcile_from: str | None = Non
             actual = mw_common.sha256_eol_normalized(path) if path.is_file() else None
             if actual != entry["after"]:
                 raise DeployError(f"readback mismatch: {entry['path']}")
-        for entry in changes:
-            if entry["after"] is None:
-                continue
-            path = str(_under(mirror, entry["path"]))
-            verb = "add" if entry["before"] is None else "edit"
-            run_p4([verb, "-c", config["cl"], path], cwd=config["roots"]["game"], runner=runner)
-            run_p4(["reopen", "-c", config["cl"], path], cwd=config["roots"]["game"], runner=runner)
-        for entry in changes:
-            action = _opened(config, _under(mirror, entry["path"]), runner)
-            expected = {"delete", "move/delete"} if entry["after"] is None else {"add", "edit", "move/add", "integrate", "branch"}
-            if action not in expected:
-                raise DeployError(f"CL coverage missing: {entry['path']}")
-            record["cl_coverage"] += 1
+        if vcs_mode == "p4":
+            for entry in changes:
+                if entry["after"] is None:
+                    continue
+                path = str(_under(mirror, entry["path"]))
+                verb = "add" if entry["before"] is None else "edit"
+                run_p4([verb, "-c", config["cl"], path], cwd=config["roots"]["game"], runner=runner)
+                run_p4(["reopen", "-c", config["cl"], path], cwd=config["roots"]["game"], runner=runner)
+            for entry in changes:
+                action = _opened(config, _under(mirror, entry["path"]), runner)
+                expected = {"delete", "move/delete"} if entry["after"] is None else {"add", "edit", "move/add", "integrate", "branch"}
+                if action not in expected:
+                    raise DeployError(f"CL coverage missing: {entry['path']}")
+                record["cl_coverage"] += 1
+        elif vcs_mode == "git" and changes:
+            assert git_toplevel is not None
+            repo_rels = [Path(os.path.relpath(os.path.realpath(_under(mirror, entry["path"])), git_toplevel)).as_posix()
+                         for entry in changes]
+            if config["stage"]:
+                run_git(["add", "--", *repo_rels], cwd=git_toplevel, runner=runner)
+            status_map = _git_status_map(git_toplevel, repo_rels, runner)
+            for entry, repo_rel in zip(changes, repo_rels):
+                xy = status_map.get(_git_key(repo_rel))
+                if config["stage"]:
+                    staged = xy is not None and xy[0] in {"A", "M", "D", "R", "C"}
+                    clean_at_head = (xy is None and (
+                        (entry["after"] is not None and _git_is_tracked(git_toplevel, repo_rel, runner))
+                        or (entry["after"] is None and not _git_is_tracked(git_toplevel, repo_rel, runner))
+                    ))
+                    if not (staged or clean_at_head):
+                        raise DeployError(f"git staged coverage missing: {entry['path']}")
+                else:
+                    clean_at_head = (xy is None and (
+                        (entry["after"] is not None and _git_is_tracked(git_toplevel, repo_rel, runner))
+                        or (entry["after"] is None and not _git_is_tracked(git_toplevel, repo_rel, runner))
+                    ))
+                    if xy is None and not clean_at_head:
+                        raise DeployError(f"git coverage missing (ignored or untracked): {entry['path']}")
+                record["git_coverage"] += 1
         verification = verify_with_toolchain(config, run_dir, toolchain_runner=toolchain_runner)
         # Also detect additions/removals during validation, which --watch only
         # knows about for the files that existed at command start.
@@ -498,7 +666,14 @@ def execute_plan(config: dict, plan_id: str, *, reconcile_from: str | None = Non
 def cmd_ue_deploy(args: argparse.Namespace) -> int:
     try:
         action = args.deploy_action
-        config = load_deploy_config(args.project, cl=args.cl, toolchain=args.toolchain)
+        config = load_deploy_config(
+            args.project,
+            cl=args.cl,
+            toolchain=args.toolchain,
+            vcs=getattr(args, "vcs", None),
+            branch=getattr(args, "branch", None),
+            stage=getattr(args, "stage", None),
+        )
         if action == "history":
             if args.limit < 0:
                 raise DeployError("--limit must be nonnegative")

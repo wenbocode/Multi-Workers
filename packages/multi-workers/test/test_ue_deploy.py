@@ -74,8 +74,8 @@ def cli(dual, action, *extra):
 
 
 def args(dual, action, **changes):
-    values = dict(deploy_action=action, project=str(dual["control"]), cl=None, toolchain=None,
-                  plan=None, reconcile_from=None, limit=20, json=True, stat=False)
+    values = dict(deploy_action=action, project=str(dual["control"]), vcs=None, cl=None, branch=None,
+                  stage=None, toolchain=None, plan=None, reconcile_from=None, limit=20, json=True, stat=False)
     values.update(changes)
     return argparse.Namespace(**values)
 
@@ -584,3 +584,176 @@ def test_execute_mid_validation_cancel_records_failure_and_releases_lock(dual):
     assert history(dual)[-1]["verdict"] == "failed"
     assert not (dual["control"] / ".mw/ue-deploy/execute.lock").exists()
     print("[VERIFY] VC-011: cancelled=true history=failed lock_released=true")
+
+
+def _set_target_vcs(dual, vcs_line: str | None):
+    target = dual["control"] / ".agenticdoc/target.yml"
+    lines = [line for line in target.read_text(encoding="utf-8").splitlines() if not line.startswith("vcs:")]
+    if vcs_line is not None:
+        lines.insert(3, f"vcs: {vcs_line}")
+    target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _init_git_repo(repo: Path, branch: str = "main"):
+    def git(*argv):
+        res = subprocess.run(["git", *argv], cwd=str(repo), capture_output=True, text=True, check=False)
+        assert res.returncode == 0, f"git {argv} failed: {res.stderr or res.stdout}"
+        return res.stdout
+    git("init", "-b", branch)
+    git("config", "user.email", "test@example.com")
+    git("config", "user.name", "Test User")
+    git("add", "-A")
+    git("commit", "-m", "initial")
+    return git
+
+
+def test_vcs_resolution_precedence_aliases_and_cross_mode_rejection(dual):
+    # Default when neither target.yml nor ue-deploy.json specifies vcs -> p4
+    _set_target_vcs(dual, None)
+    assert deploy.load_deploy_config(dual["control"])["vcs"] == "p4"
+
+    # target.yml vcs: none -> none (and clears cl)
+    _set_target_vcs(dual, "none")
+    cfg = deploy.load_deploy_config(dual["control"])
+    assert cfg["vcs"] == "none" and cfg["cl"] is None and cfg["branch"] is None and cfg["stage"] is False
+
+    # ue-deploy.json vcs overrides target.yml; local normalizes to none
+    configure(dual, vcs="local", cl=None)
+    assert deploy.load_deploy_config(dual["control"])["vcs"] == "none"
+
+    # CLI --vcs overrides ue-deploy.json
+    cfg = deploy.load_deploy_config(dual["control"], vcs="git", branch="feat/test", stage=True)
+    assert cfg["vcs"] == "git" and cfg["branch"] == "feat/test" and cfg["stage"] is True and cfg["cl"] is None
+
+    # Invalid vcs value fails closed
+    with pytest.raises(deploy.DeployError, match="vcs must be"):
+        deploy.load_deploy_config(dual["control"], vcs="svn")
+
+    # Cross-mode flag rejections
+    with pytest.raises(deploy.DeployError, match="--cl is only valid in p4"):
+        deploy.load_deploy_config(dual["control"], vcs="none", cl="1234")
+    with pytest.raises(deploy.DeployError, match="--cl is only valid in p4"):
+        deploy.load_deploy_config(dual["control"], vcs="git", cl="1234")
+    with pytest.raises(deploy.DeployError, match="--branch is only valid in git"):
+        deploy.load_deploy_config(dual["control"], vcs="p4", branch="main")
+    with pytest.raises(deploy.DeployError, match="--stage is only valid in git"):
+        deploy.load_deploy_config(dual["control"], vcs="none", stage=True)
+    with pytest.raises(deploy.DeployError, match="valid git branch"):
+        deploy.load_deploy_config(dual["control"], vcs="git", branch="-bad")
+    with pytest.raises(deploy.DeployError, match="valid git branch"):
+        deploy.load_deploy_config(dual["control"], vcs="git", branch="HEAD")
+
+
+def test_local_isolation_mode_executes_without_vcs_commands(dual):
+    _set_target_vcs(dual, "none")
+    configure(dual, cl=None, vcs="local")
+    put(dual["source"], "changed.txt", b"new\n")
+    put(dual["mirror"], "changed.txt", b"old\r\n")
+    put(dual["source"], "nested/added.txt", b"added\n")
+    put(dual["mirror"], "removed.txt", b"gone\n")
+
+    def forbid_vcs(*_args, **_kwargs):
+        pytest.fail("no external VCS command may run in none/local isolation mode")
+
+    config = deploy.load_deploy_config(dual["control"])
+    assert config["vcs"] == "none"
+    plan = deploy.make_plan(config)
+    assert plan["vcs"] == "none" and plan["cl"] is None
+    result = deploy.execute_plan(config, plan["id"], runner=forbid_vcs, toolchain_runner=mw.cmd_toolchain)
+    assert result["verdict"] == "success" and result["vcs"] == "none" and result["cl"] is None
+    assert (dual["mirror"] / "changed.txt").read_bytes() == b"new\n"
+    assert (dual["mirror"] / "nested/added.txt").read_bytes() == b"added\n"
+    assert not (dual["mirror"] / "removed.txt").exists()
+    assert (dual["control"] / ".mw/ue-deploy" / plan["id"] / "before/changed.txt").read_bytes() == b"old\r\n"
+    assert (dual["control"] / ".mw/ue-deploy" / plan["id"] / "before/removed.txt").read_bytes() == b"gone\n"
+    assert history(dual) == [result]
+
+
+def test_local_isolation_cli_end_to_end(dual):
+    _set_target_vcs(dual, "none")
+    configure(dual, cl=None)
+    put(dual["source"], "a.txt", b"hello\n")
+    diff_res = cli(dual, "diff", "--vcs", "local", "--json")
+    assert diff_res.returncode == 0, diff_res.stderr
+    assert json.loads(diff_res.stdout)["vcs"] == "none"
+    plan_res = cli(dual, "plan", "--vcs", "local", "--json")
+    assert plan_res.returncode == 0, plan_res.stderr
+    plan_id = json.loads(plan_res.stdout)["plan_id"]
+    exec_res = cli(dual, "execute", "--vcs", "local", "--plan", plan_id, "--json")
+    assert exec_res.returncode == 0, exec_res.stderr
+    rec = json.loads(exec_res.stdout)
+    assert rec["verdict"] == "success" and rec["vcs"] == "none"
+
+
+def test_git_closed_command_table_blocks_mutating_and_commit_commands(dual):
+    for bad in (["commit", "-m", "x"], ["push"], ["reset", "--hard"], ["checkout", "."],
+                ["clean", "-fd"], ["-c", "core.editor=x", "status"]):
+        with pytest.raises(deploy.DeployError, match="Git command is not allowed"):
+            deploy.run_git(bad, cwd=dual["game"])
+
+
+def test_git_mode_unstaged_and_staged_never_commits(dual):
+    _set_target_vcs(dual, "git")
+    configure(dual, cl=None, vcs="git")
+    put(dual["mirror"], "changed.txt", b"old\n")
+    put(dual["mirror"], "removed.txt", b"remove-me\n")
+    git = _init_git_repo(dual["game"], branch="dev/dual")
+    head_before = git("rev-parse", "HEAD").strip()
+
+    # 1) Unstaged execute with branch check
+    put(dual["source"], "changed.txt", b"new\n")
+    put(dual["source"], "added.txt", b"added\n")
+    cfg = deploy.load_deploy_config(dual["control"], branch="dev/dual")
+    plan = deploy.make_plan(cfg)
+    result = deploy.execute_plan(cfg, plan["id"], toolchain_runner=mw.cmd_toolchain)
+    assert result["verdict"] == "success" and result["vcs"] == "git"
+    assert result["git_branch"] == "dev/dual" and result["git_staged"] is False and result["git_coverage"] == 3
+    assert git("rev-parse", "HEAD").strip() == head_before  # never commits
+    assert git("diff", "--cached", "--name-only").strip() == ""  # unstaged
+
+    # 2) Staged execute (--stage) stages modified/added files without committing
+    put(dual["source"], "changed.txt", b"newer\n")
+    cfg_stage = deploy.load_deploy_config(dual["control"], branch="dev/dual", stage=True)
+    plan_stage = deploy.make_plan(cfg_stage)
+    result_stage = deploy.execute_plan(cfg_stage, plan_stage["id"], toolchain_runner=mw.cmd_toolchain)
+    assert result_stage["verdict"] == "success" and result_stage["git_staged"] is True and result_stage["git_coverage"] == 1
+    assert git("rev-parse", "HEAD").strip() == head_before  # still never commits
+    assert "Plugins/Sample/changed.txt" in git("diff", "--cached", "--name-only")
+
+
+def test_git_mode_refuses_non_repo_wrong_branch_and_gitignored_file(dual):
+    _set_target_vcs(dual, "git")
+    configure(dual, cl=None, vcs="git")
+    put(dual["source"], "a.txt", b"hello\n")
+
+    # Non-git directory fails before backup/write
+    cfg = deploy.load_deploy_config(dual["control"])
+    plan = deploy.make_plan(cfg)
+    before = snapshot(dual["game"])
+    with pytest.raises(deploy.DeployError, match="Git rev-parse failed|not inside a git"):
+        deploy.execute_plan(cfg, plan["id"], toolchain_runner=mw.cmd_toolchain)
+    assert snapshot(dual["game"]) == before
+    assert not (dual["control"] / ".mw/ue-deploy" / plan["id"] / "before").exists()
+
+    # Initialize git repo on 'main', request wrong branch -> fails before backup/write
+    _init_git_repo(dual["game"], branch="main")
+    cfg_wrong = deploy.load_deploy_config(dual["control"], branch="release")
+    plan_wrong = deploy.make_plan(cfg_wrong)
+    before = snapshot(dual["game"])
+    with pytest.raises(deploy.DeployError, match="git branch mismatch"):
+        deploy.execute_plan(cfg_wrong, plan_wrong["id"], toolchain_runner=mw.cmd_toolchain)
+    assert snapshot(dual["game"]) == before
+    assert not (dual["control"] / ".mw/ue-deploy" / plan_wrong["id"] / "before").exists()
+
+    # Plan frozen with vcs=git cannot be executed under vcs=none
+    cfg_none = deploy.load_deploy_config(dual["control"], vcs="none")
+    with pytest.raises(deploy.DeployError, match="plan vcs differs"):
+        deploy.load_plan(cfg_none, plan_wrong["id"])
+
+    # Gitignored deployed file fails coverage check
+    put(dual["game"], ".gitignore", b"*.ignored\n")
+    put(dual["source"], "secret.ignored", b"hidden\n")
+    cfg_ok = deploy.load_deploy_config(dual["control"], branch="main")
+    plan_ign = deploy.make_plan(cfg_ok)
+    with pytest.raises(deploy.DeployError, match="git coverage missing"):
+        deploy.execute_plan(cfg_ok, plan_ign["id"], toolchain_runner=mw.cmd_toolchain)

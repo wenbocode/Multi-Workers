@@ -23,11 +23,12 @@
 ### 完整 SDD 的 PM 接续状态
 
 - 将 `pm-state.md` 当作当前接续页，原位更新目标、在途任务、阻塞、下一步、仍有效的决定和证据引用。轮末检查结论记入对应小节，历史轮次、过期快照、原始日志和详细报告存于证据、任务卡或归档。
-- 建议正文控制在 8 KiB 以内；超过 16 KiB 时参考 MW checkout 的 `packages/multi-workers/docs/pm-state.md`，使用 `python packages/multi-workers/mw.py pm-state compact` 预演并压缩。框架维护的字段与质量门禁条目由命令保留。
+- 建议正文控制在 8 KiB 以内；超过 16 KiB 时参考 `<MW_DIR>/docs/pm-state.md`，使用 `python <MW_DIR>/mw.py pm-state compact` 预演并压缩（`<MW_DIR>` 解析规则见下文 MW Lite 入口）。框架维护的字段与质量门禁条目由命令保留。
 
 ### MW Lite（原 Codex PM）开始、恢复和结案
 
-- 使用 `packages/multi-workers/mw_lite.py init --project <控制工作区> --key <key> [--claim-id <codex|workbuddy|mw-lite>]` 建立轻量 key，填写生成的 `mw_lite.md`（旧入口 `codex_pm.py` / `codex-lite` 仍默认兼容，可通过环境变量 `MW_DISABLE_CODEX_LITE=1` 一键退役）。任务只需要一份主记录；实施前明确目标、范围、`- AC-001: ...` 验收标准和接续须知。
+- 脚本目录 `<MW_DIR>` 解析规则：若当前仓库存在 `packages/multi-workers/mw_lite.py`，则 `<MW_DIR>` 为 `packages/multi-workers`；否则读取 `~/.pi/agent/extensions/.mw-py-path`（若设置了 `PI_CODING_AGENT_DIR` 则读 `$PI_CODING_AGENT_DIR/extensions/.mw-py-path`），取其中记录的 `mw.py` 所在目录作为 `<MW_DIR>`（文件不存在时先在本机运行 `mw setup` 或 `mw build --install`）。
+- 使用 `python <MW_DIR>/mw_lite.py init --project <控制工作区> --key <key> [--claim-id <codex|workbuddy|mw-lite>]` 建立轻量 key，填写生成的 `mw_lite.md`（旧入口 `<MW_DIR>/codex_pm.py` / `codex-lite` 仍默认兼容，可通过环境变量 `MW_DISABLE_CODEX_LITE=1` 一键退役）。任务只需要一份主记录；实施前明确目标、范围、`- AC-001: ...` 验收标准和接续须知。
 - `init` 从 `SPEC` 开始；`advance --phase EXECUTE` 通过主记录校验后进入实施，`advance --phase VERIFY` 进入验收。所有命令显式指定 `--key`；多个 `ClaimId: codex` 不能用于猜测当前任务，也不用于区分窗口。同一个 key 由一个 PM 推进。
 - `_index.parallel` 保留真实的 `SPEC / EXECUTE / VERIFY / DONE`、active/idle 和认领信息；活动轻量认领统一为 `codex`。`_index.md` 的 `active_keys` 是共享锁内生成的完整投影，不是授权依据。轻量状态由 Codex 接口同步维护，不手改索引或机器字段。
 - 轻量 key 的 `pm-state.md` 仅保留认领接口和 `Phase: init`。AgenticTask 原脚本保持原语义；它的“尚无 SDD 阶段可审计”不是轻量任务验收通过。
@@ -51,13 +52,16 @@
 
 项目的构建、测试、代码风格和提交授权沿用已有约定。
 
-## dual 模式部署与提交约定
+## dual 模式部署与版本控制约定
 
 - dual 模式下所有游戏根部署只经 `mw ue-deploy execute`；先用 `mw ue-deploy diff` 复核实际差异、`plan` 冻结计划，`history` 查留证，再执行 `execute`。控制区是源码权威，游戏根只是部署镜像。
 - 任务卡 `write_face` 写控制区源码，不再直接声明游戏根部署路径。这是 A 方案的规约约束，不表示宿主 write-face 已硬拦游戏根，也不自动改写其他项目的 `target.yml`。
 - 部署验证使用 `mw ue-toolchain targets` 与 `mw ue-toolchain run <name> --out <run dir>` 并留证；未配置、非零退出码、错误签名或 `--watch` 漂移均失败，不报就绪。pi `/mw ue-deploy execute` 必须经明确 UI 确认；取消或超时不启动部署。
-- 一定要创建 CL、包含所有修改、永远不要主动提交。执行前按项目规则创建或复用编号 pending CL，全部产品改动必须纳入 CL；工具只 edit/add/reopen 并核对归属，不自动创建 CL，禁止主动执行 `p4 submit`。
-- 操作与 UE Game 开发经验见 MW checkout 的 `packages/multi-workers/docs/ue-deploy.md`；工具链留证纪律见 `packages/multi-workers/docs/dual-toolchain-practice-guide.md`。机器本地 `.mw/ue-deploy.json` 不进 CL。
+- dual 支持三种 VCS 模式（按 `CLI --vcs > .mw/ue-deploy.json vcs > .agenticdoc/target.yml vcs > 默认 p4` 解析）：
+  - **`p4`（默认 / P4 CL）**：执行前按项目规则创建或复用编号 pending CL，全部产品改动纳入 CL；工具只 `edit/add/reopen` 并核对归属，不自动创建 CL，禁止主动执行 `p4 submit`。
+  - **`git`**：游戏根须为有效 Git 仓库（可选 `--branch` 分支核对与 `--stage` 暂存）；工具只做只读检查与可选 `git add`，禁止主动 `git commit` / `git push`。**无需也不应要求创建 P4 CL**。
+  - **`none` / `local`（本地隔离）**：无外部 VCS 依赖，跳过 P4/Git 命令，完整保留冻结计划、reconcile 闸、备份、原子写入读回与 `ue-toolchain` 验证留证。**无需也不应要求创建 P4 CL 或配置 Git**。
+- 操作与 UE Game 开发经验见 MW checkout 的 `packages/multi-workers/docs/ue-deploy.md`；工具链留证纪律见 `packages/multi-workers/docs/dual-toolchain-practice-guide.md`。机器本地 `.mw/ue-deploy.json` 不纳入版本控制提交。
 
 <!-- mw:agent-collaboration -->
 <!-- mw:agent-collaboration-version: 3 -->

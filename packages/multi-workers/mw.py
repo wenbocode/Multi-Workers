@@ -16223,7 +16223,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     deploy_p = sub.add_parser("ue-deploy", help="Review, freeze and execute a dual-workspace deployment")
     deploy_p.add_argument("deploy_action", choices=("diff", "plan", "history", "execute"))
     deploy_p.add_argument("--project", required=True, help="Control workspace directory")
-    deploy_p.add_argument("--cl", default=None, help="Existing numbered P4 changelist")
+    deploy_p.add_argument("--vcs", default=None, choices=("p4", "git", "none", "local"),
+                          help="VCS mode override: p4 (default), git, none/local (local isolation)")
+    deploy_p.add_argument("--cl", default=None, help="Existing numbered P4 changelist (p4 mode only)")
+    deploy_p.add_argument("--branch", default=None, help="Expected git branch name (git mode only)")
+    deploy_p.add_argument("--stage", action="store_true", default=None,
+                          help="Stage deployed files with git add (git mode only; never commits)")
     deploy_p.add_argument("--toolchain", default=None, help="Configured toolchain command (frozen in plan)")
     deploy_p.add_argument("--plan", default=None, help="Frozen deployment plan id")
     deploy_p.add_argument("--reconcile-from", default=None, help="Successful deployment history id")
