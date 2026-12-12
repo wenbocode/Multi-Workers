@@ -3618,13 +3618,13 @@ export function registerWorkerTools(
 			model: Type.Optional(
 				Type.String({
 					description:
-						"Optional model override for this worker (e.g. 'timi/gpt-5.6-sol', or 'main' to escalate via .mw/window-model -> dispatch.yml models.main fallback). Use 'main' with model_reason for complex tasks (cross-system alignment, architecture judgment, synthesis, semantic repair, or high-coupling refactors); 'main' is allowed to escalate even in strict mode. For other overrides, a compatible configured role model takes priority in strict mode; otherwise a deviation from the configured role default requires model_reason. An equal value inherits the config.",
+						"Optional model override for this worker (e.g. 'timi/gpt-5.6-sol', or 'main' to escalate via .mw/window-model -> dispatch.yml models.main fallback). Default: OMIT to use the .mw/dispatch.yml role model. Escalate with 'main' + model_reason ONLY as a single-task escalation after the same target has already failed on the default role model due to model capability limits (not environment/resource blocks, retries, or routine reviews); subsequent tasks must fall back to the role default instead of staying on 'main'. 'main' is allowed to escalate even in strict mode. For other overrides, a compatible configured role model takes priority in strict mode; otherwise a deviation from the configured role default requires model_reason. An equal value inherits the config.",
 				}),
 			),
 			model_reason: Type.Optional(
 				Type.String({
 					description:
-						"Why this task deviates from the .mw/dispatch.yml role default. Required when model is set and the role has a configured default with a different value; recorded in task.md as model-reason.",
+						"Why this task deviates from the .mw/dispatch.yml role default. Required when model is set and the role has a configured default with a different value; for 'main', cite the prior default-model failure and specific capability gap. Recorded in task.md as model-reason.",
 				}),
 			),
 			type: Type.Optional(
