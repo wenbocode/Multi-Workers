@@ -5370,7 +5370,7 @@ describe("/mw model (dispatch model defaults)", () => {
 			["/proj", ["strict", "off"]],
 		]);
 		expect(ctx.notifications.slice(0, 2)).toEqual(["mw model strict: on", "mw model strict: off"]);
-		expect(ctx.notifications.slice(2)).toEqual(Array(3).fill("Usage: /mw model strict <on|off>"));
+		expect(ctx.notifications.slice(2)).toEqual(Array(3).fill("Usage: /mw model strict <on|off> [--global]"));
 	});
 
 	it("show forwards to mw.py model show with the control root as --project", async () => {
@@ -5622,16 +5622,21 @@ describe("dispatch model config", () => {
 
 	it("readMainModelConfig parses the mw-model-owned format", () => {
 		const root = mkdtemp();
-		expect(readMainModelConfig(root)).toBeNull();
-		fs.mkdirSync(path.join(root, ".mw"), { recursive: true });
-		fs.writeFileSync(
-			path.join(root, ".mw", "dispatch.yml"),
-			"models:\n  coding: timi/glm-5.3\n  main: timi/glm-5.3\n  review: timi/glm-5.3-air\n",
-			"utf8",
-		);
-		expect(readMainModelConfig(root)).toBe("timi/glm-5.3");
-		fs.writeFileSync(path.join(root, ".mw", "dispatch.yml"), "models:\n  coding: timi/glm-5.3\n", "utf8");
-		expect(readMainModelConfig(root)).toBeNull();
+		vi.stubEnv("MW_GLOBAL_DISPATCH_YML", path.join(root, "no-global.yml"));
+		try {
+			expect(readMainModelConfig(root)).toBe("toa/hy4-flash");
+			fs.mkdirSync(path.join(root, ".mw"), { recursive: true });
+			fs.writeFileSync(
+				path.join(root, ".mw", "dispatch.yml"),
+				"models:\n  coding: timi/glm-5.3\n  main: timi/glm-5.3\n  review: timi/glm-5.3-air\n",
+				"utf8",
+			);
+			expect(readMainModelConfig(root)).toBe("timi/glm-5.3");
+			fs.writeFileSync(path.join(root, ".mw", "dispatch.yml"), "models:\n  coding: timi/glm-5.3\n", "utf8");
+			expect(readMainModelConfig(root)).toBe("toa/hy4-flash");
+		} finally {
+			vi.unstubAllEnvs();
+		}
 	});
 
 	it("settingsDefaultModel reads the agent dir settings", () => {
@@ -6020,15 +6025,20 @@ describe("dispatch role + model override gate (mw-dispatch-role-escape)", () => 
 
 	it("VC-007: readRoleModel parses per-role values and readMainModelConfig is unchanged", () => {
 		const root = mkdtemp();
-		expect(readRoleModel(root, "review")).toBeNull();
-		writeDispatchYml(
-			root,
-			"models:\n  coding: timi/deepseek-v4.1-flash\n  main: timi/glm-5.3\n  review: timi/gpt-5.6-sol\n",
-		);
-		expect(readRoleModel(root, "coding")).toBe("timi/deepseek-v4.1-flash");
-		expect(readRoleModel(root, "review")).toBe("timi/gpt-5.6-sol");
-		expect(readRoleModel(root, "research")).toBeNull();
-		expect(readRoleModel(root, "main")).toBe(readMainModelConfig(root));
+		vi.stubEnv("MW_GLOBAL_DISPATCH_YML", path.join(root, "no-global.yml"));
+		try {
+			expect(readRoleModel(root, "review")).toBe("zhient/codex-auto-review");
+			writeDispatchYml(
+				root,
+				"models:\n  coding: timi/deepseek-v4.1-flash\n  main: timi/glm-5.3\n  review: timi/gpt-5.6-sol\n",
+			);
+			expect(readRoleModel(root, "coding")).toBe("timi/deepseek-v4.1-flash");
+			expect(readRoleModel(root, "review")).toBe("timi/gpt-5.6-sol");
+			expect(readRoleModel(root, "research")).toBe("toa/hy4-flash");
+			expect(readRoleModel(root, "main")).toBe(readMainModelConfig(root));
+		} finally {
+			vi.unstubAllEnvs();
+		}
 		expect(roleForTaskType("verifier")).toBe("review");
 		expect(roleForTaskType("unknown-type")).toBe("coding");
 		expect(DISPATCH_ROLE_BY_TYPE.review).toBe("review");

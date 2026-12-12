@@ -280,9 +280,9 @@ describe("main model escalation alias", () => {
 		expect(imgPlan.message).toContain(WINDOW_STRONG);
 	});
 
-	it("falls back cleanly to configured role default when neither window-model nor models.main is set", () => {
+	it("falls back cleanly to configured role default when neither window-model nor compatible models.main is set", () => {
 		const cwd = mkProject({
-			dispatchYml: `models:\n  research: ${FLASH_MODEL}\n`,
+			dispatchYml: `models:\n  research: ${FLASH_MODEL}\n  main: codex_cli/gpt-5.6-sol\n`,
 		});
 		const plan = planDispatchFrontmatter({
 			cwd,

@@ -18,6 +18,7 @@ import yaml
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 
 import launcher
+import mw_common
 
 
 # ── hermetic fixtures ──────────────────────────────────────────────────────────
@@ -420,7 +421,11 @@ class TestFallbackEnvInjection:
         launcher.inject_fallback_env(env, _entry(task_dir), tmp_path, main_value=_MAIN)
         assert env["PI_WORKER_FALLBACK_MODELS"] == _SPARE
 
-    def test_no_chain_clears_stale_markers(self, tmp_path: pathlib.Path) -> None:
+    def test_no_chain_clears_stale_markers(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv(mw_common.GLOBAL_DISPATCH_ENV, str(tmp_path / "no-global.yml"))
+        monkeypatch.setattr(mw_common, "builtin_dispatch_config_path", lambda: tmp_path / "no-builtin.yml")
         task_dir = _make_project(tmp_path, None)
         env = {
             "PI_WORKER_FALLBACK_MODELS": "stale",

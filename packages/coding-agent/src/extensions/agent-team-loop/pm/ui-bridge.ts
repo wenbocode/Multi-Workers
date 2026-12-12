@@ -5017,10 +5017,13 @@ export async function runMwModelCommand(
 	argsText: string,
 	runner: (projectDir: string, args: string[]) => MwCliResult = modelMw,
 ): Promise<void> {
-	const parts = splitCommandLine(argsText);
+	const rawParts = splitCommandLine(argsText);
+	const isGlobal = rawParts.includes("--global");
+	const parts = rawParts.filter((p) => p !== "--global");
+	const scopeArgs = isGlobal ? ["--global"] : [];
 	const action = parts[0] ?? "show";
 	if (action === "show") {
-		const r = runner(projectDir, ["show"]);
+		const r = runner(projectDir, ["show", ...scopeArgs]);
 		ctx.ui.notify(
 			r.ok ? r.output || "mw model show: ok" : `mw model show failed: ${r.error}`,
 			r.ok ? "info" : "error",
@@ -5032,7 +5035,7 @@ export async function runMwModelCommand(
 		const value = parts[2];
 		if (!role || !value || parts.length > 3) {
 			ctx.ui.notify(
-				"Usage: /mw model set <role> <prefix/model> — roles: main, coding, review, research, vision, decide_prepare (e.g. /mw model set review timi/gpt-5.6-sol)",
+				"Usage: /mw model set <role> <prefix/model> [--global] — roles: main, coding, review, research, vision, decide_prepare (e.g. /mw model set review timi/gpt-5.6-sol)",
 				"warning",
 			);
 			return;
@@ -5046,7 +5049,7 @@ export async function runMwModelCommand(
 			ctx.ui.notify(validation.message, "error");
 			return;
 		}
-		const r = runner(projectDir, ["set", role, value]);
+		const r = runner(projectDir, ["set", role, value, ...scopeArgs]);
 		ctx.ui.notify(
 			r.ok
 				? `${r.output}\nWorker roles apply on the next spawn (no serve restart); main applies at the next window start.`
@@ -5058,10 +5061,10 @@ export async function runMwModelCommand(
 	if (action === "clear") {
 		const role = parts[1];
 		if (!role || parts.length > 2) {
-			ctx.ui.notify("Usage: /mw model clear <role|all>", "warning");
+			ctx.ui.notify("Usage: /mw model clear <role|all> [--global]", "warning");
 			return;
 		}
-		const r = runner(projectDir, ["clear", role]);
+		const r = runner(projectDir, ["clear", role, ...scopeArgs]);
 		ctx.ui.notify(
 			r.ok ? r.output || "mw model clear: ok" : `mw model clear failed: ${r.error}`,
 			r.ok ? "info" : "error",
@@ -5071,10 +5074,10 @@ export async function runMwModelCommand(
 	if (action === "strict") {
 		const mode = parts[1];
 		if ((mode !== "on" && mode !== "off") || parts.length !== 2) {
-			ctx.ui.notify("Usage: /mw model strict <on|off>", "warning");
+			ctx.ui.notify("Usage: /mw model strict <on|off> [--global]", "warning");
 			return;
 		}
-		const r = runner(projectDir, [action, mode]);
+		const r = runner(projectDir, [action, mode, ...scopeArgs]);
 		ctx.ui.notify(
 			r.ok ? r.output || `mw model strict: ${mode}` : `mw model strict failed: ${r.error}`,
 			r.ok ? "info" : "error",
@@ -5088,14 +5091,14 @@ export async function runMwModelCommand(
 		if (!taskType || (expectsChain && (!chain || parts.length > 3)) || (!expectsChain && parts.length > 2)) {
 			ctx.ui.notify(
 				expectsChain
-					? "Usage: /mw model set-fallback <task-type> <prefix/model[,prefix/model...]> - 1..4 models, tried in order (e.g. /mw model set-fallback review timi/deepseek-v4.1-flash,zai/glm-5.3)"
-					: "Usage: /mw model clear-fallback <task-type>",
+					? "Usage: /mw model set-fallback <task-type> <prefix/model[,prefix/model...]> [--global] - 1..4 models, tried in order (e.g. /mw model set-fallback review timi/deepseek-v4.1-flash,zai/glm-5.3)"
+					: "Usage: /mw model clear-fallback <task-type> [--global]",
 				"warning",
 			);
 			return;
 		}
 		// Thin wrapper: Python owns role/schema validation (same as set/clear).
-		const args = expectsChain ? [action, taskType, chain] : [action, taskType];
+		const args = expectsChain ? [action, taskType, chain, ...scopeArgs] : [action, taskType, ...scopeArgs];
 		const r = runner(projectDir, args);
 		ctx.ui.notify(
 			r.ok ? r.output || `mw model ${action}: ok` : `mw model ${action} failed: ${r.error}`,
@@ -5104,7 +5107,7 @@ export async function runMwModelCommand(
 		return;
 	}
 	ctx.ui.notify(
-		"Usage: /mw model show | set <role> <prefix/model> | clear <role|all> | strict <on|off> | set-fallback <task-type> <chain> | clear-fallback <task-type>",
+		"Usage: /mw model show [--global] | set <role> <prefix/model> [--global] | clear <role|all> [--global] | strict <on|off> [--global] | set-fallback <task-type> <chain> [--global] | clear-fallback <task-type> [--global]",
 		"warning",
 	);
 }

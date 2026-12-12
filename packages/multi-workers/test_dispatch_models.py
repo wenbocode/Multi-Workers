@@ -297,8 +297,11 @@ class TestLauncherResolution:
         ],
     )
     def test_strict_prefers_a_compatible_worker_role(
-        self, tmp_path: pathlib.Path, strict: bool, models: dict, expected: tuple[str, str],
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch,
+        strict: bool, models: dict, expected: tuple[str, str],
     ) -> None:
+        monkeypatch.setenv(mw_common.GLOBAL_DISPATCH_ENV, str(tmp_path / "no-global.yml"))
+        monkeypatch.setattr(mw_common, "builtin_dispatch_config_path", lambda: tmp_path / "no-builtin.yml")
         task = _task_file(tmp_path, "type: review\nmodel: timi/requested\n\nReview.\n")
         path = mw_common.dispatch_config_path(tmp_path)
         path.parent.mkdir()
@@ -326,7 +329,9 @@ class TestLauncherResolution:
         eff = launcher._effective_entry(entry, value)
         assert (eff["provider"], eff["model"]) == ("openai-codex", "gpt-5.6-sol")
 
-    def test_chain_config_then_window(self, tmp_path: pathlib.Path) -> None:
+    def test_chain_config_then_window(self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv(mw_common.GLOBAL_DISPATCH_ENV, str(tmp_path / "no-global.yml"))
+        monkeypatch.setattr(mw_common, "builtin_dispatch_config_path", lambda: tmp_path / "no-builtin.yml")
         task = root = None
         root = _project(
             tmp_path,
@@ -343,7 +348,9 @@ class TestLauncherResolution:
         value, source = launcher._resolve_entry_model(entry, root)
         assert (value, source) == ("claude/claude-sonnet-5", "window")
 
-    def test_broken_dispatch_yml_falls_through(self, tmp_path: pathlib.Path) -> None:
+    def test_broken_dispatch_yml_falls_through(self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv(mw_common.GLOBAL_DISPATCH_ENV, str(tmp_path / "no-global.yml"))
+        monkeypatch.setattr(mw_common, "builtin_dispatch_config_path", lambda: tmp_path / "no-builtin.yml")
         root = _project(tmp_path, dispatch_yml="models: [broken\n",
                         window_model="claude/claude-sonnet-5")
         entry = _entry(root / ".agenticdoc" / "k" / "workers" / "t1" / "task.md")
@@ -375,7 +382,11 @@ class TestModelOverrideEvidence:
         pid = 4242
         returncode = None
 
-    def test_note_only_for_a_deviating_task_model(self, tmp_path: pathlib.Path) -> None:
+    def test_note_only_for_a_deviating_task_model(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv(mw_common.GLOBAL_DISPATCH_ENV, str(tmp_path / "no-global.yml"))
+        monkeypatch.setattr(mw_common, "builtin_dispatch_config_path", lambda: tmp_path / "no-builtin.yml")
         root = _project(
             tmp_path,
             task_body="type: coding\nmodel: timi/gpt-5.6-sol\ndo\n",
@@ -559,7 +570,10 @@ class TestModelCli:
         assert "broken" in (tmp_path / ".mw" / "dispatch.yml").read_text(encoding="utf-8")
 
     def test_show_prints_effective_chain(self, tmp_path: pathlib.Path,
+                                         monkeypatch: pytest.MonkeyPatch,
                                          capsys: pytest.CaptureFixture[str]) -> None:
+        monkeypatch.setenv(mw_common.GLOBAL_DISPATCH_ENV, str(tmp_path / "no-global.yml"))
+        monkeypatch.setattr(mw_common, "builtin_dispatch_config_path", lambda: tmp_path / "no-builtin.yml")
         (tmp_path / ".mw").mkdir()
         (tmp_path / ".mw" / "dispatch.yml").write_text(
             "models:\n  review: timi/glm-5.3-air\n", encoding="utf-8")
@@ -709,8 +723,10 @@ class TestModelFallbackCli:
         assert "fallback review: timi/deepseek-v4.1-flash, zai/glm-5.3" in out
 
     def test_show_reports_absent_fallback_as_none(
-        self, tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
     ) -> None:
+        monkeypatch.setenv(mw_common.GLOBAL_DISPATCH_ENV, str(tmp_path / "no-global.yml"))
+        monkeypatch.setattr(mw_common, "builtin_dispatch_config_path", lambda: tmp_path / "no-builtin.yml")
         assert mw.cmd_model(_model_args(tmp_path, "show")) == 0
         assert "fallback: (none configured)" in capsys.readouterr().out
 

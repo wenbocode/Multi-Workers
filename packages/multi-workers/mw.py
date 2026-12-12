@@ -11271,17 +11271,16 @@ def _dispatch_extra_keys(path: pathlib.Path, *, include_models: bool = False) ->
     return data
 
 
-def _model_write(
-    project_dir: pathlib.Path,
+def _model_write_path(
+    path: pathlib.Path,
     models: dict[str, str] | None = None,
     fallback_models: dict[str, list[str]] | None = None,
     *,
     strict: bool | None = None,
 ) -> None:
-    """Update supplied dispatch settings and preserve the other YAML values."""
+    """Update supplied dispatch settings in one dispatch.yml and preserve other keys."""
     import yaml
 
-    path = mw_common.dispatch_config_path(project_dir)
     data = _dispatch_extra_keys(path, include_models=models is None)
     if models:
         data["models"] = models
@@ -11297,6 +11296,22 @@ def _model_write(
     )
 
 
+def _model_write(
+    project_dir: pathlib.Path,
+    models: dict[str, str] | None = None,
+    fallback_models: dict[str, list[str]] | None = None,
+    *,
+    strict: bool | None = None,
+) -> None:
+    """Update supplied dispatch settings in <project_dir>/.mw/dispatch.yml."""
+    _model_write_path(
+        mw_common.dispatch_config_path(project_dir),
+        models=models,
+        fallback_models=fallback_models,
+        strict=strict,
+    )
+
+
 def cmd_thinking(args: argparse.Namespace) -> int:
     """Configure thinking for new pi workers without changing models."""
     return thinking_config.cmd_thinking(args, _atomic_write_yml)
@@ -11304,23 +11319,35 @@ def cmd_thinking(args: argparse.Namespace) -> int:
 
 def cmd_model(args: argparse.Namespace) -> int:
     """Inspect and configure worker model defaults and override priority."""
-    project_dir = pathlib.Path(args.project).resolve()
+    is_global = bool(getattr(args, "global_scope", False))
     action = args.model_action
+    if is_global:
+        project_dir: pathlib.Path | None = None
+        target_path = mw_common.global_dispatch_config_path()
+    else:
+        raw_project = getattr(args, "project", None)
+        if not raw_project:
+            print(
+                f"[mw model {action}] Error: --project is required unless --global is specified",
+                file=sys.stderr,
+            )
+            return 1
+        project_dir = pathlib.Path(raw_project).resolve()
+        target_path = mw_common.dispatch_config_path(project_dir)
 
     if action == "strict":
-        existing, err = mw_common.load_dispatch_config(project_dir)
+        existing, err = mw_common.load_dispatch_config_file(target_path)
         if err:
             print(f"[mw model strict] Error: {err}", file=sys.stderr)
             return 1
-        path = mw_common.dispatch_config_path(project_dir)
         enabled = args.value == "on"
         if existing.get("strict") is not enabled:
             try:
-                _model_write(project_dir, strict=enabled)
+                _model_write_path(target_path, strict=enabled)
             except OSError as exc:
-                print(f"[mw model strict] Error writing {path}: {exc}", file=sys.stderr)
+                print(f"[mw model strict] Error writing {target_path}: {exc}", file=sys.stderr)
                 return 1
-        print(f"[mw model strict] {args.value} → {path}")
+        print(f"[mw model strict] {args.value} → {target_path}")
         return 0
 
     if action == "set":
@@ -11380,7 +11407,7 @@ def cmd_model(args: argparse.Namespace) -> int:
                         f"[mw model set] skip: image capability of {value} is unknown "
                         "(probe unavailable or model not listed); writing anyway"
                     )
-        existing, err = mw_common.load_dispatch_config(project_dir)
+        existing, err = mw_common.load_dispatch_config_file(target_path)
         if err:
             print(
                 f"[mw model set] Error: existing dispatch.yml is unusable ({err}) — "
@@ -11390,13 +11417,13 @@ def cmd_model(args: argparse.Namespace) -> int:
             return 1
         models = dict(existing.get("models", {}))
         models[role] = value
-        _model_write(project_dir, models)
-        print(f"[mw model set] {role} = {value} → {mw_common.dispatch_config_path(project_dir)}")
+        _model_write_path(target_path, models)
+        print(f"[mw model set] {role} = {value} → {target_path}")
         return 0
 
     if action == "clear":
         role = args.role
-        existing, err = mw_common.load_dispatch_config(project_dir)
+        existing, err = mw_common.load_dispatch_config_file(target_path)
         if err:
             print(f"[mw model clear] Error: {err}", file=sys.stderr)
             return 1
@@ -11405,8 +11432,8 @@ def cmd_model(args: argparse.Namespace) -> int:
             if not models:
                 print("[mw model clear] nothing configured")
                 return 0
-            _model_write(project_dir, {})
-            print(f"[mw model clear] removed all roles → {mw_common.dispatch_config_path(project_dir)}")
+            _model_write_path(target_path, {})
+            print(f"[mw model clear] removed all roles → {target_path}")
             return 0
         if role not in mw_common.DISPATCH_ROLES:
             print(
@@ -11419,8 +11446,8 @@ def cmd_model(args: argparse.Namespace) -> int:
             print(f"[mw model clear] {role} is not configured")
             return 0
         del models[role]
-        _model_write(project_dir, models)
-        print(f"[mw model clear] removed {role} → {mw_common.dispatch_config_path(project_dir)}")
+        _model_write_path(target_path, models)
+        print(f"[mw model clear] removed {role} → {target_path}")
         return 0
 
     if action == "set-fallback":
@@ -11435,11 +11462,6 @@ def cmd_model(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 1
-        # R-01 F1: the validator input is the raw CSV split - no pre-stripping and
-        # no empty-item filtering, so `mw_common.validate_fallback_models` stays the
-        # single authority for the empty-entry and single-line rules (filtering here
-        # let `a,,b` and embedded CR/LF through). Whitespace around entries is still
-        # tolerated: `parse_model_value` strips each item itself.
         if not args.value.strip():
             print(
                 "[mw model set-fallback] Error: value must be a comma-separated list of "
@@ -11452,7 +11474,7 @@ def cmd_model(args: argparse.Namespace) -> int:
         if err:
             print(f"[mw model set-fallback] Error: {err}", file=sys.stderr)
             return 1
-        existing, err = mw_common.load_dispatch_config(project_dir)
+        existing, err = mw_common.load_dispatch_config_file(target_path)
         if err:
             print(
                 f"[mw model set-fallback] Error: existing dispatch.yml is unusable ({err}) "
@@ -11460,7 +11482,7 @@ def cmd_model(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 1
-        fallbacks, fb_err = mw_common.load_fallback_models(project_dir)
+        fallbacks, fb_err = mw_common.load_fallback_models_file(target_path)
         if fb_err:
             print(
                 "[mw model set-fallback] Error: existing fallback_models is unusable "
@@ -11470,10 +11492,10 @@ def cmd_model(args: argparse.Namespace) -> int:
             return 1
         chain = cleaned[task_type]
         fallbacks[task_type] = chain
-        _model_write(project_dir, fallback_models=fallbacks)
+        _model_write_path(target_path, fallback_models=fallbacks)
         print(
             f"[mw model set-fallback] {task_type} = {', '.join(chain)} "
-            f"({len(chain)} in order) → {mw_common.dispatch_config_path(project_dir)}"
+            f"({len(chain)} in order) → {target_path}"
         )
         return 0
 
@@ -11486,11 +11508,11 @@ def cmd_model(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 1
-        existing, err = mw_common.load_dispatch_config(project_dir)
+        existing, err = mw_common.load_dispatch_config_file(target_path)
         if err:
             print(f"[mw model clear-fallback] Error: {err}", file=sys.stderr)
             return 1
-        fallbacks, fb_err = mw_common.load_fallback_models(project_dir)
+        fallbacks, fb_err = mw_common.load_fallback_models_file(target_path)
         if fb_err:
             print(f"[mw model clear-fallback] Error: {fb_err}", file=sys.stderr)
             return 1
@@ -11498,54 +11520,67 @@ def cmd_model(args: argparse.Namespace) -> int:
             print(f"[mw model clear-fallback] {task_type} is not configured")
             return 0
         del fallbacks[task_type]
-        _model_write(project_dir, fallback_models=fallbacks)
-        print(
-            f"[mw model clear-fallback] removed {task_type} → "
-            f"{mw_common.dispatch_config_path(project_dir)}"
-        )
+        _model_write_path(target_path, fallback_models=fallbacks)
+        print(f"[mw model clear-fallback] removed {task_type} → {target_path}")
         return 0
 
     # show
-    existing, err = mw_common.load_dispatch_config(project_dir)
-    path = mw_common.dispatch_config_path(project_dir)
-    print(f"config: {path}{' (missing — nothing configured)' if not path.exists() else ''}")
-    if err:
-        print(f"Error: {err}")
+    _target_cfg, target_err = mw_common.load_dispatch_config_file(target_path)
+    scope_label = "global config" if is_global else "config"
+    print(f"{scope_label}: {target_path}{' (missing — nothing configured)' if not target_path.exists() else ''}")
+    if target_err:
+        print(f"Error: {target_err}")
         return 1
-    print(f"strict: {'on' if existing.get('strict') else 'off'}")
-    window = mw_common.read_window_model(project_dir)
-    print(f"window model: {window or '(none recorded)'}")
+    _target_fb, target_fb_err = mw_common.load_fallback_models_file(target_path)
+    if target_fb_err:
+        print(f"fallback: Error: {target_fb_err}")
+        return 1
+
+    if not is_global:
+        global_path = mw_common.global_dispatch_config_path()
+        print(f"global: {global_path}{' (missing)' if not global_path.exists() else ''}")
+
+    effective, eff_errs = mw_common.load_effective_dispatch_config(
+        project_dir, include_project=not is_global
+    )
+    eff_models = effective.get("models", {})
+    eff_sources = effective.get("model_sources", {})
+    strict_val = effective.get("strict", False)
+    strict_src = effective.get("strict_source", "default")
+    print(f"strict: {'on' if strict_val else 'off'} [{strict_src}]")
+
+    window = "" if is_global or project_dir is None else mw_common.read_window_model(project_dir)
+    if not is_global:
+        print(f"window model: {window or '(none recorded)'}")
+
     for role in mw_common.DISPATCH_ROLES:
-        configured = existing.get("models", {}).get(role, "")
+        configured = eff_models.get(role, "")
         if configured:
-            print(f"{role}: {configured} images={mw_common.model_images(configured)}")
+            src = eff_sources.get(role, "project")
+            print(f"{role}: {configured} [{src}] images={mw_common.model_images(configured)}")
             continue
-        # Effective preview on the default worker route (pi+timi): the first
-        # compatible layer of the chain after the role config.
         value, source = mw_common.resolve_dispatch_model(
             cli="pi",
             task_type=role if role != "main" else "coding",
             entry_model="",
-            config_models={},  # this role is unset — show what lies beneath
+            config_models={},
             window_model=window,
         )
-        effective = value or "(route default: glm-5.3 for pi+timi, gpt-5.6-sol for codex)"
-        # AC-015: every role line carries a capability verdict. An unset role
-        # previews the route default (no concrete model id here) - fall back to
-        # "unknown" without probing an empty string.
+        effective_preview = value or "(route default: glm-5.3 for pi+timi, gpt-5.6-sol for codex)"
         capability = mw_common.model_images(value) if value else "unknown"
-        print(f"{role}: (unset) → {effective} [{source}] images={capability}")
-    fallbacks, fb_err = mw_common.load_fallback_models(project_dir)
-    if fb_err:
-        # Same contract as a broken `models` block above: a config the reader
-        # rejects is a nonzero exit, never a silent success (R-01 可观测性).
-        print(f"fallback: Error: {fb_err}")
-        return 1
-    if fallbacks:
-        for task_type in sorted(fallbacks):
-            print(f"fallback {task_type}: {', '.join(fallbacks[task_type])}")
+        print(f"{role}: (unset) → {effective_preview} [{source}] images={capability}")
+
+    eff_fallbacks, fb_sources, fb_errs = mw_common.load_effective_fallback_models(
+        project_dir, include_project=not is_global
+    )
+    if eff_fallbacks:
+        for task_type in sorted(eff_fallbacks):
+            src = fb_sources.get(task_type, "project")
+            print(f"fallback {task_type}: {', '.join(eff_fallbacks[task_type])} [{src}]")
     else:
         print("fallback: (none configured)")
+    for layer_err in eff_errs + fb_errs:
+        print(f"Warning: {layer_err}")
     return 0
 
 
@@ -13481,6 +13516,14 @@ def cmd_init(args: argparse.Namespace) -> int:
     (project_dir / ".agenticdoc").mkdir(parents=True, exist_ok=True)
     (project_dir / ".mw").mkdir(parents=True, exist_ok=True)
     (project_dir / ".pi" / "extensions").mkdir(parents=True, exist_ok=True)
+
+    # Copy user-global default dispatch.yml into new projects when present,
+    # without ever overwriting an existing project-level dispatch.yml.
+    project_dispatch = mw_common.dispatch_config_path(project_dir)
+    global_dispatch = mw_common.global_dispatch_config_path()
+    if not project_dispatch.exists() and global_dispatch.exists():
+        shutil.copy2(str(global_dispatch), str(project_dispatch))
+        print(f"[mw init] Default dispatch config copied: {global_dispatch} -> {project_dispatch}")
 
     # `_index.parallel` is the sole authority; `_index.md` is only its derived
     # complete-active projection (design D-002/D-006):
@@ -15789,6 +15832,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "thinking", help="Worker thinking levels: show, set or clear defaults and role overrides",
     )
     thinking_p.add_argument("--project", default=".", help="Control project directory (default: current directory)")
+    thinking_p.add_argument("--global", dest="global_scope", action="store_true",
+                            help="Read/write user-global defaults (~/.mw/dispatch.yml)")
     thinking_sub = thinking_p.add_subparsers(dest="thinking_action")
     thinking_show_p = thinking_sub.add_parser("show", help="Print effective levels and their sources")
     thinking_set_p = thinking_sub.add_parser("set", help="Set the default or one worker role")
@@ -15798,14 +15843,21 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     thinking_clear_p.add_argument("target", metavar="DEFAULT|ROLE|all")
     for thinking_leaf in (thinking_show_p, thinking_set_p, thinking_clear_p):
         thinking_leaf.add_argument("--project", default=argparse.SUPPRESS, help="Control project directory")
+        thinking_leaf.add_argument("--global", dest="global_scope", action="store_true",
+                                   default=argparse.SUPPRESS,
+                                   help="Read/write user-global defaults (~/.mw/dispatch.yml)")
 
     model_p = sub.add_parser(
         "model",
         help="Configure dispatch model defaults, override priority and fallback chains",
     )
+    model_p.add_argument("--global", dest="global_scope", action="store_true",
+                         help="Read/write user-global defaults (~/.mw/dispatch.yml)")
     model_sub = model_p.add_subparsers(dest="model_action", required=True)
     model_set_p = model_sub.add_parser("set", help="Set a role default (e.g. mw model set review timi/glm-5.3-air)")
-    model_set_p.add_argument("--project", required=True, help="Project directory")
+    model_set_p.add_argument("--project", help="Project directory (required unless --global)")
+    model_set_p.add_argument("--global", dest="global_scope", action="store_true", default=argparse.SUPPRESS,
+                             help="Write to user-global defaults (~/.mw/dispatch.yml)")
     model_set_p.add_argument("role", choices=mw_common.DISPATCH_ROLES, metavar="ROLE",
                              help=f"One of: {', '.join(mw_common.DISPATCH_ROLES)}")
     model_set_p.add_argument("value", metavar="PROVIDER/MODEL",
@@ -15813,19 +15865,27 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     model_set_p.add_argument("--force", action="store_true",
                              help="Skip the image-capability check when setting the 'vision' role")
     model_clear_p = model_sub.add_parser("clear", help="Remove one role (or 'all')")
-    model_clear_p.add_argument("--project", required=True, help="Project directory")
+    model_clear_p.add_argument("--project", help="Project directory (required unless --global)")
+    model_clear_p.add_argument("--global", dest="global_scope", action="store_true", default=argparse.SUPPRESS,
+                               help="Edit user-global defaults (~/.mw/dispatch.yml)")
     model_clear_p.add_argument("role", metavar="ROLE|all",
                                help=f"One of: {', '.join(mw_common.DISPATCH_ROLES)} — or 'all'")
     model_show_p = model_sub.add_parser("show", help="Print the configured roles and the effective resolution")
-    model_show_p.add_argument("--project", required=True, help="Project directory")
+    model_show_p.add_argument("--project", help="Project directory (required unless --global)")
+    model_show_p.add_argument("--global", dest="global_scope", action="store_true", default=argparse.SUPPRESS,
+                              help="Show user-global defaults (~/.mw/dispatch.yml)")
     model_strict_p = model_sub.add_parser("strict", help="Set whether worker role models override task models")
-    model_strict_p.add_argument("--project", required=True, help="Project directory")
+    model_strict_p.add_argument("--project", help="Project directory (required unless --global)")
+    model_strict_p.add_argument("--global", dest="global_scope", action="store_true", default=argparse.SUPPRESS,
+                                help="Edit user-global defaults (~/.mw/dispatch.yml)")
     model_strict_p.add_argument("value", choices=("on", "off"))
     model_setfb_p = model_sub.add_parser(
         "set-fallback",
         help="Set a task type's ordered fallback chain (1..4 models, tried in order once the primary exhausts)",
     )
-    model_setfb_p.add_argument("--project", required=True, help="Project directory")
+    model_setfb_p.add_argument("--project", help="Project directory (required unless --global)")
+    model_setfb_p.add_argument("--global", dest="global_scope", action="store_true", default=argparse.SUPPRESS,
+                               help="Edit user-global defaults (~/.mw/dispatch.yml)")
     model_setfb_p.add_argument(
         "role",
         choices=sorted(mw_common.FALLBACK_TASK_TYPES),
@@ -15841,7 +15901,9 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "clear-fallback",
         help="Remove a task type's fallback chain (drops the top-level block when it was the last one)",
     )
-    model_clearfb_p.add_argument("--project", required=True, help="Project directory")
+    model_clearfb_p.add_argument("--project", help="Project directory (required unless --global)")
+    model_clearfb_p.add_argument("--global", dest="global_scope", action="store_true", default=argparse.SUPPRESS,
+                                 help="Edit user-global defaults (~/.mw/dispatch.yml)")
     model_clearfb_p.add_argument(
         "role",
         choices=sorted(mw_common.FALLBACK_TASK_TYPES),

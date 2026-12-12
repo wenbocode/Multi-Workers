@@ -249,36 +249,59 @@ def load_providers(path: pathlib.Path | None) -> dict:
     return {"credentials": credentials, "providers": providers}
 
 
-# ── Dispatch model config (.mw/dispatch.yml + .mw/window-model) ───────────
+# ── Dispatch model config (.mw/dispatch.yml + ~/.mw/dispatch.yml + builtin) ─
+
+GLOBAL_DISPATCH_ENV = "MW_GLOBAL_DISPATCH_YML"
+
 
 def dispatch_config_path(project_root: pathlib.Path) -> pathlib.Path:
     return project_root / ".mw" / "dispatch.yml"
+
+
+def global_dispatch_config_path(env: dict[str, str] | None = None) -> pathlib.Path:
+    """User-global default dispatch config: ~/.mw/dispatch.yml.
+
+    Honors MW_GLOBAL_DISPATCH_YML when set (primarily for isolated tests and
+    custom operator layouts), otherwise USERPROFILE / HOME / Path.home().
+    """
+    source = os.environ if env is None else env
+    override = (source.get(GLOBAL_DISPATCH_ENV) or "").strip()
+    if override:
+        return pathlib.Path(override).expanduser()
+    for key in ("USERPROFILE", "HOME"):
+        value = (source.get(key) or "").strip()
+        if value:
+            return pathlib.Path(value).expanduser() / ".mw" / "dispatch.yml"
+    return pathlib.Path.home() / ".mw" / "dispatch.yml"
+
+
+def builtin_dispatch_config_path() -> pathlib.Path:
+    """Shipped fallback dispatch template (templates/dispatch.example.yml)."""
+    return pathlib.Path(__file__).resolve().parent / "templates" / "dispatch.example.yml"
 
 
 def window_model_path(project_root: pathlib.Path) -> pathlib.Path:
     return project_root / ".mw" / "window-model"
 
 
-def load_dispatch_config(project_root: pathlib.Path) -> tuple[dict, str | None]:
-    """Load .mw/dispatch.yml -> (config, error).
+def load_dispatch_config_file(path: pathlib.Path) -> tuple[dict, str | None]:
+    """Load one dispatch.yml file -> (config, error).
 
     config contains "models" and the optional boolean "strict"; a missing file is ({}, None)
     (nothing configured). Any parse/validation problem returns ({}, message):
     model defaults are a convenience and must never block dispatching — the
-    launcher falls through to the window model / per-cli defaults and doctor
-    surfaces the error.
+    launcher falls through to the next layer and doctor surfaces the error.
 
     The top-level `fallback_models` block is deliberately NOT part of this
     return value (its shape and fail-soft contract differ, and this mapping is
-    a frozen consumers' contract). Read it with :func:`load_fallback_models`.
+    a frozen consumers' contract). Read it with :func:`load_fallback_models_file`.
     """
-    path = dispatch_config_path(project_root)
     if not path.exists():
         return {}, None
     import yaml  # PyYAML: implicit dep for target.yml (mw-dual-workspace D-010)
 
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        data = yaml.safe_load(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError, yaml.YAMLError) as exc:
         return {}, f"dispatch.yml unreadable: {exc}"
     if data is None:
@@ -295,10 +318,64 @@ def load_dispatch_config(project_root: pathlib.Path) -> tuple[dict, str | None]:
         if not isinstance(value, str) or not value.strip():
             return {}, f"dispatch.yml models.{role} must be a non-empty string"
         cleaned[role] = value.strip()
-    config = {"models": cleaned}
+    config: dict = {"models": cleaned}
     if isinstance(data.get("strict"), bool):
         config["strict"] = data["strict"]
     return config, None
+
+
+def load_dispatch_config(project_root: pathlib.Path) -> tuple[dict, str | None]:
+    """Load <project_root>/.mw/dispatch.yml -> (config, error)."""
+    return load_dispatch_config_file(dispatch_config_path(project_root))
+
+
+def load_effective_dispatch_config(
+    project_root: pathlib.Path | None = None,
+    *,
+    include_project: bool = True,
+) -> tuple[dict, list[str]]:
+    """Merge dispatch config across builtin -> global (~/.mw/dispatch.yml) -> project.
+
+    Returns ``(config, errors)`` where ``config`` contains:
+      - ``models``: merged ``{role: value}``
+      - ``model_sources``: ``{role: "project" | "global" | "builtin"}``
+      - ``strict``: merged boolean (defaults to False when unset in all layers)
+      - ``strict_source``: ``"project" | "global" | "builtin" | "default"``
+
+    Fail-soft: a broken layer appends an error string and is skipped without
+    suppressing valid values from the other layers.
+    """
+    layers: list[tuple[str, pathlib.Path]] = [
+        ("builtin", builtin_dispatch_config_path()),
+        ("global", global_dispatch_config_path()),
+    ]
+    if include_project and project_root is not None:
+        layers.append(("project", dispatch_config_path(pathlib.Path(project_root))))
+
+    merged_models: dict[str, str] = {}
+    model_sources: dict[str, str] = {}
+    strict_val = False
+    strict_source = "default"
+    errors: list[str] = []
+
+    for layer_name, path in layers:
+        cfg, err = load_dispatch_config_file(path)
+        if err:
+            errors.append(f"{layer_name} ({path}): {err}")
+            continue
+        for role, value in cfg.get("models", {}).items():
+            merged_models[role] = value
+            model_sources[role] = layer_name
+        if isinstance(cfg.get("strict"), bool):
+            strict_val = cfg["strict"]
+            strict_source = layer_name
+
+    return {
+        "models": merged_models,
+        "model_sources": model_sources,
+        "strict": strict_val,
+        "strict_source": strict_source,
+    }, errors
 
 
 def read_window_model(project_root: pathlib.Path) -> str:
@@ -527,25 +604,24 @@ def validate_fallback_models(raw: object) -> tuple[dict[str, list[str]], str | N
     return cleaned, None
 
 
-def load_fallback_models(
-    project_root: pathlib.Path,
+def load_fallback_models_file(
+    path: pathlib.Path,
 ) -> tuple[dict[str, list[str]], str | None]:
-    """Read + validate the top-level `fallback_models` block of dispatch.yml.
+    """Read + validate the top-level `fallback_models` block of one dispatch.yml.
 
-    Same fail-soft contract as :func:`load_dispatch_config`: a missing file or
+    Same fail-soft contract as :func:`load_dispatch_config_file`: a missing file or
     absent key is ``({}, None)`` (no fallback), and any parse/validation
     problem is ``({}, "invalid-config: ...")`` that never blocks dispatching —
     doctor surfaces the error. The two keys are intentionally independent: a
     broken `models` block does not hide a usable `fallback_models` block (and
     vice versa).
     """
-    path = dispatch_config_path(project_root)
     if not path.exists():
         return {}, None
     import yaml  # PyYAML: implicit dep for target.yml (mw-dual-workspace D-010)
 
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        data = yaml.safe_load(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError, yaml.YAMLError) as exc:
         return {}, f"{FALLBACK_ERROR_KIND}: dispatch.yml unreadable: {exc}"
     if data is None:
@@ -553,6 +629,47 @@ def load_fallback_models(
     if not isinstance(data, dict):
         return {}, f"{FALLBACK_ERROR_KIND}: dispatch.yml must be a mapping at top level"
     return validate_fallback_models(data.get("fallback_models"))
+
+
+def load_fallback_models(
+    project_root: pathlib.Path,
+) -> tuple[dict[str, list[str]], str | None]:
+    """Read + validate the top-level `fallback_models` block of <project>/.mw/dispatch.yml."""
+    return load_fallback_models_file(dispatch_config_path(project_root))
+
+
+def load_effective_fallback_models(
+    project_root: pathlib.Path | None = None,
+    *,
+    include_project: bool = True,
+) -> tuple[dict[str, list[str]], dict[str, str], list[str]]:
+    """Merge `fallback_models` across builtin -> global (~/.mw/dispatch.yml) -> project.
+
+    Returns ``(merged_fallbacks, sources_by_task_type, errors)``.
+    Each task-type entry is replaced atomically by the highest-priority layer
+    that defines it; absent task types inherit from lower layers.
+    """
+    layers: list[tuple[str, pathlib.Path]] = [
+        ("builtin", builtin_dispatch_config_path()),
+        ("global", global_dispatch_config_path()),
+    ]
+    if include_project and project_root is not None:
+        layers.append(("project", dispatch_config_path(pathlib.Path(project_root))))
+
+    merged: dict[str, list[str]] = {}
+    sources: dict[str, str] = {}
+    errors: list[str] = []
+
+    for layer_name, path in layers:
+        fallbacks, err = load_fallback_models_file(path)
+        if err:
+            errors.append(f"{layer_name} ({path}): {err}")
+            continue
+        for task_type, chain in fallbacks.items():
+            merged[task_type] = list(chain)
+            sources[task_type] = layer_name
+
+    return merged, sources, errors
 
 
 def fallback_models_for_task_type(fallbacks: dict, task_type: str) -> list[str]:

@@ -121,19 +121,10 @@ def validate_thinking(thinking: object, path: pathlib.Path) -> str | None:
     return _validate_thinking(thinking, path)
 
 
-def resolve_worker_thinking(
-    project_dir: pathlib.Path, task_type: str
+def resolve_worker_thinking_file(
+    path: pathlib.Path, task_type: str
 ) -> tuple[str | None, str, str | None]:
-    """Resolve the thinking level for one spawn -> ``(level, source, error)``.
-
-    Reads ``<project_dir>/.mw/dispatch.yml`` on EVERY call (no cache, no writes,
-    BOM-tolerant). ``task_type`` is bucketed to a dispatch role via
-    ``mw_common.TASK_TYPE_TO_ROLE`` (unknown / empty / non-string -> ``coding``);
-    a configured role override beats ``default``; otherwise there is no override.
-    Other top-level keys (``models``, ``fallback_models``, ``rag``, ...) are
-    irrelevant and never inspected.
-    """
-    path = pathlib.Path(project_dir) / ".mw" / "dispatch.yml"
+    """Resolve the thinking level from one dispatch.yml -> ``(level, source, error)``."""
     if not path.exists():
         return (None, "unset", None)
     if yaml is None:  # pragma: no cover - dependency guard
@@ -171,3 +162,51 @@ def resolve_worker_thinking(
     if "default" in thinking:
         return (thinking["default"], "config:default", None)
     return (None, "unset", None)  # empty / roles-only block with no effective level
+
+
+def resolve_worker_thinking(
+    project_dir: pathlib.Path, task_type: str
+) -> tuple[str | None, str, str | None]:
+    """Resolve the thinking level from <project_dir>/.mw/dispatch.yml only."""
+    return resolve_worker_thinking_file(
+        mw_common.dispatch_config_path(pathlib.Path(project_dir)),
+        task_type,
+    )
+
+
+def resolve_effective_worker_thinking(
+    project_dir: pathlib.Path | None,
+    task_type: str,
+    *,
+    include_project: bool = True,
+) -> tuple[str | None, str, str | None]:
+    """Resolve effective thinking across project > global (~/.mw/dispatch.yml) > builtin.
+
+    Source tags:
+      - project layer: ``config:<role>`` / ``config:default``
+      - global layer:  ``global:<role>`` / ``global:default``
+      - builtin layer: ``builtin:<role>`` / ``builtin:default``
+      - none:          ``unset``
+
+    A broken project layer returns ``(None, "invalid", error)`` immediately so
+    broken project config is never silently masked. A broken global layer is
+    fail-soft when resolving for a project (falls through to builtin), and
+    returns ``(None, "invalid", error)`` when ``include_project=False``.
+    """
+    layers: list[tuple[str, pathlib.Path]] = []
+    if include_project and project_dir is not None:
+        layers.append(("config", mw_common.dispatch_config_path(pathlib.Path(project_dir))))
+    layers.append(("global", mw_common.global_dispatch_config_path()))
+    layers.append(("builtin", mw_common.builtin_dispatch_config_path()))
+
+    for prefix, path in layers:
+        level, source, error = resolve_worker_thinking_file(path, task_type)
+        if error:
+            if prefix == "config" or (prefix == "global" and not include_project):
+                return (None, "invalid", error)
+            continue
+        if level is not None:
+            if prefix != "config" and source.startswith("config:"):
+                source = f"{prefix}:{source.split(':', 1)[1]}"
+            return (level, source, None)
+    return (None, "unset", None)

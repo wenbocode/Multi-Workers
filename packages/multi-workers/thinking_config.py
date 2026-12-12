@@ -87,15 +87,14 @@ def _error(label: str, message: str) -> None:
     print(f"[mw thinking {label}] Error: {message}", file=sys.stderr)
 
 
-def load_config(project_dir: pathlib.Path) -> tuple[dict, str | None]:
-    """Strict read + validate -> ``(full_mapping, fixed_error_or_None)``.
+def load_config_file(path: pathlib.Path) -> tuple[dict, str | None]:
+    """Strict read + validate one dispatch.yml -> ``(full_mapping, fixed_error_or_None)``.
 
     Missing / empty / comment-only files yield ``({}, None)`` (nothing
     configured). A UTF-8 BOM is tolerated. Errors are fixed, sanitized strings;
     the underlying ``yaml.YAMLError`` / ``validate_thinking`` diagnostic is
     deliberately discarded because both can contain raw config values.
     """
-    path = mw_common.dispatch_config_path(pathlib.Path(project_dir))
     if not path.exists():
         return {}, None
     if yaml is None:
@@ -117,6 +116,11 @@ def load_config(project_dir: pathlib.Path) -> tuple[dict, str | None]:
     if "thinking" in data and worker_thinking.validate_thinking(data["thinking"], path):
         return {}, _ERR_BAD_THINKING
     return data, None
+
+
+def load_config(project_dir: pathlib.Path) -> tuple[dict, str | None]:
+    """Strict read + validate <project_dir>/.mw/dispatch.yml."""
+    return load_config_file(mw_common.dispatch_config_path(pathlib.Path(project_dir)))
 
 
 def mutate(
@@ -185,22 +189,60 @@ def _dump(data: dict) -> str:
     )
 
 
-def _show(project_dir: pathlib.Path, data: dict, path: pathlib.Path) -> int:
+def _effective_default_thinking(
+    data: dict, *, is_global: bool
+) -> tuple[str | None, str]:
+    """Resolve effective `thinking.default` across project -> global -> builtin."""
+    thinking = data.get("thinking")
+    if isinstance(thinking, dict) and "default" in thinking:
+        return thinking["default"], ("global:default" if is_global else "config:default")
+    fallback_layers: list[tuple[str, pathlib.Path]] = []
+    if not is_global:
+        fallback_layers.append(("global:default", mw_common.global_dispatch_config_path()))
+    fallback_layers.append(("builtin:default", mw_common.builtin_dispatch_config_path()))
+    for source, layer_path in fallback_layers:
+        layer_data, layer_err = load_config_file(layer_path)
+        if layer_err:
+            continue
+        layer_thinking = layer_data.get("thinking")
+        if isinstance(layer_thinking, dict) and "default" in layer_thinking:
+            return layer_thinking["default"], source
+    return None, "unset"
+
+
+def _show(
+    project_dir: pathlib.Path | None,
+    data: dict,
+    path: pathlib.Path,
+    *,
+    is_global: bool = False,
+) -> int:
     """Print config path, default, and the five roles' effective sources."""
     missing = not path.exists()
+    scope_label = "global config" if is_global else "config"
     print(
-        f"[mw thinking show] config: {path}"
+        f"[mw thinking show] {scope_label}: {path}"
         + (" (missing — nothing configured)" if missing else "")
     )
-    thinking = data.get("thinking")
-    default = thinking.get("default") if isinstance(thinking, dict) else None
+    default, default_source = _effective_default_thinking(data, is_global=is_global)
     if default is None:
         print("default: pi native [unset]")
     else:
-        print(f"default: {default} [config:default]")
+        print(f"default: {default} [{default_source}]")
     for role in worker_thinking.THINKING_ROLES:
-        level, source, error = worker_thinking.resolve_worker_thinking(project_dir, role)
-        if error or source not in ("unset", "config:default", f"config:{role}"):
+        level, source, error = worker_thinking.resolve_effective_worker_thinking(
+            project_dir, role, include_project=not is_global
+        )
+        valid_sources = (
+            "unset",
+            "config:default",
+            f"config:{role}",
+            "global:default",
+            f"global:{role}",
+            "builtin:default",
+            f"builtin:{role}",
+        )
+        if error or source not in valid_sources:
             _error("show", _ERR_BAD_THINKING)
             return 1
         print(f"{role}: {level if level is not None else 'pi native'} [{source}]")
@@ -233,15 +275,23 @@ def cmd_thinking(args: argparse.Namespace, writer: Writer) -> int:
             _error(label, f"unknown or unsupported target (valid: {_CLEAR_TARGET_HELP})")
             return 1
 
+    is_global = bool(getattr(args, "global_scope", False))
     try:
-        project_dir = pathlib.Path(getattr(args, "project", ".")).resolve()
-        path = mw_common.dispatch_config_path(project_dir)
+        if is_global:
+            project_dir: pathlib.Path | None = None
+            path = mw_common.global_dispatch_config_path()
+        else:
+            project_dir = pathlib.Path(getattr(args, "project", ".")).resolve()
+            path = mw_common.dispatch_config_path(project_dir)
     except (OSError, ValueError, TypeError):
         _error(label, "invalid --project directory")
         return 1
 
     try:
-        data, err = load_config(project_dir)
+        if is_global or project_dir is None:
+            data, err = load_config_file(path)
+        else:
+            data, err = load_config(project_dir)
     except Exception:  # noqa: BLE001 - no traceback / raw config on any read failure
         data, err = {}, _ERR_UNREADABLE
     if err:
@@ -249,7 +299,7 @@ def cmd_thinking(args: argparse.Namespace, writer: Writer) -> int:
         return 1
 
     if action == "show":
-        return _show(project_dir, data, path)
+        return _show(project_dir, data, path, is_global=is_global)
 
     try:
         new_data, changed = mutate(data, action, target, level)

@@ -79,7 +79,9 @@ from mw_common import (
     workers_path as _workers_path,
 )
 # mw-worker-thinking: read-only policy helper (W1), consumed by pi spawns.
-from worker_thinking import resolve_worker_thinking, THINKING_LEVELS
+# Uses 3-layer effective resolution (project > global > builtin) while keeping
+# the module attribute name `resolve_worker_thinking` for monkeypatch tests.
+from worker_thinking import resolve_effective_worker_thinking as resolve_worker_thinking, THINKING_LEVELS
 
 DEFAULT_POLL_INTERVAL: int = 5  # seconds — AC-001: must be <= 5
 
@@ -606,11 +608,10 @@ def _resolve_entry_model(
     never blocks the spawn — it warns once per spawn on stderr (→ mw.log) and
     the chain falls through.
     """
-    config, err = mw_common.load_dispatch_config(project_dir)
-    if err:
+    config, errs = mw_common.load_effective_dispatch_config(project_dir)
+    for err in errs:
         print(
-            f"[launcher] Warning: {err} — model defaults fall back to the "
-            "window model / per-cli defaults",
+            f"[launcher] Warning: {err} — falling back to remaining dispatch layers",
             file=sys.stderr,
         )
     task_type, task_model = _read_task_md_fields(entry["task_path"])
@@ -685,9 +686,7 @@ def _model_override_note(
         return ""
     task_type, _task_model = _read_task_md_fields(entry["task_path"])
     role = mw_common.TASK_TYPE_TO_ROLE.get(task_type, "coding")
-    config, err = mw_common.load_dispatch_config(project_dir)
-    if err:
-        return ""
+    config, _errs = mw_common.load_effective_dispatch_config(project_dir)
     configured = str(config.get("models", {}).get(role, "")).strip()
     requested = model_value.strip()
     if not configured or configured == requested:
@@ -958,7 +957,7 @@ def _fallback_models_config(project_dir: pathlib.Path) -> dict:
     fails soft, so an invalid block returns {} here and simply means "no
     fallback" — doctor is where the config error is surfaced.
     """
-    fallbacks, _error = mw_common.load_fallback_models(project_dir)
+    fallbacks, _sources, _errors = mw_common.load_effective_fallback_models(project_dir)
     return fallbacks if isinstance(fallbacks, dict) else {}
 
 

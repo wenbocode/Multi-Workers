@@ -28,6 +28,7 @@ import pytest
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 
 import launcher
+import mw_common
 import worker_thinking
 from launcher import _build_command, _dry_run, _spawn, _starter_prompt
 
@@ -304,9 +305,11 @@ class TestSpawnWiring:
 
     @pytest.mark.parametrize("dispatch_yml", [None, "models:\n  coding: timi/glm-5.3\n"])
     def test_unset_config_keeps_native_default(
-        self, tmp_path: pathlib.Path, creds: dict, fake_popen: dict,
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, creds: dict, fake_popen: dict,
         capsys: pytest.CaptureFixture[str], dispatch_yml: str | None,
     ) -> None:
+        monkeypatch.setenv(mw_common.GLOBAL_DISPATCH_ENV, str(tmp_path / "no-global.yml"))
+        monkeypatch.setattr(mw_common, "builtin_dispatch_config_path", lambda: tmp_path / "no-builtin.yml")
         _task, entry = _project(tmp_path, dispatch_yml=dispatch_yml)
         _spawn(entry, tmp_path, creds, {})
         assert "--thinking" not in fake_popen["cmd"]
@@ -362,8 +365,10 @@ class TestSpawnWiring:
         assert _thinking_values(fake_popen["cmd"]) == ["high"]
 
     def test_consecutive_spawns_reread_config(
-        self, tmp_path: pathlib.Path, creds: dict, fake_popen: dict,
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, creds: dict, fake_popen: dict,
     ) -> None:
+        monkeypatch.setenv(mw_common.GLOBAL_DISPATCH_ENV, str(tmp_path / "no-global.yml"))
+        monkeypatch.setattr(mw_common, "builtin_dispatch_config_path", lambda: tmp_path / "no-builtin.yml")
         _task, entry = _project(tmp_path, dispatch_yml="thinking:\n  default: high\n")
         cfg_path = tmp_path / ".mw" / "dispatch.yml"
         _spawn(entry, tmp_path, creds, {})                       # high

@@ -602,16 +602,16 @@ export function partitionMw(projectDir: string, args: string[]): MwCliResult {
 /** `mw.py model <args...>` — dispatch model defaults (show / set / clear) and the
  * ordered fallback chains (set-fallback / clear-fallback). */
 export function modelMw(projectDir: string, args: string[]): MwCliResult {
-	return runMwCli("model", projectDir, args);
+	return runMwCli("model", projectDir, args, 30_000, !args.includes("--global"));
 }
 
 /** `mw.py thinking <args...>` — worker thinking levels (show / set / clear).
  * Thin wrapper over the config CLI: the window face (/mw thinking) validates the
  * closed action/target/level set and forwards an argv array, Python stays the
  * single source of YAML parsing/validation/rendering, and `--project=<control
- * root>` is appended here so callers never forget it. */
+ * root>` is appended here (unless `--global` is passed) so callers never forget it. */
 export function thinkingMw(projectDir: string, args: string[]): MwCliResult {
-	return runMwCli("thinking", projectDir, args);
+	return runMwCli("thinking", projectDir, args, 30_000, !args.includes("--global"));
 }
 
 /** `mw.py decide <args...>` — decision archive / dp authority / sign-off. The

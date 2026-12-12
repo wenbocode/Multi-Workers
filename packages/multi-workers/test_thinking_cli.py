@@ -277,23 +277,25 @@ def test_invalid_arguments_rejected_before_any_read(tmp_path: pathlib.Path,
 def _assert_show_unset(proc) -> None:
     assert proc.returncode == 0
     for role in ROLES:
-        assert f"{role}: pi native [unset]" in proc.stdout
+        assert f"{role}: high [builtin:default]" in proc.stdout
 
 
-def test_show_missing_config_is_read_only(tmp_path: pathlib.Path) -> None:
+def test_show_missing_config_is_read_only(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(mw_common.GLOBAL_DISPATCH_ENV, str(tmp_path / "no-global.yml"))
     proc = _cli(tmp_path, "show")
     _assert_show_unset(proc)
-    assert "default: pi native [unset]" in proc.stdout
+    assert "default: high [builtin:default]" in proc.stdout
     assert "config:" in proc.stdout and "dispatch.yml" in proc.stdout
     assert "missing" in proc.stdout
     assert str(pathlib.Path(tmp_path).resolve()).lower() in proc.stdout.lower()
     assert not (tmp_path / ".mw").exists()
 
 
-def test_bare_thinking_defaults_to_show(tmp_path: pathlib.Path) -> None:
+def test_bare_thinking_defaults_to_show(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(mw_common.GLOBAL_DISPATCH_ENV, str(tmp_path / "no-global.yml"))
     proc = _cli(tmp_path)
     _assert_show_unset(proc)
-    assert "default: pi native [unset]" in proc.stdout
+    assert "default: high [builtin:default]" in proc.stdout
     assert not (tmp_path / ".mw").exists()
 
 
@@ -336,7 +338,8 @@ def test_show_role_override_sources(tmp_path: pathlib.Path) -> None:
     ],
 )
 def test_show_empty_comment_bom_configs(tmp_path: pathlib.Path, text: str,
-                                        encoding: str) -> None:
+                                        encoding: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(mw_common.GLOBAL_DISPATCH_ENV, str(tmp_path / "no-global.yml"))
     path = _config(tmp_path, text, encoding=encoding)
     before = path.read_bytes()
     proc = _cli(tmp_path, "show")
@@ -344,7 +347,8 @@ def test_show_empty_comment_bom_configs(tmp_path: pathlib.Path, text: str,
     assert path.read_bytes() == before
 
 
-def test_show_project_before_and_after_subcommand(tmp_path: pathlib.Path) -> None:
+def test_show_project_before_and_after_subcommand(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(mw_common.GLOBAL_DISPATCH_ENV, str(tmp_path / "no-global.yml"))
     configured = tmp_path / "configured"
     empty = tmp_path / "empty"
     _config(configured, "thinking:\n  default: high\n")
@@ -354,7 +358,7 @@ def test_show_project_before_and_after_subcommand(tmp_path: pathlib.Path) -> Non
     assert tail.returncode == head.returncode == 0
     assert "default: high [config:default]" in tail.stdout
     assert "default: high [config:default]" in head.stdout
-    assert "default: pi native [unset]" in other.stdout
+    assert "default: high [builtin:default]" in other.stdout
     assert not (empty / ".mw").exists()
 
 
@@ -508,7 +512,8 @@ def test_clear_default_retains_overrides(tmp_path: pathlib.Path) -> None:
     assert resolve_worker_thinking(tmp_path, "coding") == (None, "unset", None)
 
 
-def test_clear_all_restores_pi_native(tmp_path: pathlib.Path) -> None:
+def test_clear_all_restores_pi_native(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(mw_common.GLOBAL_DISPATCH_ENV, str(tmp_path / "no-global.yml"))
     _config(tmp_path, BASELINE + "thinking:\n  default: high\n  roles:\n    review: low\n")
     assert _cli(tmp_path, "clear", "all").returncode == 0
     data = _load(tmp_path)
@@ -735,7 +740,10 @@ def test_direct_replace_failure_cleans_temp_and_keeps_bytes(
 # ── existing resolver / launcher consumes the real CLI product ───────────────
 
 
-def test_cli_output_is_consumed_by_launcher_spawn_resolver(tmp_path: pathlib.Path) -> None:
+def test_cli_output_is_consumed_by_launcher_spawn_resolver(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(mw_common.GLOBAL_DISPATCH_ENV, str(tmp_path / "no-global.yml"))
     _config(tmp_path, BASELINE)
     assert _cli(tmp_path, "set", "review", "off").returncode == 0
     task = tmp_path / "task.md"
@@ -743,7 +751,7 @@ def test_cli_output_is_consumed_by_launcher_spawn_resolver(tmp_path: pathlib.Pat
     entry = {"task_path": str(task), "task_key": "t1"}
     assert launcher._resolve_spawn_thinking(tmp_path, entry) == ("off", "config:review")
     assert _cli(tmp_path, "clear", "all").returncode == 0
-    assert launcher._resolve_spawn_thinking(tmp_path, entry) == (None, "unset")
+    assert launcher._resolve_spawn_thinking(tmp_path, entry) == ("high", "builtin:default")
 
 
 def test_cli_does_not_change_model_or_fallback_resolution(tmp_path: pathlib.Path) -> None:
