@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "../../src/core/extensions/types.ts";
 import { runMwThinkingCommand } from "../../src/extensions/agent-team-loop/pm/thinking-command.ts";
-import { runMwModelCommand } from "../../src/extensions/agent-team-loop/pm/ui-bridge.ts";
+import { runMwModelCommand, runMwSettingsCommand } from "../../src/extensions/agent-team-loop/pm/ui-bridge.ts";
 import {
 	applyMainModelConfig,
 	BUILTIN_DISPATCH_MODELS,
@@ -155,5 +155,21 @@ describe("agent-team-loop global & builtin dispatch model defaults", () => {
 			["set", "default", "low", "--global"],
 			["clear", "all", "--global"],
 		]);
+	});
+
+	it("/mw settings forwards scope/port/no-open flags and rejects unknown arguments", async () => {
+		const calls: string[][] = [];
+		const runner = (_dir: string, args: string[]) => {
+			calls.push(args);
+			return { ok: true as const, output: "started" };
+		};
+		const notify = vi.fn();
+		const ctx = { ui: { notify } } as unknown as ExtensionCommandContext;
+
+		await runMwSettingsCommand(ctx, tmpDir, "", runner);
+		await runMwSettingsCommand(ctx, tmpDir, "--project --port 8765 --no-open", runner);
+		await runMwSettingsCommand(ctx, tmpDir, "--bogus", runner);
+
+		expect(calls).toEqual([[], ["--scope", "project", "--port", "8765", "--no-open"]]);
 	});
 });

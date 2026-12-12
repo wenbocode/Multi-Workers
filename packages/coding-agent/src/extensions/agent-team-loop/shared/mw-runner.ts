@@ -614,6 +614,29 @@ export function thinkingMw(projectDir: string, args: string[]): MwCliResult {
 	return runMwCli("thinking", projectDir, args, 30_000, !args.includes("--global"));
 }
 
+/** Launch `mw.py settings` detached so the local Web UI opens without blocking the pi TUI. */
+export function launchSettingsMw(projectDir: string, args: string[]): MwCliResult {
+	const mwPy = findMwPy();
+	if (!mwPy) return { ok: false, error: "Could not locate mw.py for this pi install." };
+	const fullArgs = [mwPy, "settings", `--project=${projectDir}`, ...args];
+	try {
+		const child = spawn(PYTHON_EXE, fullArgs, {
+			cwd: projectDir,
+			detached: true,
+			stdio: "ignore",
+			windowsHide: true,
+		});
+		child.unref();
+		return {
+			ok: true,
+			output:
+				"MW Settings Web UI starting in browser (global: ~/.mw/dispatch.yml; click '停止服务' in page when done).",
+		};
+	} catch (error) {
+		return { ok: false, error: `Failed to start mw settings: ${String(error)}` };
+	}
+}
+
 /** `mw.py decide <args...>` — decision archive / dp authority / sign-off. The
  * window face only forwards: `/mw decide show|sign` sends
  * `sign --key <k> --dry-run --json` (read-only pre-judge) or

@@ -1,0 +1,529 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MW Settings</title>
+<style>
+  :root {
+    --bg: #0f172a;
+    --panel: #1e293b;
+    --panel-2: #162033;
+    --border: #334155;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --accent-hover: #0ea5e9;
+    --danger: #f87171;
+    --ok: #34d399;
+    --warn: #fbbf24;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.5;
+  }
+  .wrap { max-width: 980px; margin: 0 auto; padding: 24px 20px 64px; }
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 12px; margin-bottom: 18px; padding-bottom: 14px; border-bottom: 1px solid var(--border);
+  }
+  h1 { margin: 0; font-size: 20px; font-weight: 600; letter-spacing: 0.2px; }
+  .subtitle { color: var(--muted); font-size: 13px; margin-top: 2px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  button {
+    background: var(--panel); color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 7px 13px; font-size: 13px; cursor: pointer;
+    transition: background 0.15s, border-color 0.15s;
+  }
+  button:hover { background: #26354d; border-color: #475569; }
+  button.primary { background: var(--accent); color: #0b1120; border-color: var(--accent); font-weight: 600; }
+  button.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+  button.danger { color: var(--danger); border-color: #7f1d1d; }
+  button.danger:hover { background: #3b151a; }
+  button.small { padding: 4px 8px; font-size: 12px; }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  .tabs { display: flex; gap: 8px; margin-bottom: 14px; }
+  .tab {
+    padding: 8px 14px; border-radius: 6px; border: 1px solid var(--border);
+    background: var(--panel-2); color: var(--muted); cursor: pointer; font-size: 13px;
+  }
+  .tab.active { background: var(--panel); color: var(--text); border-color: var(--accent); font-weight: 600; }
+  .meta-bar {
+    display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between;
+    background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px 14px; margin-bottom: 16px; font-size: 12.5px;
+  }
+  .path-code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    color: var(--accent); word-break: break-all;
+  }
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    padding: 16px 18px; margin-bottom: 16px;
+  }
+  .card h2 { margin: 0 0 4px; font-size: 15px; font-weight: 600; }
+  .card .hint { margin: 0 0 14px; font-size: 12.5px; color: var(--muted); }
+  .grid-row {
+    display: grid; grid-template-columns: 150px 1fr 220px 36px; gap: 10px;
+    align-items: center; padding: 6px 0; border-bottom: 1px solid rgba(51,65,85,0.45);
+  }
+  .grid-row:last-child { border-bottom: none; }
+  .role-name { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; font-weight: 600; }
+  input[type="text"], select {
+    width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 7px 10px; font-size: 13px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  input[type="text"]:focus, select:focus { outline: none; border-color: var(--accent); }
+  .eff { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .badge {
+    display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 11px;
+    font-weight: 600; margin-right: 4px; vertical-align: middle;
+  }
+  .badge-project { background: rgba(56, 189, 248, 0.18); color: #7dd3fc; }
+  .badge-global { background: rgba(52, 211, 153, 0.18); color: #6ee7b7; }
+  .badge-builtin { background: rgba(148, 163, 184, 0.18); color: #cbd5e1; }
+  .badge-default, .badge-unset { background: rgba(148, 163, 184, 0.12); color: var(--muted); }
+  .banner {
+    display: none; border-radius: 8px; padding: 10px 14px; margin-bottom: 14px; font-size: 13px;
+  }
+  .banner.show { display: block; }
+  .banner.error { background: rgba(248, 113, 113, 0.14); border: 1px solid var(--danger); color: #fecaca; }
+  .banner.ok { background: rgba(52, 211, 153, 0.14); border: 1px solid var(--ok); color: #bbf7d0; }
+  .fb-block { padding: 10px 0; border-bottom: 1px solid rgba(51,65,85,0.45); }
+  .fb-block:last-child { border-bottom: none; }
+  .fb-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; gap: 8px; }
+  .fb-items { display: flex; flex-direction: column; gap: 6px; }
+  .fb-item { display: grid; grid-template-columns: 28px 1fr auto; gap: 8px; align-items: center; }
+  .fb-idx { color: var(--muted); font-size: 12px; text-align: right; font-family: monospace; }
+  .dirty-dot { color: var(--warn); font-size: 12px; display: none; }
+  .dirty-dot.show { display: inline; }
+  @media (max-width: 720px) {
+    .grid-row { grid-template-columns: 1fr; gap: 6px; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>MW Settings <span id="dirtyDot" class="dirty-dot">● 未保存</span></h1>
+      <div class="subtitle">优先级：项目 .mw/dispatch.yml &gt; 全局 ~/.mw/dispatch.yml &gt; 内置模板（留空表示继承下层默认）</div>
+    </div>
+    <div class="actions">
+      <button id="btnReload" type="button">重新加载</button>
+      <button id="btnSave" type="button" class="primary">保存 (Ctrl+S)</button>
+      <button id="btnStop" type="button" class="danger">停止服务</button>
+    </div>
+  </header>
+
+  <div class="tabs" id="scopeTabs"></div>
+
+  <div class="meta-bar">
+    <div>目标文件：<span id="targetPath" class="path-code">-</span> <span id="existsTag"></span></div>
+    <div>
+      <button id="btnCopyGlobal" type="button" class="small" style="display:none">从全局复制到本项目</button>
+    </div>
+  </div>
+
+  <div id="banner" class="banner"></div>
+
+  <section class="card">
+    <h2>角色模型（models）</h2>
+    <p class="hint">格式为 <code>prefix/model</code>（如 <code>toa/hy4-flash</code>、<code>zhient/codex-auto-review</code>）。清空某行即继承下一层。</p>
+    <div id="modelsRows"></div>
+  </section>
+
+  <section class="card">
+    <h2>覆盖策略（strict）</h2>
+    <p class="hint">开启后，除 <code>model: main</code> 升配和图片自动路由外，角色默认模型优先于 task.md 指定的模型。</p>
+    <div class="grid-row">
+      <div class="role-name">strict</div>
+      <div>
+        <select id="strictSelect">
+          <option value="inherit">继承下层</option>
+          <option value="false">off（允许 task.md 覆盖）</option>
+          <option value="true">on（角色默认优先）</option>
+        </select>
+      </div>
+      <div class="eff" id="strictEff"></div>
+      <div></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Worker 思考级别（thinking）</h2>
+    <p class="hint">配置新派发 pi Worker 的 <code>--thinking</code> 级别（仅作用于 Worker，不含 <code>main</code>）。</p>
+    <div id="thinkingRows"></div>
+  </section>
+
+  <section class="card">
+    <h2>模型故障回退链（fallback_models）</h2>
+    <p class="hint">仅在模型层故障（5xx/断流/连接失败）时按顺序切换，每个任务类型 1..4 项。</p>
+    <div id="fallbackRows"></div>
+  </section>
+</div>
+
+<datalist id="modelSuggestions"></datalist>
+
+<script>
+const BOOT = __MW_SETTINGS_BOOT__;
+let currentScope = BOOT.default_scope || "global";
+let state = null;
+let draft = null;
+let dirty = false;
+
+const $ = (id) => document.getElementById(id);
+
+function setDirty(flag) {
+  dirty = flag;
+  $("dirtyDot").classList.toggle("show", dirty);
+}
+
+function showBanner(kind, msg) {
+  const el = $("banner");
+  if (!msg) {
+    el.className = "banner";
+    el.textContent = "";
+    return;
+  }
+  el.className = "banner show " + kind;
+  el.textContent = msg;
+}
+
+function badgeHtml(src) {
+  const base = (src || "default").split(":")[0];
+  const cls = base === "project" || base === "config" ? "badge-project"
+    : base === "global" ? "badge-global"
+    : base === "builtin" ? "badge-builtin"
+    : "badge-default";
+  return `<span class="badge ${cls}">${src || "default"}</span>`;
+}
+
+function escapeHtml(s) {
+  return String(s ?? "").replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+  }[c]));
+}
+
+function renderTabs() {
+  const container = $("scopeTabs");
+  container.innerHTML = "";
+  const scopes = [{ id: "global", label: "全局默认 (~/.mw/dispatch.yml)" }];
+  if (BOOT.has_project) {
+    scopes.push({ id: "project", label: "当前项目 (.mw/dispatch.yml)" });
+  }
+  for (const s of scopes) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "tab" + (s.id === currentScope ? " active" : "");
+    btn.textContent = s.label;
+    btn.onclick = () => {
+      if (s.id === currentScope) return;
+      if (dirty && !confirm("当前有未保存修改，切换将丢弃未保存内容，继续？")) return;
+      currentScope = s.id;
+      loadConfig();
+    };
+    container.appendChild(btn);
+  }
+}
+
+function populateDatalist(models) {
+  const dl = $("modelSuggestions");
+  dl.innerHTML = (models || []).map((m) => `<option value="${escapeHtml(m)}"></option>`).join("");
+}
+
+function renderModels() {
+  const box = $("modelsRows");
+  box.innerHTML = "";
+  for (const role of state.schema.roles) {
+    const row = document.createElement("div");
+    row.className = "grid-row";
+    const effVal = state.effective.models[role] || "";
+    const effSrc = state.effective.model_sources[role] || "default";
+    const val = draft.models[role] || "";
+    row.innerHTML = `
+      <div class="role-name">${escapeHtml(role)}</div>
+      <div><input type="text" list="modelSuggestions" data-role="${escapeHtml(role)}"
+        value="${escapeHtml(val)}" placeholder="继承：${escapeHtml(effVal || '无')}"></div>
+      <div class="eff" title="${escapeHtml(effVal)}">${badgeHtml(effSrc)}${escapeHtml(effVal || "(unset)")}</div>
+      <div><button type="button" class="small" title="清空以继承下层" data-clear-role="${escapeHtml(role)}">×</button></div>
+    `;
+    const input = row.querySelector("input");
+    input.addEventListener("input", () => {
+      draft.models[role] = input.value;
+      setDirty(true);
+    });
+    row.querySelector("[data-clear-role]").addEventListener("click", () => {
+      input.value = "";
+      draft.models[role] = "";
+      setDirty(true);
+    });
+    box.appendChild(row);
+  }
+}
+
+function renderStrict() {
+  const sel = $("strictSelect");
+  sel.value = draft.strict === null || draft.strict === undefined ? "inherit" : String(draft.strict);
+  sel.onchange = () => {
+    draft.strict = sel.value === "inherit" ? null : sel.value === "true";
+    setDirty(true);
+  };
+  const eff = state.effective.strict ? "on" : "off";
+  $("strictEff").innerHTML = `${badgeHtml(state.effective.strict_source)}当前生效：${eff}`;
+}
+
+function renderThinking() {
+  const box = $("thinkingRows");
+  box.innerHTML = "";
+  const levels = state.schema.thinking_levels;
+  const targets = ["default", ...state.schema.thinking_roles];
+  for (const t of targets) {
+    const row = document.createElement("div");
+    row.className = "grid-row";
+    const effObj = t === "default" ? state.effective.thinking.default : state.effective.thinking.roles[t];
+    const effLvl = effObj?.level || "pi native";
+    const effSrc = effObj?.source || "unset";
+    const cur = t === "default" ? (draft.thinking.default || "") : (draft.thinking.roles[t] || "");
+    const opts = [`<option value="">继承下层</option>`]
+      .concat(levels.map((l) => `<option value="${escapeHtml(l)}"${cur === l ? " selected" : ""}>${escapeHtml(l)}</option>`))
+      .join("");
+    row.innerHTML = `
+      <div class="role-name">${escapeHtml(t)}</div>
+      <div><select data-thinking="${escapeHtml(t)}">${opts}</select></div>
+      <div class="eff">${badgeHtml(effSrc)}${escapeHtml(effLvl)}</div>
+      <div><button type="button" class="small" title="清空以继承下层" data-clear-t="${escapeHtml(t)}">×</button></div>
+    `;
+    const sel = row.querySelector("select");
+    sel.addEventListener("change", () => {
+      if (t === "default") draft.thinking.default = sel.value;
+      else draft.thinking.roles[t] = sel.value;
+      setDirty(true);
+    });
+    row.querySelector("[data-clear-t]").addEventListener("click", () => {
+      sel.value = "";
+      if (t === "default") draft.thinking.default = "";
+      else draft.thinking.roles[t] = "";
+      setDirty(true);
+    });
+    box.appendChild(row);
+  }
+}
+
+function renderFallbacks() {
+  const box = $("fallbackRows");
+  box.innerHTML = "";
+  const primaryTypes = ["coding", "research", "review", "vision", "decide_prepare"];
+  const extraTypes = Object.keys(draft.fallback_models).filter((k) => !primaryTypes.includes(k));
+  const types = [...primaryTypes, ...extraTypes];
+  const maxModels = state.schema.fallback_max_models || 4;
+
+  for (const tt of types) {
+    const block = document.createElement("div");
+    block.className = "fb-block";
+    const chain = draft.fallback_models[tt] || [];
+    const effChain = state.effective.fallback_models[tt] || [];
+    const effSrc = state.effective.fallback_sources[tt] || "unset";
+    const head = document.createElement("div");
+    head.className = "fb-head";
+    head.innerHTML = `
+      <div>
+        <span class="role-name">${escapeHtml(tt)}</span>
+        <span class="eff" style="margin-left:8px">${badgeHtml(effSrc)}${escapeHtml(effChain.join(", ") || "(none)")}</span>
+      </div>
+      <div>
+        <button type="button" class="small" data-add="${escapeHtml(tt)}" ${chain.length >= maxModels ? "disabled" : ""}>+ 添加备选</button>
+        <button type="button" class="small" data-clear="${escapeHtml(tt)}">清空以继承</button>
+      </div>
+    `;
+    head.querySelector("[data-add]").onclick = () => {
+      if (!draft.fallback_models[tt]) draft.fallback_models[tt] = [];
+      if (draft.fallback_models[tt].length < maxModels) {
+        draft.fallback_models[tt].push("");
+        setDirty(true);
+        renderFallbacks();
+      }
+    };
+    head.querySelector("[data-clear]").onclick = () => {
+      draft.fallback_models[tt] = [];
+      setDirty(true);
+      renderFallbacks();
+    };
+    block.appendChild(head);
+
+    const items = document.createElement("div");
+    items.className = "fb-items";
+    chain.forEach((val, idx) => {
+      const item = document.createElement("div");
+      item.className = "fb-item";
+      item.innerHTML = `
+        <div class="fb-idx">#${idx + 1}</div>
+        <input type="text" list="modelSuggestions" value="${escapeHtml(val)}" placeholder="prefix/model">
+        <div>
+          <button type="button" class="small" data-up ${idx === 0 ? "disabled" : ""}>↑</button>
+          <button type="button" class="small" data-down ${idx === chain.length - 1 ? "disabled" : ""}>↓</button>
+          <button type="button" class="small" data-del>删</button>
+        </div>
+      `;
+      const inp = item.querySelector("input");
+      inp.addEventListener("input", () => {
+        draft.fallback_models[tt][idx] = inp.value;
+        setDirty(true);
+      });
+      item.querySelector("[data-up]").onclick = () => {
+        const arr = draft.fallback_models[tt];
+        [arr[idx - 1], arr[idx]] = [arr[idx], arr[idx - 1]];
+        setDirty(true);
+        renderFallbacks();
+      };
+      item.querySelector("[data-down]").onclick = () => {
+        const arr = draft.fallback_models[tt];
+        [arr[idx + 1], arr[idx]] = [arr[idx], arr[idx + 1]];
+        setDirty(true);
+        renderFallbacks();
+      };
+      item.querySelector("[data-del]").onclick = () => {
+        draft.fallback_models[tt].splice(idx, 1);
+        setDirty(true);
+        renderFallbacks();
+      };
+      items.appendChild(item);
+    });
+    block.appendChild(items);
+    box.appendChild(block);
+  }
+}
+
+function renderAll() {
+  renderTabs();
+  $("targetPath").textContent = state.target_path;
+  $("existsTag").textContent = state.exists ? "" : "（尚未创建，保存后自动生成）";
+  $("btnCopyGlobal").style.display = currentScope === "project" && state.global_exists ? "inline-block" : "none";
+  populateDatalist(state.available_models);
+  renderModels();
+  renderStrict();
+  renderThinking();
+  renderFallbacks();
+  if (state.errors && state.errors.length) {
+    showBanner("error", "配置诊断：" + state.errors.join("；"));
+  }
+}
+
+async function loadConfig() {
+  showBanner("", "");
+  const res = await fetch(`/api/config?scope=${encodeURIComponent(currentScope)}`);
+  const json = await res.json();
+  if (!json.ok) {
+    showBanner("error", json.error || "加载配置失败");
+    return;
+  }
+  state = json.data;
+  draft = {
+    models: { ...state.raw.models },
+    strict: state.raw.strict,
+    fallback_models: Object.fromEntries(
+      Object.entries(state.raw.fallback_models || {}).map(([k, v]) => [k, [...v]])
+    ),
+    thinking: {
+      default: state.raw.thinking?.default || "",
+      roles: { ...(state.raw.thinking?.roles || {}) },
+    },
+  };
+  setDirty(false);
+  renderAll();
+}
+
+async function saveConfig() {
+  showBanner("", "");
+  const cleanedFallback = {};
+  for (const [k, arr] of Object.entries(draft.fallback_models)) {
+    const trimmed = (arr || []).map((s) => String(s || "").trim()).filter(Boolean);
+    if (trimmed.length) cleanedFallback[k] = trimmed;
+  }
+  const payload = {
+    scope: currentScope,
+    models: draft.models,
+    strict: draft.strict,
+    fallback_models: cleanedFallback,
+    thinking: draft.thinking,
+  };
+  const res = await fetch("/api/config", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-MW-Settings-Token": BOOT.token,
+    },
+    body: JSON.stringify(payload),
+  });
+  const json = await res.json();
+  if (!json.ok) {
+    showBanner("error", "保存失败：" + (json.error || "校验未通过"));
+    return;
+  }
+  state = json.data;
+  draft = {
+    models: { ...state.raw.models },
+    strict: state.raw.strict,
+    fallback_models: Object.fromEntries(
+      Object.entries(state.raw.fallback_models || {}).map(([k, v]) => [k, [...v]])
+    ),
+    thinking: {
+      default: state.raw.thinking?.default || "",
+      roles: { ...(state.raw.thinking?.roles || {}) },
+    },
+  };
+  setDirty(false);
+  renderAll();
+  showBanner("ok", `已保存到 ${state.target_path}`);
+}
+
+$("btnSave").onclick = saveConfig;
+$("btnReload").onclick = () => {
+  if (dirty && !confirm("放弃当前未保存修改并重新加载？")) return;
+  loadConfig();
+};
+$("btnCopyGlobal").onclick = async () => {
+  if (!confirm("将 ~/.mw/dispatch.yml 覆盖复制到当前项目的 .mw/dispatch.yml？")) return;
+  const res = await fetch("/api/copy-global-to-project", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-MW-Settings-Token": BOOT.token },
+    body: "{}",
+  });
+  const json = await res.json();
+  if (!json.ok) {
+    showBanner("error", json.error || "复制失败");
+    return;
+  }
+  await loadConfig();
+  showBanner("ok", "已从全局配置复制到本项目");
+};
+$("btnStop").onclick = async () => {
+  try {
+    await fetch("/api/shutdown", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-MW-Settings-Token": BOOT.token },
+      body: "{}",
+    });
+  } catch {}
+  showBanner("ok", "本地设置服务已停止，可以关闭此标签页。");
+  $("btnSave").disabled = true;
+  $("btnReload").disabled = true;
+  $("btnStop").disabled = true;
+};
+
+document.addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+    e.preventDefault();
+    saveConfig();
+  }
+});
+
+loadConfig();
+</script>
+</body>
+</html>

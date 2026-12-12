@@ -65,6 +65,7 @@ import {
 	findMwPy,
 	getMwStatus,
 	initMw,
+	launchSettingsMw,
 	modelMw,
 	PYTHON_EXE,
 	partitionMw,
@@ -4821,6 +4822,27 @@ export async function runMwTargetCommand(
 		);
 		return;
 	}
+	if (action === "vcs") {
+		const rest = parts.slice(1);
+		if (rest.length === 0) {
+			const r = runner(projectDir, ["vcs"]);
+			ctx.ui.notify(
+				r.ok ? r.output || "mw target vcs: ok" : `mw target vcs failed: ${r.error}`,
+				r.ok ? "info" : "error",
+			);
+			return;
+		}
+		if (rest.length === 1 && ["p4", "git", "none", "local"].includes(rest[0] ?? "")) {
+			const r = runner(projectDir, ["vcs", rest[0] as string]);
+			ctx.ui.notify(
+				r.ok ? r.output || `mw target vcs ${rest[0]}: ok` : `mw target vcs failed: ${r.error}`,
+				r.ok ? "info" : "error",
+			);
+			return;
+		}
+		ctx.ui.notify("Usage: /mw target vcs [p4|git|none|local]", "warning");
+		return;
+	}
 	if (action === "set") {
 		const flags = parseTargetSetFlags(parts.slice(1));
 		if (!flags) {
@@ -4844,7 +4866,7 @@ export async function runMwTargetCommand(
 		return;
 	}
 	ctx.ui.notify(
-		"Usage: /mw target show | set --game <dir> [--engine <dir>] [--vcs git|p4|none] [--uproject <file>] | clear | on | off",
+		"Usage: /mw target show | vcs [p4|git|none|local] | set --game <dir> [--engine <dir>] [--vcs git|p4|none] [--uproject <file>] | clear | on | off",
 		"warning",
 	);
 }
@@ -4857,7 +4879,7 @@ export async function runMwUeDeployCommand(
 	runner: (projectDir: string, args: string[]) => MwCliResult = ueDeployMw,
 ): Promise<void> {
 	const usage =
-		"Usage: /mw ue-deploy diff|plan|history|execute [--vcs p4|git|none|local] [--cl <CL>] [--branch <name>] [--stage] [--toolchain <name>] [--plan <id>] [--reconcile-from <history-id>] [--limit <N>] [--json] — execute requires --plan <id>";
+		"Usage: /mw ue-deploy diff|plan|history|execute [--cl <CL>] [--cl-desc <text>] [--branch <name>] [--stage] [--toolchain <name>] [--plan <id>] [--reconcile-from <history-id>] [--limit <N>] [--json] — execute requires --plan <id>";
 	const args = splitCommandLine(argsText);
 	const action = args[0] ?? "";
 	if (!["diff", "plan", "history", "execute"].includes(action)) {
@@ -4868,7 +4890,7 @@ export async function runMwUeDeployCommand(
 	for (let i = 1; i < args.length; i++) {
 		const flag = args[i] ?? "";
 		if (flag === "--json" || flag === "--stage") continue;
-		if (!["--vcs", "--cl", "--branch", "--toolchain", "--plan", "--reconcile-from", "--limit"].includes(flag)) {
+		if (!["--cl", "--cl-desc", "--branch", "--toolchain", "--plan", "--reconcile-from", "--limit"].includes(flag)) {
 			ctx.ui.notify(`${usage}\nUnexpected argument: ${flag}`, "warning");
 			return;
 		}
@@ -5112,10 +5134,48 @@ export async function runMwModelCommand(
 	);
 }
 
+/** /mw settings — open local Web UI for editing global (~/.mw/dispatch.yml) and project settings. */
+export async function runMwSettingsCommand(
+	ctx: ExtensionCommandContext,
+	projectDir: string,
+	argsText: string,
+	runner: (projectDir: string, args: string[]) => MwCliResult = launchSettingsMw,
+): Promise<void> {
+	const parts = splitCommandLine(argsText);
+	const forwarded: string[] = [];
+	for (let i = 0; i < parts.length; i++) {
+		const token = parts[i];
+		if (token === "--global") {
+			forwarded.push("--scope", "global");
+			continue;
+		}
+		if (token === "--project") {
+			forwarded.push("--scope", "project");
+			continue;
+		}
+		if (token === "--no-open") {
+			forwarded.push("--no-open");
+			continue;
+		}
+		if (token === "--port" && parts[i + 1] && /^\d+$/.test(parts[i + 1])) {
+			forwarded.push("--port", parts[i + 1]);
+			i++;
+			continue;
+		}
+		ctx.ui.notify("Usage: /mw settings [--global|--project] [--port <port>] [--no-open]", "warning");
+		return;
+	}
+	const r = runner(projectDir, forwarded);
+	ctx.ui.notify(
+		r.ok ? r.output || "MW Settings Web UI started." : `mw settings failed: ${r.error}`,
+		r.ok ? "info" : "error",
+	);
+}
+
 /** /mw command description (exported so the registration test can assert the
  * RAG branch stays documented — VC-311). */
 export const MW_COMMAND_DESCRIPTION =
-	"Control mw: context / concurrency / proxy / build / init / start / stop / restart / status / version / runtime / doctor / update / target / ue-deploy / partition / ue-continue-develop-frame install / model / thinking / plan / decide / rag / stats / pm-state compact / run-detached / ack / trim [task] / replan [task] / issue (report|retry|status|update|reply|bind), dev inbox [id]";
+	"Control mw: settings / context / concurrency / proxy / build / init / start / stop / restart / status / version / runtime / doctor / update / target / ue-deploy / partition / ue-continue-develop-frame install / model / thinking / plan / decide / rag / stats / pm-state compact / run-detached / ack / trim [task] / replan [task] / issue (report|retry|status|update|reply|bind), dev inbox [id]";
 
 const loadedExtension = (() => {
 	try {
@@ -6846,6 +6906,11 @@ export function registerMwCommands(
 				// Partition-workspace config (mw.py partition set/show/clear/on/off) —
 				// thin wrapper, Python stays the single source of parsing and validation.
 				await runMwPartitionCommand(ctx, projectDir, trimmed.slice(sub.length).trim());
+				return;
+			}
+
+			if (sub === "settings") {
+				await runMwSettingsCommand(ctx, projectDir, trimmed.slice(sub.length).trim());
 				return;
 			}
 

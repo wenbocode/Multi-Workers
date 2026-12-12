@@ -8750,14 +8750,85 @@ def _target_off(project_dir: pathlib.Path) -> int:
     return 0
 
 
+def _target_vcs(project_dir: pathlib.Path, vcs_arg: str | None) -> int:
+    """Inspect or update only the `vcs` field of an existing dual target.yml."""
+    if vcs_arg is None:
+        try:
+            config = mw_common.load_target_config(project_dir)
+        except mw_common.TargetConfigError as e:
+            print(f"[mw target vcs] Error ({e.kind}): {e}", file=sys.stderr)
+            return 1
+        effective = config["vcs"] or "p4 (default)"
+        print(f"[mw target vcs] mode: {config['mode']}  vcs: {effective}")
+        return 0
+    normalized = "none" if vcs_arg.strip().lower() == "local" else vcs_arg.strip().lower()
+    if normalized not in ("p4", "git", "none"):
+        print(f"[mw target vcs] Error: vcs must be one of p4, git, none (or local), got {vcs_arg!r}", file=sys.stderr)
+        return 1
+    yml = mw_common.target_yml_path(project_dir)
+    if not yml.exists():
+        print(
+            "[mw target vcs] Error: no target.yml — configure dual mode first with `mw target set --game <dir>`",
+            file=sys.stderr,
+        )
+        return 1
+    exact = _read_yml_exact(yml)
+    try:
+        raw = _try_parse_yml(exact)
+    except mw_common.TargetConfigError as e:
+        print(f"[mw target vcs] Error ({e.kind}): {e}", file=sys.stderr)
+        return 1
+    if raw is None:
+        print("[mw target vcs] Error: target.yml is not valid YAML — fix or remove it first", file=sys.stderr)
+        return 1
+    shape = _yml_shape(raw)
+    if shape == "mixed":
+        print(f"[mw target vcs] Error: {_MIXED_FORMAT_MSG}", file=sys.stderr)
+        return 1
+    if shape == "v2":
+        block = raw.get("dual")
+        if not isinstance(block, dict) or block.get("game") is None:
+            print(
+                "[mw target vcs] Error: no usable dual block (game root missing) — run `mw target set --game <dir>` first",
+                file=sys.stderr,
+            )
+            return 1
+        if not _block_layout_ok(exact, "dual"):
+            print(f"[mw target vcs] Error: {_FLOW_LAYOUT_MSG.format(block='dual')}", file=sys.stderr)
+            return 1
+        updated = _apply_mode_block(exact, "dual", [("vcs", normalized)], None)
+    else:
+        if raw.get("mode") != "dual" and raw.get("game") is None:
+            print(
+                "[mw target vcs] Error: target.yml is not configured for dual mode — run `mw target set --game <dir>` first",
+                file=sys.stderr,
+            )
+            return 1
+        updated = _apply_bootstrap_line(exact, "vcs", normalized)
+    try:
+        _atomic_write_yml(yml, updated)
+    except OSError as e:
+        print(f"[mw target vcs] Error: writing {yml} failed: {e}", file=sys.stderr)
+        return 1
+    try:
+        config = mw_common.load_target_config(project_dir)
+    except mw_common.TargetConfigError as e:
+        print(f"[mw target vcs] Warning: config resolves with an error ({e.kind}): {e}", file=sys.stderr)
+        return 1
+    _print_target_summary(config)
+    return 0
+
+
 def cmd_target(args: argparse.Namespace) -> int:
     """Dual-workspace target config: set bootstrap fields / clear / show the
     resolved view (mw-dual-workspace AC-005, D-011) + on/off mode switching
-    (mw-target-partition AC-023)."""
+    (mw-target-partition AC-023) + in-place vcs switching."""
     project_dir = pathlib.Path(args.project).resolve()
     action = args.target_action
     if action == "show":
         return _target_show(project_dir)
+    if action == "vcs":
+        return _target_vcs(project_dir, getattr(args, "vcs_value", None))
     if action == "skills-sync":
         return dual_skills.sync(project_dir)
     if action == "set":
@@ -11315,6 +11386,24 @@ def _model_write(
 def cmd_thinking(args: argparse.Namespace) -> int:
     """Configure thinking for new pi workers without changing models."""
     return thinking_config.cmd_thinking(args, _atomic_write_yml)
+
+
+def cmd_settings(args: argparse.Namespace) -> int:
+    """Open the local Web UI for editing global/project dispatch.yml settings."""
+    import settings_web
+
+    raw_project = getattr(args, "project", None)
+    project_dir = pathlib.Path(raw_project).resolve() if raw_project else None
+    scope = getattr(args, "scope", "global") or "global"
+    if scope == "project" and project_dir is None:
+        print("[mw settings] Error: --scope project requires --project <dir>", file=sys.stderr)
+        return 1
+    return settings_web.run_settings_cli(
+        project_dir=project_dir,
+        default_scope=scope,
+        port=int(getattr(args, "port", 0) or 0),
+        no_open=bool(getattr(args, "no_open", False)),
+    )
 
 
 def cmd_model(args: argparse.Namespace) -> int:
@@ -15801,6 +15890,13 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     target_skills_p = target_sub.add_parser("skills-sync", help="Sync the active dual project's skill copies")
     target_skills_p.add_argument("--project", required=True, help="Control workspace directory")
 
+    target_vcs_p = target_sub.add_parser(
+        "vcs", help="Show or update only the dual project's VCS mode (p4|git|none|local)"
+    )
+    target_vcs_p.add_argument("vcs_value", nargs="?", default=None, choices=("p4", "git", "none", "local"),
+                              help="VCS mode to write (omit to show current VCS)")
+    target_vcs_p.add_argument("--project", required=True, help="Control workspace directory")
+
     partition_p = sub.add_parser(
         "partition",
         help="Partition-workspace target config: split a big project into an independent partition dir",
@@ -16753,6 +16849,16 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     scope_review_p.add_argument("--approve-card", required=True, metavar="REF",
                                 help="Card reference under tasks/, e.g. tasks/T-005-independent-review.md")
 
+    settings_p = sub.add_parser(
+        "settings",
+        help="Open local Web UI to edit global (~/.mw/dispatch.yml) and project dispatch settings",
+    )
+    settings_p.add_argument("--project", default=None, help="Optional project directory for project-level override tab")
+    settings_p.add_argument("--scope", choices=("global", "project"), default="global",
+                            help="Initial tab (default: global)")
+    settings_p.add_argument("--port", type=int, default=0, help="Loopback port (default: 0 = ephemeral free port)")
+    settings_p.add_argument("--no-open", action="store_true", help="Print URL without auto-opening browser")
+
     return parser.parse_args(argv)
 
 
@@ -16781,6 +16887,7 @@ if __name__ == "__main__":
         "partition": cmd_partition,
         "model": cmd_model,
         "thinking": cmd_thinking,
+        "settings": cmd_settings,
         "autopilot": cmd_autopilot,
         "init": cmd_init,
         "ue-continue-develop-frame": cmd_ue_continue_develop_frame,
