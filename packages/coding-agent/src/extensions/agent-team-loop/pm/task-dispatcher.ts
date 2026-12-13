@@ -32,7 +32,7 @@ import {
 	writeFacesOverlap,
 } from "../shared/write-face.ts";
 import { PREPARE_PROFILE } from "./prepare-tool.ts";
-import { replanAdmission, requestReplan } from "./replan.ts";
+import { type ReplanEnvelopeLineage, replanAdmissionWithEnvelope, requestReplan } from "./replan.ts";
 import {
 	buildMatterBudgetFromCard,
 	dispatchParentRunRefusal,
@@ -360,7 +360,7 @@ export type ImageCapabilityLookup = (facts: ImageCapabilityFacts) => ImageCapabi
 export interface DispatchTaskOptions {
 	budgetHost?: ProductionRuntimeHost;
 	card?: { headerPath: string; sha256: string; resolvedPath: string; sections?: { parentWorkerRun?: string } };
-	publishCard?: () => void;
+	publishCard?: (lineage?: ReplanEnvelopeLineage) => void;
 	signal?: AbortSignal;
 	imageCapability?: ImageCapabilityLookup;
 	/** Runtime catalog supplied by the PM window. UI wiring is owned by T30. */
@@ -615,7 +615,7 @@ export async function dispatchTask(
 			}
 			approval = { ...result.approval };
 		}
-		const reason = replanAdmission(
+		const admission = replanAdmissionWithEnvelope(
 			controlRoot,
 			owner,
 			entry.taskKey,
@@ -628,9 +628,10 @@ export async function dispatchTask(
 				),
 			readTaskHeaderScalar(prior, "supersedes") ?? undefined,
 		);
-		if (reason) {
+		if (admission.reason) {
+			const reason = admission.reason;
 			const code = reason.startsWith("scope-review:") ? "scope-review" : "replan-required";
-			return { ok: false, code, reason, detail: reason };
+			return { ok: false, code, reason, detail: admission.detail ?? reason };
 		}
 		const beforePublish = checkStop();
 		if (beforePublish) return beforePublish;
@@ -651,7 +652,7 @@ export async function dispatchTask(
 				};
 			}
 		} else {
-			dispatchOptions.publishCard?.();
+			dispatchOptions.publishCard?.(admission.envelope);
 		}
 		let content = "";
 		try {

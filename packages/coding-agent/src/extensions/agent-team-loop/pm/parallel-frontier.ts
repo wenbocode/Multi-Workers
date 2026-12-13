@@ -142,8 +142,39 @@ export interface ParallelFrontierInput {
 	workerStore: WorkerStore;
 }
 
+function readSupersededCardStems(agenticdocRoot: string, ownerKey: string): Set<string> {
+	const superseded = new Set<string>();
+	const replanDir = path.join(agenticdocRoot, ownerKey, "evidence", "replan");
+	let entries: fs.Dirent[];
+	try {
+		entries = fs.readdirSync(replanDir, { withFileTypes: true });
+	} catch {
+		return superseded;
+	}
+	for (const entry of entries) {
+		if (!entry.isFile() || !entry.name.toLowerCase().endsWith(".json")) continue;
+		try {
+			const raw: unknown = JSON.parse(fs.readFileSync(path.join(replanDir, entry.name), "utf8"));
+			if (typeof raw !== "object" || raw === null) continue;
+			const record = raw as { state?: unknown; plan?: { action?: unknown }; source?: { card?: unknown } };
+			if (
+				(record.state === "applied" || record.state === "publishing") &&
+				record.plan?.action !== "schedule" &&
+				typeof record.source?.card === "string" &&
+				record.source.card.trim()
+			) {
+				superseded.add(normalizeStem(record.source.card));
+			}
+		} catch {
+			// Ignore malformed/unrelated json files.
+		}
+	}
+	return superseded;
+}
+
 /** Return undispatched task-card stems under `<ownerKey>/tasks/` that are
  * immediately dispatchable in parallel right now (upfront mode only):
+ * - not superseded by a publishing/applied non-schedule replan
  * - all `depends_on` entries are already done
  * - no `write_face` overlap with any currently in-flight worker of `ownerKey`
  * - non-writeless cards without a declared `write_face` are treated as
@@ -167,6 +198,7 @@ export function computeReadyParallelCards(input: ParallelFrontierInput): string[
 	if (cardFiles.length === 0) return [];
 
 	const opts = resolveParseOptions(projectDir);
+	const supersededStems = readSupersededCardStems(agenticdocRoot, ownerKey);
 	const dispatchedStems = new Set<string>();
 	const doneIds = new Set<string>();
 	const inFlightFaces: WriteFace[] = [];
@@ -217,6 +249,7 @@ export function computeReadyParallelCards(input: ParallelFrontierInput): string[
 
 	const ready: string[] = [];
 	for (const card of cards) {
+		if (supersededStems.has(card.stem.toLowerCase())) continue;
 		if (dispatchedStems.has(card.stem.toLowerCase())) continue;
 		const deps = parseCardDependsOn(card.text);
 		if (deps.some((dep) => !doneIds.has(normalizeStem(dep)))) continue;

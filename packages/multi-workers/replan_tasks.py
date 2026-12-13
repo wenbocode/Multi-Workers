@@ -406,6 +406,201 @@ def worker_rows(project: Path, key: str) -> list[dict]:
             if mw_common.worker_owner_key(r) == key]
 
 
+def superseded_cards(known: list[dict]) -> set[str]:
+    """Source cards already replaced by a non-schedule publishing/applied replan."""
+    return {
+        card_identity(record["source"]["card"])
+        for record in known
+        if record.get("state") in {"publishing", "applied"}
+        and record.get("plan", {}).get("action") != "schedule"
+        and isinstance(record.get("source", {}).get("card"), str)
+        and record["source"]["card"]
+    }
+
+
+_TASK_ID_PREFIX_RE = re.compile(r"^([a-z]+-\d+)(?:[-_]|$)", re.I)
+_EMPTY_DEP_TOKENS = frozenset({"", "[]", "none", "null", "无", "-", "—"})
+
+
+def _add_card_aliases(target: set[str], raw: str) -> None:
+    stem = Path(raw.strip()).stem.casefold()
+    if not stem:
+        return
+    target.add(stem)
+    match = _TASK_ID_PREFIX_RE.match(stem)
+    if match:
+        target.add(match.group(1).casefold())
+
+
+def _card_header_depends_on(markdown: str) -> list[str]:
+    lines = markdown.lstrip("\ufeff").splitlines()
+    limit = min(len(lines), 60)
+    for i in range(limit):
+        line = lines[i]
+        if re.match(r"^##\s", line):
+            break
+        match = re.match(r"^\s*depends_on\s*[:：]\s*(.*)$", line, re.I)
+        if not match:
+            continue
+        rest = match.group(1).strip()
+        if rest:
+            unwrapped = rest[1:-1].strip() if rest.startswith("[") and rest.endswith("]") else rest
+            if unwrapped.lower() in _EMPTY_DEP_TOKENS:
+                return []
+            return [
+                token
+                for part in re.split(r"[,，]", unwrapped)
+                if (token := part.strip().strip("'\"`")) and token.lower() not in _EMPTY_DEP_TOKENS
+            ]
+        items: list[str] = []
+        for j in range(i + 1, limit):
+            item_match = re.match(r"^\s*-\s+(.+?)\s*$", lines[j])
+            if not item_match:
+                break
+            token = item_match.group(1).strip().strip("'\"`")
+            if token and token.lower() not in _EMPTY_DEP_TOKENS:
+                items.append(token)
+        return items
+    return []
+
+
+def card_status_map(project: Path, key_dir: Path, known: list[dict], rows: list[dict]) -> dict[str, str]:
+    """Single-source card status for key inventory (superseded cards leave ready)."""
+    superseded = superseded_cards(known)
+    by_card = published_units(known)
+    dispatches = list(worker_dispatches(key_dir, rows))
+    done_units = completed_units(project, key_dir, known, by_card, dispatches)
+    done_aliases: set[str] = set()
+    for stem in done_units:
+        _add_card_aliases(done_aliases, stem)
+    row_by_card: dict[str, list[dict]] = {}
+    for row, _, _, used in dispatches:
+        if used:
+            row_by_card.setdefault(used, []).append(row)
+        if row["status"] == "done":
+            _add_card_aliases(done_aliases, row["task_key"])
+            if used:
+                _add_card_aliases(done_aliases, used)
+    statuses: dict[str, str] = {}
+    for path in sorted((key_dir / "tasks").glob("*.md")):
+        if path.stem.lower() == "readme":
+            continue
+        ref = card_identity(f"tasks/{path.stem}.md")
+        if ref in superseded:
+            statuses[path.stem] = "superseded"
+            continue
+        matched = row_by_card.get(ref)
+        if matched:
+            latest = max(matched, key=lambda r: r.get("dispatched_at") or "")
+            statuses[path.stem] = latest["status"]
+            continue
+        if ref in by_card:
+            record, unit = by_card[ref]
+            missing = unit_dependencies(by_card, record, unit) - done_units
+            statuses[path.stem] = "blocked" if missing else "ready"
+            continue
+        deps = _card_header_depends_on(body(path))
+        missing_deps = [d for d in deps if Path(d).stem.casefold() not in done_aliases]
+        statuses[path.stem] = "blocked" if missing_deps else "ready"
+    return statuses
+
+
+def resolve_dispatch_lineage(
+    project: Path,
+    owner: str,
+    card_ref: str,
+    *,
+    known: list[dict] | None = None,
+    rows: list[dict] | None = None,
+    by_card: dict | None = None,
+    dispatches: list[tuple[dict, Path, str, str]] | None = None,
+) -> dict:
+    """Resolve completed upstream depends_on run_ids (verified by card_sha256 for
+    frozen replan cards, plus evidence annotations for direct-exec takeovers)
+    and applied replan source run."""
+    key_dir = local(project / ".agenticdoc" / identifier(owner))
+    ref = card_identity(card_ref) if card_ref else ""
+    known = records(key_dir) if known is None else known
+    by_card = published_units(known) if by_card is None else by_card
+    rows = worker_rows(project, owner) if rows is None else rows
+    dispatches = list(worker_dispatches(key_dir, rows)) if dispatches is None else dispatches
+
+    deps: set[str] = set()
+    replan_source_run: str | None = None
+    if ref and ref in by_card:
+        record, unit = by_card[ref]
+        try:
+            deps.update(unit_dependencies(by_card, record, unit))
+            lineage = applied_lineage(known, ref)
+            if lineage:
+                src_run = lineage[-1][0]["source"].get("run_id")
+                if isinstance(src_run, str) and src_run.strip():
+                    replan_source_run = src_run.strip()
+        except ValueError:
+            pass
+    if card_ref and card_ref.startswith("tasks/"):
+        try:
+            card_path = source_card(key_dir, card_ref)
+            if card_path.is_file():
+                deps.update(_card_header_depends_on(body(card_path)))
+        except ValueError:
+            pass
+
+    done_runs_by_key: dict[str, tuple[str, str]] = {}
+    for row, folder, head, used in dispatches:
+        if row["status"] != "done":
+            continue
+        if used and used in by_card:
+            prior, pred = by_card[used]
+            expected_hash = hashlib.sha256(card_text(prior, pred).encode()).hexdigest()
+            if mw_common.read_task_header_scalar(head, "card_sha256") != expected_hash:
+                continue
+        try:
+            run = json.loads(body(folder / "run.json") or "{}")
+        except ValueError:
+            continue
+        run_id = run.get("run_id") if isinstance(run, dict) else None
+        if not isinstance(run_id, str) or not run_id.strip():
+            continue
+        stamp = str(row.get("dispatched_at") or "")
+        aliases: set[str] = set()
+        _add_card_aliases(aliases, row["task_key"])
+        if used:
+            _add_card_aliases(aliases, used)
+        for alias in aliases:
+            prev = done_runs_by_key.get(alias)
+            if prev is None or stamp >= prev[0]:
+                done_runs_by_key[alias] = (stamp, run_id.strip())
+
+    # Annotate dependencies satisfied via direct-exec evidence takeover.
+    rows_by_task = {row["task_key"]: row for row, _, _, _ in dispatches}
+    dispatched_cards = {used for _, _, _, used in dispatches}
+    takeover_evidence: dict[str, str] = {}
+    for record in known:
+        parent = by_card.get(record.get("source", {}).get("card", ""))
+        if (parent and record["state"] == "applied" and record["plan"]["action"] == "direct-exec"
+                and evidence_takeover_complete(project, key_dir, record, parent, rows_by_task, dispatched_cards)):
+            ev_refs = sorted(
+                str(v) for v in (record["plan"].get("retained") or {}).values()
+                if isinstance(v, str) and v.startswith("evidence/")
+            )
+            if ev_refs:
+                aliases = set()
+                _add_card_aliases(aliases, parent[1]["id"])
+                for alias in aliases:
+                    takeover_evidence.setdefault(alias, f"evidence:{ev_refs[0]}")
+
+    upstream_runs: list[dict[str, str]] = []
+    for dep in sorted(deps):
+        dep_key = Path(dep).stem.casefold()
+        match = done_runs_by_key.get(dep_key)
+        if match:
+            upstream_runs.append({"card": dep, "run_id": match[1]})
+        elif dep_key in takeover_evidence:
+            upstream_runs.append({"card": dep, "run_id": takeover_evidence[dep_key]})
+    return {"upstream_runs": upstream_runs, "replan_source_run": replan_source_run}
+
+
 def inspect(project: Path, key_dir: Path, task: str | None, *, section: str = "issues",
             offset: int = 0, limit: int = 20) -> dict:
     if section not in {"issues", "cards", "workers", "applied_plans"}:
@@ -415,11 +610,13 @@ def inspect(project: Path, key_dir: Path, task: str | None, *, section: str = "i
     rows = worker_rows(project, key_dir.name)
     if not task:
         items = records(key_dir)
+        statuses = card_status_map(project, key_dir, items, rows)
         inventory = {"issues": [{"issue": r["id"], "task": r["source"]["task"], "state": r["state"],
                             "category": r["source"]["category"], "action": r.get("plan", {}).get("action"),
                             "needs_attention": r["state"] != "applied" or r["plan"]["action"] in {"schedule", "escalate"}}
                            for r in items],
-                "cards": [p.stem for p in sorted((key_dir / "tasks").glob("*.md")) if p.stem.lower() != "readme"],
+                "cards": [{"card": p.stem, "status": statuses.get(p.stem, "ready")}
+                          for p in sorted((key_dir / "tasks").glob("*.md")) if p.stem.lower() != "readme"],
                 "applied_plans": [{"version": r["version"], "source": r["source"]["task"],
                                    "dependencies": {u["id"]: u["depends_on"] for u in r["plan"]["units"]},
                                    "ready_existing": r["plan"].get("ready_existing", [])}
@@ -983,7 +1180,7 @@ def evidence_takeover_complete(project: Path, key_dir: Path, record: dict, paren
 
 def unit_dependencies(by_card: dict, record: dict, unit: dict) -> set[str]:
     dependencies = set(unit["depends_on"])
-    parent_ref = record["source"]["card"]
+    parent_ref = record.get("source", {}).get("card", "")
     visited = set()
     while parent_ref in by_card:
         if parent_ref in visited:
@@ -991,7 +1188,7 @@ def unit_dependencies(by_card: dict, record: dict, unit: dict) -> set[str]:
         visited.add(parent_ref)
         parent, original = by_card[parent_ref]
         dependencies.update(original["depends_on"])
-        parent_ref = parent["source"]["card"]
+        parent_ref = parent.get("source", {}).get("card", "")
     return dependencies
 
 
@@ -1021,12 +1218,12 @@ def completed_units(project: Path, key_dir: Path, known: list[dict], by_card: di
     # closed by the PM. A takeover still inherits that card's prerequisites.
     replacements = {by_card[r["source"]["card"]][1]["id"]: {u["id"] for u in r["plan"]["units"]}
                     for r in known if r["state"] == "applied" and r["plan"]["action"] in {"split", "narrow", "amend"}
-                    and r["source"]["card"] in by_card
+                    and r.get("source", {}).get("card") in by_card
                     and all(str(ref).startswith("evidence/") for ref in r["plan"].get("retained", {}).values())}
     rows_by_task = {row["task_key"]: row for row, _, _, _ in dispatches}
     dispatched_cards = {used for _, _, _, used in dispatches}
     for record in known:
-        parent = by_card.get(record["source"]["card"])
+        parent = by_card.get(record.get("source", {}).get("card", ""))
         if (parent and record["state"] == "applied" and record["plan"]["action"] == "direct-exec"
                 and evidence_takeover_complete(project, key_dir, record, parent, rows_by_task, dispatched_cards)):
             replacements.setdefault(parent[1]["id"], unit_dependencies(by_card, *parent))
@@ -1322,13 +1519,16 @@ def scope_dispatch_refusal(key_dir: Path, ref: str, pin: str | None, *, allow_ca
         return f"scope-review: {exc}"
 
 
-def admission(project: Path, owner: str, task: str, ref: str, *, attempt: int = 1,
-              card_hash: str | None = None, supersedes: str | None = None,
-              allow_cardless: bool = False, check_scope: bool = True) -> str | None:
-    """Called under workers.lock before any dispatch writes. No nested lock."""
+def admission_with_envelope(
+    project: Path, owner: str, task: str, ref: str, *, attempt: int = 1,
+    card_hash: str | None = None, supersedes: str | None = None,
+    allow_cardless: bool = False, check_scope: bool = True,
+) -> tuple[str | None, dict | None]:
+    """Single-read admission + resolved runtime lineage for dispatchers."""
     key_dir = local(project / ".agenticdoc" / identifier(owner))
     if check_scope and (reason := scope_dispatch_refusal(key_dir, ref, card_hash, allow_cardless=allow_cardless)):
-        return reason
+        return reason, None
+    raw_ref = ref
     ref = card_identity(ref)
     rows = worker_rows(project, owner)
     previous_task = supersedes or (re.sub(r"-a\d+$", "", task) if attempt > 1 else task)
@@ -1354,42 +1554,62 @@ def admission(project: Path, owner: str, task: str, ref: str, *, attempt: int = 
                 continue
             if (source["status"] in {"failed", "needs-clarification", "lost"}
                     or record["state"] in {"publishing", "applied"} and record["plan"]["action"] != "schedule"):
-                return f"replan-required:{record['id']} source={source['task']} state={record['state']}"
+                return f"replan-required:{record['id']} source={source['task']} state={record['state']}", None
     by_card = published_units(known)
+    dispatches = list(worker_dispatches(key_dir, rows))
     if ref not in by_card:
-        return None
+        lineage = (
+            resolve_dispatch_lineage(project, owner, raw_ref, known=known, rows=rows, by_card=by_card, dispatches=dispatches)
+            if raw_ref else {"upstream_runs": [], "replan_source_run": None}
+        )
+        return None, lineage
     record, unit = by_card[ref]
     if record["state"] != "applied":
-        return "replan-plan-not-published"
+        return "replan-plan-not-published", None
     path = source_card(key_dir, ref)
-    if body(path) != card_text(record, unit) or (card_hash and cards.card_digest(path) != card_hash):
-        return "replan-card-drift"
+    if body(path) != card_text(record, unit):
+        return "frozen-card-modified", None
+    if card_hash and cards.card_digest(path) != card_hash:
+        return "card-concurrent-change", None
     try:
-        lineage = applied_lineage(known, ref)
+        lineage_chain = applied_lineage(known, ref)
     except ValueError as exc:
-        return f"replan-lineage-invalid:{exc}"
-    source = lineage[-1][0]["source"]
+        return f"replan-lineage-invalid:{exc}", None
+    source = lineage_chain[-1][0]["source"]
     if (source.get("stop_kind") == "worker-deadline"
             and mw_common.read_task_header_scalar(body(path), "parent_worker_run") != source["run_id"]):
-        return f"replan-deadline-parent-required:{source['run_id']}"
-    dispatches = list(worker_dispatches(key_dir, rows))
+        return f"replan-deadline-parent-required:{source['run_id']}", None
     for row, _, _, used in dispatches:
         if used == ref:
             reviewed = [r for r in known if r["source"]["task"] == row["task_key"]
                         and r["state"] == "open" and r.get("reviewed_infrastructure") == r["source"]
                         and r["source"]["category"] in {"model-unavailable", "spawn-failed"}]
             if row["status"] not in {"failed", "lost"} or not reviewed or task == row["task_key"]:
-                return f"replan-already-dispatched:{row['task_key']}"
+                return f"replan-already-dispatched:{row['task_key']}", None
         if row["status"] in {"pending", "running"}:
             other = by_card.get(used)
             resources = unit.get("resources")
             other_resources = other[1].get("resources") if other else None
             if resources is None or (other_resources is None and resources) or (
                     other_resources and set(resources).intersection(other_resources)):
-                return f"replan-resource-busy:{row['task_key']}"
+                return f"replan-resource-busy:{row['task_key']}", None
     done = completed_units(project, key_dir, known, by_card, dispatches)
     missing = unit_dependencies(by_card, record, unit) - done
-    return "replan-dependency-pending:" + ",".join(sorted(missing)) if missing else None
+    if missing:
+        return "replan-dependency-pending:" + ",".join(sorted(missing)), None
+    lineage = resolve_dispatch_lineage(project, owner, raw_ref, known=known, rows=rows, by_card=by_card, dispatches=dispatches)
+    return None, lineage
+
+
+def admission(project: Path, owner: str, task: str, ref: str, *, attempt: int = 1,
+              card_hash: str | None = None, supersedes: str | None = None,
+              allow_cardless: bool = False, check_scope: bool = True) -> str | None:
+    """Called under workers.lock before any dispatch writes. No nested lock."""
+    reason, _ = admission_with_envelope(
+        project, owner, task, ref, attempt=attempt, card_hash=card_hash,
+        supersedes=supersedes, allow_cardless=allow_cardless, check_scope=check_scope,
+    )
+    return reason
 
 
 def collect_terminal(project: Path, row: dict, status: str) -> None:
@@ -1406,9 +1626,18 @@ def main() -> None:
         req = json.load(sys.stdin)
         project = Path(req["project"]).resolve(strict=True)
         if req["operation"] == "admission":
-            reason = admission(project, req["key"], req["task"], req["card"], card_hash=req.get("card_hash"),
-                               supersedes=req.get("supersedes"))
+            reason, envelope = admission_with_envelope(
+                project, req["key"], req["task"], req["card"],
+                card_hash=req.get("card_hash"), supersedes=req.get("supersedes"),
+            )
             result = {"ok": reason is None, "reason": reason}
+            if reason is not None and req.get("include_envelope"):
+                result["detail"] = cards.replan_refusal_detail(reason)
+            if reason is None and req.get("card") and req.get("include_envelope"):
+                result["envelope"] = envelope
+        elif req["operation"] == "validate-context-refs":
+            normalized, error = cards.validate_context_refs(project, req["key"], req.get("context_refs"))
+            result = {"ok": error is None, "refs": normalized, **({"reason": error} if error else {})}
         elif req["operation"] == "deadline-successor":
             result = {"ok": True, "approval": deadline_successor(
                 project, req["key"], req["task"], req["card"], req["card_hash"], req["parent"])}

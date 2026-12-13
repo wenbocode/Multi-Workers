@@ -1526,6 +1526,94 @@ def _worker_timeout_min(project_root: pathlib.Path) -> int | None:
     return None
 
 
+MAX_CONTEXT_REFS = 5
+
+
+def validate_context_refs(
+    project_root: pathlib.Path,
+    owner: str,
+    context_refs: Sequence[str] | None,
+) -> tuple[list[str], str | None]:
+    """Validate optional read-only L0 dispatch evidence path references.
+
+    Accepts key-relative ``evidence/...`` or repo-relative
+    ``.agenticdoc/<owner>/evidence/...`` paths pointing to existing regular
+    files under ``.agenticdoc/<owner>/evidence/`` (no symlinks, no ``..``,
+    at most ``MAX_CONTEXT_REFS`` unique entries). Returns normalized
+    repo-relative POSIX paths.
+    """
+    if context_refs is None:
+        return [], None
+    if isinstance(context_refs, (str, bytes)) or not isinstance(context_refs, Sequence):
+        return [], "context-refs-invalid: context_refs must be a list of evidence file paths"
+    if not owner or owner in {".", ".."} or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,159}", owner):
+        return [], "context-refs-invalid: invalid owner key"
+    root = pathlib.Path(project_root).resolve()
+    key_dir = root / ".agenticdoc" / owner
+    evidence_root = key_dir / "evidence"
+    prefix = f".agenticdoc/{owner}/"
+    seen: set[str] = set()
+    normalized: list[str] = []
+    for raw in context_refs:
+        if not isinstance(raw, str):
+            return [], "context-refs-invalid: each context_refs entry must be a string path"
+        item = raw.strip().replace("\\", "/")
+        if not item or "\x00" in item:
+            return [], "context-refs-invalid: empty or null path in context_refs"
+        while item.startswith("./"):
+            item = item[2:]
+        if item.startswith("/") or re.match(r"^[A-Za-z]:", item):
+            return [], f"context-refs-invalid: absolute path not allowed: {raw}"
+        if item.startswith(prefix):
+            rel = item[len(prefix):]
+        else:
+            rel = item
+        parts = rel.split("/")
+        if not rel.startswith("evidence/") or any(part in {"", ".", ".."} for part in parts):
+            return [], f"context-refs-invalid: must be under .agenticdoc/{owner}/evidence/: {raw}"
+        candidate = key_dir / pathlib.PurePosixPath(rel)
+        try:
+            resolved_root = evidence_root.resolve(strict=True)
+            resolved_file = candidate.resolve(strict=True)
+        except OSError:
+            return [], f"context-refs-invalid: evidence file not found: {raw}"
+        if resolved_file != candidate or not resolved_file.is_relative_to(resolved_root) or not resolved_file.is_file():
+            return [], f"context-refs-invalid: must be a real file inside .agenticdoc/{owner}/evidence/: {raw}"
+        canonical = f".agenticdoc/{owner}/{rel}"
+        dedup_key = canonical.casefold() if os.name == "nt" else canonical
+        if dedup_key not in seen:
+            seen.add(dedup_key)
+            normalized.append(canonical)
+    if len(normalized) > MAX_CONTEXT_REFS:
+        return [], f"context-refs-limit: at most {MAX_CONTEXT_REFS} read-only evidence references allowed"
+    return normalized, None
+
+
+def render_context_refs_section(context_refs: Sequence[str] | None) -> str:
+    if not context_refs:
+        return ""
+    bullets = "\n".join(f"- `{ref}`" for ref in context_refs)
+    return (
+        "## 上游只读证据引用\n"
+        "以下路径由宿主在 L0 派发时附加，仅作上游事实参考；与冻结任务卡冲突时一律以冻结任务卡为准，"
+        "不得跳过 AC/FLOW/VC 或突破 `write_face`：\n"
+        f"{bullets}"
+    )
+
+
+def replan_refusal_detail(reason: str) -> str:
+    if reason.startswith("scope-review:"):
+        return reason
+    if reason == "frozen-card-modified":
+        return (
+            "frozen replan card was edited on disk; do not hand-edit frozen cards — "
+            "pass new upstream evidence via context_refs on L0 dispatch, or use replan_tasks only if contract/scope changed"
+        )
+    if reason == "card-concurrent-change":
+        return "card changed concurrently during dispatch; re-read the card and retry dispatch"
+    return "inspect the replan issue and ready batch"
+
+
 def render_task_md(
     task_type: str,
     prompt: str,
@@ -1544,6 +1632,9 @@ def render_task_md(
     task_meta: dict | None = None,
     worker_timeout_min: int | None = None,
     card: dict | None = None,
+    upstream_runs: Sequence[dict[str, str]] | None = None,
+    replan_source_run: str | None = None,
+    context_refs: Sequence[str] | None = None,
 ) -> str:
     """Render one conductor task.md: frontmatter labels + prompt body.
 
@@ -1635,6 +1726,16 @@ def render_task_md(
             lines.append(f"card_sha256: {card_sha256}")
         if card.get("parent_worker_run") is not None:
             lines.append(f"parent_worker_run: {card['parent_worker_run']}")
+        if upstream_runs:
+            rendered_upstream = ", ".join(
+                f"{item['card']}={item['run_id']}"
+                for item in upstream_runs
+                if isinstance(item, dict) and item.get("card") and item.get("run_id")
+            )
+            if rendered_upstream:
+                lines.append(f"upstream_runs: {rendered_upstream}")
+        if replan_source_run:
+            lines.append(f"replan_source_run: {replan_source_run}")
     if phase:
         lines.append(f"phase: {phase}")
     if images:   # None / "" -> zero bytes (AC-009); declared -> images: yes|no
@@ -1676,6 +1777,9 @@ def render_task_md(
         prompt.strip() if card is None
         else _envelope_card_body(card, prompt, task_type)
     )
+    refs_section = render_context_refs_section(context_refs)
+    if refs_section:
+        body = body.rstrip() + "\n\n" + refs_section
     lines += ["---", "", body, ""]
     content = "\n".join(lines) + "\n"
     if profile_block is not None:
@@ -2077,6 +2181,7 @@ def dispatch(
     deny_globs: Sequence[str] | None = None,
     model: str = "",
     timeline: timeline_mod.Timeline | None = None,
+    context_refs: Sequence[str] | None = None,
 ) -> DispatchResult:
     """Dispatch one typed worker task: run the write-face gate, write task.md
     and the queue row under one workers.lock critical section, then verify the
@@ -2129,6 +2234,10 @@ def dispatch(
     # and `run_status` is reused for both branches. `None` (no run.json /
     # unreadable / no status) is "no information", so the historical
     # fail-open path is byte-for-byte unchanged — zero backfill.
+    validated_context_refs, context_refs_error = validate_context_refs(project_root, owner, context_refs)
+    if context_refs_error:
+        return reject(context_refs_error, context_refs_error, ev="context-refs-rejected")
+
     run_status = mw_common.read_run_status(task_dir)
     if run_status in {"failed", "needs-clarification", "lost"}:
         with replan_tasks.locked(mw_common.lock_path(project_root)):
@@ -2365,13 +2474,30 @@ def dispatch(
         # AC-014: the write-face gate runs under the SAME lock as the row
         # write. Nothing inside this section may acquire a lock again (RQ-D3:
         # a nested acquire backs off for 14.6h and then raises).
-        reason = replan_tasks.admission(project_root.resolve(), owner, task_key,
-                                        card_backed["path"] if card_backed else "", attempt=attempt,
-                                        card_hash=card_backed["sha256"] if card_backed else None,
-                                        supersedes=card_backed.get("supersedes") if card_backed else None,
-                                        allow_cardless=not loop.startswith("exec:"))
+        reason, lineage = replan_tasks.admission_with_envelope(
+            project_root.resolve(), owner, task_key,
+            card_backed["path"] if card_backed else "", attempt=attempt,
+            card_hash=card_backed["sha256"] if card_backed else None,
+            supersedes=card_backed.get("supersedes") if card_backed else None,
+            allow_cardless=not loop.startswith("exec:"),
+        )
         if reason:
-            return reject(reason, reason if reason.startswith("scope-review:") else "inspect the replan issue and ready batch")
+            return reject(reason, replan_refusal_detail(reason))
+        lineage = lineage or {"upstream_runs": [], "replan_source_run": None}
+        if lineage["upstream_runs"] or lineage["replan_source_run"] or validated_context_refs:
+            content = render_task_md(
+                task_type, prompt, loop=loop, attempt=attempt, read_scope=scope,
+                deny_globs=globs, model=model, phase=_owner_phase(project_root, owner),
+                profile_block=profile_block,
+                rag_config=rag_config,
+                read_file_cap=read_file_cap,
+                read_byte_cap=read_byte_cap,
+                worker_timeout_min=timeout_min,
+                card=envelope_card,
+                upstream_runs=lineage["upstream_runs"],
+                replan_source_run=lineage["replan_source_run"],
+                context_refs=validated_context_refs,
+            )
         refusal = _write_face_verdict(
             project_root, owner, task_key, content,
             card_backed=card_backed is not None, timeline=timeline,

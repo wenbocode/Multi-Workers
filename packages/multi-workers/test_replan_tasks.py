@@ -1266,3 +1266,246 @@ def test_amend_normalizes_omitted_resources(tmp_path):
     with pytest.raises(ValueError, match="declared resources"):
         tool(project2, "preview", **args2, plan=amend_plan(amend_unit(inspected2, base2, resources=["gpu"])))
     assert not (key2 / "tasks/fixed.md").exists()
+
+
+def test_split_downstream_l0_dispatch_injects_lineage_and_context_refs_without_replan(fixture):
+    """AC-001/AC-002/AC-004: downstream card has no parent_worker_run, dispatches directly on L0
+    after predecessor completes, receives auto-resolved upstream_runs + replan_source_run +
+    read-only context_refs paths (never inlined), and marks superseded source card in inventory."""
+    project, key, _, _ = fixture
+    inspected = tool(project, "inspect", task="old")
+    args = {name: inspected[name] for name in ("issue", "snapshot")}
+    plan = {
+        "action": "split",
+        "reason": "split build and downstream demo",
+        "units": [
+            unit("step-a", "AC-001"),
+            unit("step-b", "AC-002", ["step-a"]),
+        ],
+    }
+    prepared = tool(project, "preview", **args, plan=plan)
+    tool(project, "apply", **args, version=prepared["version"])
+
+    # Before step-a completes: base is superseded, step-a is ready, step-b is blocked.
+    cards_before = {item["card"]: item["status"] for item in tool(project, "inspect", section="cards")["cards"]}
+    assert cards_before["base"] == "superseded"
+    assert cards_before["step-a"] == "ready"
+    assert cards_before["step-b"] == "blocked"
+    assert "parent_worker_run:" not in rp.body(key / "tasks/step-b.md")
+
+    # Dispatch and complete step-a with a real run_id.
+    res_a = dispatch.dispatch(project, "demo", "step-a", "phase-writer", "build", loop="execute", attempt=1)
+    assert res_a.ok, res_a
+    step_a_dir = key / "workers" / res_a.task_key
+    step_a_run_id = f"{res_a.task_key}@2026-12-12T07:14:21.902Z"
+    put(step_a_dir / "run.json", json.dumps({
+        "run_id": step_a_run_id, "owner_key": "demo", "task_key": res_a.task_key,
+        "status": "done", "started_at": "2026-12-12T07:14:21.902Z", "ended_at": "2026-12-12T07:22:42.000Z",
+    }))
+    mw_common.update_status(project, res_a.task_key, "done")
+
+    cards_after = {item["card"]: item["status"] for item in tool(project, "inspect", section="cards")["cards"]}
+    assert cards_after["step-a"] == "done"
+    assert cards_after["step-b"] == "ready"
+
+    # CLI admission with include_envelope returns resolved lineage before dispatch.
+    adm_ready = cli(project, "admission", task="demo-step-b", card="tasks/step-b.md", include_envelope=True)
+    assert adm_ready["ok"] is True, adm_ready
+    assert adm_ready["envelope"]["upstream_runs"] == [{"card": "step-a", "run_id": step_a_run_id}]
+    assert adm_ready["envelope"]["replan_source_run"] == "old@2026-11-17T00:00:00Z"
+
+    # Write upstream acceptance evidence; verify it is referenced by path ONLY, never inlined.
+    secret_marker = "UNIQUE_EVIDENCE_BODY_NOT_INLINED_98765"
+    put(key / "evidence/build/pm-acceptance.md", f"# Build Acceptance\n{secret_marker}\n")
+    step_b_bytes_before = (key / "tasks/step-b.md").read_bytes()
+    replan_count_before = len(list((key / "evidence/replan").glob("*.json")))
+
+    res_b = dispatch.dispatch(
+        project, "demo", "step-b", "phase-writer", "run demo",
+        loop="execute", attempt=1,
+        context_refs=["evidence/build/pm-acceptance.md", ".agenticdoc/demo/evidence/build/pm-acceptance.md"],
+    )
+    assert res_b.ok, res_b
+    envelope = rp.body(res_b.task_md)
+    assert f"upstream_runs: step-a={step_a_run_id}" in envelope
+    assert "replan_source_run: old@2026-11-17T00:00:00Z" in envelope
+    assert "## 上游只读证据引用" in envelope
+    assert "- `.agenticdoc/demo/evidence/build/pm-acceptance.md`" in envelope
+    assert envelope.count("evidence/build/pm-acceptance.md") == 1  # deduplicated
+    assert secret_marker not in envelope  # path only, never inlined
+    assert (key / "tasks/step-b.md").read_bytes() == step_b_bytes_before  # frozen card untouched
+    assert len(list((key / "evidence/replan").glob("*.json"))) == replan_count_before  # zero extra replan
+
+
+@pytest.mark.parametrize("bad_refs,expected", [
+    (["evidence/missing.md"], "context-refs-invalid"),
+    (["evidence/../spec.md"], "context-refs-invalid"),
+    (["tasks/step-a.md"], "context-refs-invalid"),
+    (["/etc/passwd"], "context-refs-invalid"),
+    ([f"evidence/f{i}.md" for i in range(6)], "context-refs-limit"),
+])
+def test_context_refs_rejects_invalid_and_oversized_with_zero_side_effects(fixture, bad_refs, expected):
+    project, key, _, _ = fixture
+    for i in range(6):
+        put(key / f"evidence/f{i}.md", f"evidence {i}\n")
+    inspected = tool(project, "inspect", task="old")
+    args = {name: inspected[name] for name in ("issue", "snapshot")}
+    only = {**unit("only", "AC-001"), "markdown": card("only", "AC-001 AC-002"), "covers": ["AC-001", "AC-002"]}
+    plan = {"action": "narrow", "reason": "single unit", "units": [only]}
+    prepared = tool(project, "preview", **args, plan=plan)
+    tool(project, "apply", **args, version=prepared["version"])
+
+    rows_before = mw_common.parse_workers_file(mw_common.workers_path(project))
+    res = dispatch.dispatch(
+        project, "demo", "only", "phase-writer", "go",
+        loop="execute", attempt=1, context_refs=bad_refs,
+    )
+    assert res.ok is False
+    assert res.reason.startswith(expected)
+    assert not (key / "workers" / dispatch.task_key_for("demo", "only")).exists()
+    assert mw_common.parse_workers_file(mw_common.workers_path(project)) == rows_before
+
+
+def test_drift_error_codes_distinguish_frozen_modification_and_hash_race(fixture):
+    project, key, _, _ = fixture
+    inspected = tool(project, "inspect", task="old")
+    args = {name: inspected[name] for name in ("issue", "snapshot")}
+    only = {**unit("only", "AC-001"), "markdown": card("only", "AC-001 AC-002"), "covers": ["AC-001", "AC-002"]}
+    plan = {"action": "narrow", "reason": "single unit", "units": [only]}
+    prepared = tool(project, "preview", **args, plan=plan)
+    tool(project, "apply", **args, version=prepared["version"])
+
+    # Stale card_hash while file matches frozen text -> card-concurrent-change.
+    assert rp.admission(project, "demo", "demo-only", "tasks/only.md", card_hash="0" * 64) == "card-concurrent-change"
+
+    # Hand-editing the frozen card -> frozen-card-modified with actionable L0 hint.
+    put(key / "tasks/only.md", rp.body(key / "tasks/only.md") + "\n# hand edit\n")
+    assert rp.admission(project, "demo", "demo-only", "tasks/only.md") == "frozen-card-modified"
+    res = dispatch.dispatch(project, "demo", "only", "phase-writer", "go", loop="execute", attempt=1)
+    assert res.ok is False
+    assert res.reason == "frozen-card-modified"
+    assert "context_refs" in res.detail
+
+
+def test_block_list_depends_on_prefix_alias_and_validate_context_refs_cli(tmp_path):
+    """AC-001/AC-002/AC-003: block-list depends_on + T-001 prefix alias + validate-context-refs SSOT CLI."""
+    project = tmp_path.resolve()
+    key = project / ".agenticdoc" / "lite"
+    put(key.parent / "target.yml", "active: single\n")
+    put(key.parent / "_index.parallel", "| lite | active | EXECUTE | codex | | | now |\n")
+    put(key / "tasks/T-001-prep.md", card("T-001-prep", "AC-001"))
+    put(
+        key / "tasks/T-002-run.md",
+        "type: coding\ntimeout: 8\ndepends_on:\n  - T-001\n\n## 上下文\n.agenticdoc/goal.md:1\n"
+        "## 要求\nAC-002 run\n## 交付格式\nresult.json\n## 写入允许面\n- src/run.py\n"
+        "## 写入禁止面\n其它\n## 验收命令\npython -m unittest\n## 改动历史\nfirst\n",
+    )
+    put(key / "evidence/prep/ok.md", "AC-001 PASS\n")
+
+    # Before T-001-prep finishes, T-002-run is blocked.
+    statuses_before = rp.card_status_map(project, key, [], [])
+    assert statuses_before["T-001-prep"] == "ready"
+    assert statuses_before["T-002-run"] == "blocked"
+
+    # Complete T-001-prep with a real run_id.
+    wdir = key / "workers" / "t001"
+    run_id = "t001@2026-12-13T01:00:00Z"
+    put(wdir / "task.md", "type: coding\ncard_path: tasks/T-001-prep.md\ntimeout: 8\n")
+    put(wdir / "run.json", json.dumps({
+        "run_id": run_id, "owner_key": "lite", "task_key": "t001", "status": "done",
+        "started_at": "2026-12-13T01:00:00Z", "ended_at": "2026-12-13T01:01:00Z",
+    }))
+    mw_common.upsert_worker_row(mw_common.workers_path(project), {
+        "task_key": "t001", "status": "done", "task_path": str(wdir / "task.md"), "cli": "pi",
+        "provider": "timi", "dispatched_at": "2026-12-13T01:00:00Z", "updated_at": "2026-12-13T01:01:00Z",
+        "model": "", "origin": "manual",
+    })
+
+    statuses_after = rp.card_status_map(project, key, [], rp.worker_rows(project, "lite"))
+    assert statuses_after["T-002-run"] == "ready"
+    adm = cli(project, "admission", key="lite", task="t002", card="tasks/T-002-run.md", include_envelope=True)
+    assert adm["ok"] is True, adm
+    assert adm["envelope"]["upstream_runs"] == [{"card": "T-001", "run_id": run_id}]
+
+    # validate-context-refs CLI SSOT.
+    ok_refs = cli(project, "validate-context-refs", key="lite", context_refs=["evidence/prep/ok.md"])
+    assert ok_refs == {"ok": True, "refs": [".agenticdoc/lite/evidence/prep/ok.md"]}
+    bad_refs = cli(project, "validate-context-refs", key="lite", context_refs=["evidence/../tasks/T-001-prep.md"])
+    assert bad_refs["ok"] is False
+    assert bad_refs["reason"].startswith("context-refs-invalid")
+
+
+def test_direct_exec_takeover_annotates_upstream_evidence_in_lineage(fixture):
+    """AC-001: dependency satisfied via direct-exec evidence takeover is annotated as evidence:<path>."""
+    project, key, _, _ = fixture
+    inspected = tool(project, "inspect", task="old")
+    args = {name: inspected[name] for name in ("issue", "snapshot")}
+    plan = {
+        "action": "split",
+        "reason": "split a and b",
+        "units": [unit("step-a", "AC-001"), unit("step-b", "AC-002", ["step-a"])],
+    }
+    prepared = tool(project, "preview", **args, plan=plan)
+    tool(project, "apply", **args, version=prepared["version"])
+
+    # PM takes over unstarted step-a with PASS evidence.
+    put(key / "evidence/takeover.md", "- AC-001: PASS verified by PM\n")
+    insp_a = tool(project, "inspect", task="step-a")
+    takeover_plan = {
+        "action": "direct-exec",
+        "reason": "PM completed step-a directly with PASS evidence",
+        "retained": {"AC-001": "evidence/takeover.md"},
+        "units": [],
+    }
+    prev_a = tool(project, "preview", issue=insp_a["issue"], snapshot=insp_a["snapshot"], plan=takeover_plan)
+    tool(project, "apply", issue=insp_a["issue"], snapshot=insp_a["snapshot"], version=prev_a["version"])
+
+    adm = cli(project, "admission", task="demo-step-b", card="tasks/step-b.md", include_envelope=True)
+    assert adm["ok"] is True, adm
+    assert adm["envelope"]["upstream_runs"] == [{"card": "step-a", "run_id": "evidence:evidence/takeover.md"}]
+
+
+def test_mw_lite_dispatch_forwards_context_refs_to_codex_dispatch(tmp_path, monkeypatch):
+    """AC-002: mw_lite.dispatch forwards context_refs into codex_dispatch.mjs payload."""
+    import mw_lite
+
+    project = tmp_path.resolve()
+    key = project / ".agenticdoc" / "lite-ctx"
+    put(key.parent / "target.yml", "active: single\n")
+    mw_lite.lite_transition(project, "lite-ctx", "init", claim_id="codex", workflow="mw-lite")
+    doc_path = key / "mw_lite.md"
+    put(
+        doc_path,
+        "# lite-ctx\n\n"
+        "- Workflow: mw-lite\n- Key: lite-ctx\n- Phase: SPEC\n- Claim-Id: codex\n- Status: active\n\n"
+        "## 目标\n验证 context_refs 透传。\n\n## 范围\n单工作区测试。\n\n"
+        "## 验收标准\n- AC-001: 透传成功。\n\n## 接续须知\n准备派发。\n",
+    )
+    mw_lite.lite_transition(project, "lite-ctx", "advance", phase="EXECUTE", claim_id="codex", workflow="mw-lite")
+    put(key / "evidence/prev.md", "ok\n")
+    put(
+        key / "tasks/T-01.md",
+        "type: coding\n\n## 上下文\n.agenticdoc/goal.md:1\n## 要求\nAC-001\n## 交付格式\noutput.md\n"
+        "## 写入允许面\n- src/a.py\n## 写入禁止面\n其它\n## 验收命令\n```json\n[\"python\", \"-V\"]\n```\n## 改动历史\nv1\n",
+    )
+
+    captured = {}
+
+    def fake_run(cmd, **kwargs):
+        captured["payload"] = json.loads(kwargs["input"])
+        task_key = captured["payload"]["task_key"]
+        mw_common.upsert_worker_row(mw_common.workers_path(project), {
+            "task_key": task_key, "status": "pending",
+            "task_path": str(key / "workers" / task_key / "task.md"),
+            "cli": "pi", "provider": "timi", "dispatched_at": "2026-12-13T01:00:00Z",
+            "updated_at": "2026-12-13T01:00:00Z", "model": "", "origin": "manual",
+        })
+        return type("Proc", (), {"returncode": 0, "stdout": "Dispatched", "stderr": ""})()
+
+    monkeypatch.setattr(mw_lite.subprocess, "run", fake_run)
+    res = mw_lite.dispatch(
+        project, "lite-ctx", "T-01", "cx-test-01", "codex",
+        context_refs=["evidence/prev.md"],
+    )
+    assert res["reused"] is False
+    assert captured["payload"]["context_refs"] == ["evidence/prev.md"]

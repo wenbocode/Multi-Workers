@@ -6,6 +6,7 @@ import type { ExtensionAPI } from "../../../core/extensions/types.ts";
 import { formatKeyGoalReanchor } from "../shared/key-goal.ts";
 import { findMwPy, PYTHON_EXE } from "../shared/mw-runner.ts";
 import { agenticdocRoot } from "../shared/paths.ts";
+import { parseCardDependsOn } from "./parallel-frontier.ts";
 
 export function requestReplan(project: string, args: Record<string, unknown>): Record<string, unknown> {
 	const mw = findMwPy();
@@ -27,6 +28,98 @@ export function requestReplan(project: string, args: Record<string, unknown>): R
 	return { ok: false, reason: "invalid replan response" };
 }
 
+export interface ReplanEnvelopeLineage {
+	upstreamRuns: Array<{ card: string; run_id: string }>;
+	replanSourceRun?: string;
+}
+
+export interface ReplanAdmissionResult {
+	reason?: string;
+	detail?: string;
+	envelope?: ReplanEnvelopeLineage;
+}
+
+function cardDeclaresDependsOn(keyDir: string, card: string): boolean {
+	if (!card || !card.startsWith("tasks/")) return false;
+	try {
+		const text = fs.readFileSync(path.join(keyDir, card), "utf8");
+		return parseCardDependsOn(text).length > 0;
+	} catch {
+		return false;
+	}
+}
+
+export function validateContextRefsViaPython(
+	project: string,
+	ownerKey: string,
+	refs: string[] | undefined,
+): { ok: true; refs: string[] } | { ok: false; reason: string } {
+	if (refs === undefined || refs.length === 0) return { ok: true, refs: [] };
+	const result = requestReplan(project, {
+		operation: "validate-context-refs",
+		key: ownerKey,
+		context_refs: refs,
+	});
+	if (result.ok === true && Array.isArray(result.refs)) {
+		return {
+			ok: true,
+			refs: result.refs.filter((item): item is string => typeof item === "string"),
+		};
+	}
+	return { ok: false, reason: String(result.reason ?? "context-refs-invalid: validation unavailable") };
+}
+
+export function replanAdmissionWithEnvelope(
+	project: string,
+	key: string,
+	task: string,
+	card: string,
+	hash: string,
+	hasFailure: boolean,
+	supersedes?: string,
+): ReplanAdmissionResult {
+	const keyDir = path.join(project, ".agenticdoc", key);
+	if (
+		!hasFailure &&
+		!cardDeclaresDependsOn(keyDir, card) &&
+		!fs.existsSync(path.join(keyDir, "spec.md")) &&
+		!fs.existsSync(path.join(keyDir, "scope-review.json")) &&
+		!fs.existsSync(path.join(keyDir, "evidence", "replan"))
+	)
+		return {};
+	const result = requestReplan(project, {
+		operation: "admission",
+		key,
+		task,
+		card,
+		card_hash: hash,
+		supersedes,
+		include_envelope: true,
+	});
+	if (result.ok !== true) {
+		const reason = String(result.reason ?? "replan admission unavailable");
+		const detail = typeof result.detail === "string" && result.detail.trim() ? result.detail : undefined;
+		return { reason, detail };
+	}
+	const rawEnv = result.envelope;
+	if (typeof rawEnv !== "object" || rawEnv === null) return {};
+	const env = rawEnv as { upstream_runs?: unknown; replan_source_run?: unknown };
+	const upstreamRuns = Array.isArray(env.upstream_runs)
+		? env.upstream_runs.filter(
+				(item): item is { card: string; run_id: string } =>
+					typeof item === "object" &&
+					item !== null &&
+					typeof (item as { card?: unknown }).card === "string" &&
+					typeof (item as { run_id?: unknown }).run_id === "string",
+			)
+		: [];
+	const replanSourceRun =
+		typeof env.replan_source_run === "string" && env.replan_source_run.trim()
+			? env.replan_source_run.trim()
+			: undefined;
+	return { envelope: { upstreamRuns, replanSourceRun } };
+}
+
 export function replanAdmission(
 	project: string,
 	key: string,
@@ -36,16 +129,7 @@ export function replanAdmission(
 	hasFailure: boolean,
 	supersedes?: string,
 ) {
-	const keyDir = path.join(project, ".agenticdoc", key);
-	if (
-		!hasFailure &&
-		!fs.existsSync(path.join(keyDir, "spec.md")) &&
-		!fs.existsSync(path.join(keyDir, "scope-review.json")) &&
-		!fs.existsSync(path.join(keyDir, "evidence", "replan"))
-	)
-		return;
-	const result = requestReplan(project, { operation: "admission", key, task, card, card_hash: hash, supersedes });
-	return result.ok === true ? undefined : String(result.reason ?? "replan admission unavailable");
+	return replanAdmissionWithEnvelope(project, key, task, card, hash, hasFailure, supersedes).reason;
 }
 
 const unit = Type.Object({

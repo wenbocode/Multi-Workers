@@ -9,7 +9,12 @@ import {
 	parseCardDependsOn,
 } from "../../src/extensions/agent-team-loop/pm/parallel-frontier.ts";
 import { PARALLEL_PLAN_PROTOCOL } from "../../src/extensions/agent-team-loop/pm/pm-orchestrator.ts";
-import { registerWorkerTools, windowClaimId } from "../../src/extensions/agent-team-loop/pm/ui-bridge.ts";
+import { replanAdmissionWithEnvelope } from "../../src/extensions/agent-team-loop/pm/replan.ts";
+import {
+	registerWorkerTools,
+	validateContextRefs,
+	windowClaimId,
+} from "../../src/extensions/agent-team-loop/pm/ui-bridge.ts";
 import { AckStore } from "../../src/extensions/agent-team-loop/shared/ack-store.ts";
 import { IndexStore } from "../../src/extensions/agent-team-loop/shared/index-store.ts";
 import { WorkerStore } from "../../src/extensions/agent-team-loop/shared/worker-store.ts";
@@ -213,5 +218,108 @@ describe("upfront maximum-parallelism protocol and receipt hint", () => {
 		const workerStore = new WorkerStore(agenticdocRoot);
 		expect(computeReadyParallelCards({ projectDir, agenticdocRoot, ownerKey: key, workerStore })).toEqual([]);
 		expect(parallelReadyReceiptLine({ projectDir, agenticdocRoot, ownerKey: key, workerStore })).toBe("");
+	});
+
+	it("excludes cards superseded by an applied non-schedule replan from ready frontier", () => {
+		const projectDir = mkdtemp();
+		const key = "k";
+		const agenticdocRoot = path.join(projectDir, ".agenticdoc");
+		const keyDir = path.join(agenticdocRoot, key);
+		const tasksDir = path.join(keyDir, "tasks");
+		const replanDir = path.join(keyDir, "evidence", "replan");
+		fs.mkdirSync(tasksDir, { recursive: true });
+		fs.mkdirSync(replanDir, { recursive: true });
+
+		writeResearchCard(path.join(tasksDir, "T-002b-old.md"), { key, evidence: "evidence/old.md", dependsOn: "[]" });
+		writeResearchCard(path.join(tasksDir, "T-002c-new.md"), { key, evidence: "evidence/new.md", dependsOn: "[]" });
+		fs.writeFileSync(
+			path.join(replanDir, "issue-1.json"),
+			JSON.stringify({
+				id: "issue-1",
+				state: "applied",
+				source: { task: "T-002b-old", status: "unstarted", card: "tasks/t-002b-old.md" },
+				plan: { action: "narrow", units: [{ id: "T-002c-new", depends_on: [] }] },
+			}),
+			"utf8",
+		);
+
+		const workerStore = new WorkerStore(agenticdocRoot);
+		expect(computeReadyParallelCards({ projectDir, agenticdocRoot, ownerKey: key, workerStore })).toEqual([
+			"T-002c-new",
+		]);
+	});
+
+	it("validates L0 context_refs strictly under .agenticdoc/<key>/evidence/ with cap 5", () => {
+		const projectDir = mkdtemp();
+		const key = "k";
+		const agenticdocRoot = path.join(projectDir, ".agenticdoc");
+		const evDir = path.join(agenticdocRoot, key, "evidence", "build");
+		fs.mkdirSync(evDir, { recursive: true });
+		for (let i = 0; i < 6; i++) {
+			fs.writeFileSync(path.join(evDir, `e${i}.md`), `ok ${i}\n`, "utf8");
+		}
+		fs.writeFileSync(path.join(agenticdocRoot, key, "spec.md"), "spec\n", "utf8");
+
+		const ok = validateContextRefs(agenticdocRoot, key, [
+			"evidence/build/e0.md",
+			`.agenticdoc/${key}/evidence/build/e0.md`,
+			"evidence/build/e1.md",
+		]);
+		expect(ok).toEqual({
+			ok: true,
+			refs: [`.agenticdoc/${key}/evidence/build/e0.md`, `.agenticdoc/${key}/evidence/build/e1.md`],
+		});
+
+		expect(validateContextRefs(agenticdocRoot, key, ["evidence/build/missing.md"]).ok).toBe(false);
+		expect(validateContextRefs(agenticdocRoot, key, ["evidence/../spec.md"]).ok).toBe(false);
+		expect(validateContextRefs(agenticdocRoot, key, ["/abs/file.md"]).ok).toBe(false);
+		expect(
+			validateContextRefs(
+				agenticdocRoot,
+				key,
+				Array.from({ length: 6 }, (_, i) => `evidence/build/e${i}.md`),
+			).ok,
+		).toBe(false);
+	});
+
+	it("resolves upstream_runs for non-SDD keys (without spec.md) when card declares depends_on", async () => {
+		const projectDir = mkdtemp();
+		const key = "mw-lite-k";
+		const agenticdocRoot = path.join(projectDir, ".agenticdoc");
+		const keyDir = path.join(agenticdocRoot, key);
+		const tasksDir = path.join(keyDir, "tasks");
+		const w1Dir = path.join(keyDir, "workers", "t1");
+		fs.mkdirSync(tasksDir, { recursive: true });
+		fs.mkdirSync(w1Dir, { recursive: true });
+
+		writeResearchCard(path.join(tasksDir, "T-001-prep.md"), { key, evidence: "evidence/a.md", dependsOn: "[]" });
+		writeResearchCard(path.join(tasksDir, "T-002-run.md"), {
+			key,
+			evidence: "evidence/b.md",
+			dependsOn: "[T-001-prep]",
+		});
+		const runId = "t1@2026-12-13T01:00:00Z";
+		fs.writeFileSync(path.join(w1Dir, "task.md"), "type: research\ncard_path: tasks/T-001-prep.md\n", "utf8");
+		fs.writeFileSync(
+			path.join(w1Dir, "run.json"),
+			JSON.stringify({ run_id: runId, owner_key: key, task_key: "t1", status: "done" }),
+			"utf8",
+		);
+		const workerStore = new WorkerStore(agenticdocRoot);
+		await workerStore.upsert({
+			taskKey: "t1",
+			status: "done",
+			cli: "pi",
+			provider: "timi",
+			model: "",
+			taskPath: path.join(w1Dir, "task.md"),
+			dispatchedAt: "2026-12-13T01:00:00Z",
+			updatedAt: "2026-12-13T01:01:00Z",
+		});
+
+		// No spec.md, no scope-review.json, no evidence/replan, no failed rows.
+		const adm = replanAdmissionWithEnvelope(projectDir, key, "t2", "tasks/T-002-run.md", "", false);
+		expect(adm.reason).toBeUndefined();
+		expect(adm.envelope?.upstreamRuns).toEqual([{ card: "T-001-prep", run_id: runId }]);
 	});
 });

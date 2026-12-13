@@ -527,7 +527,14 @@ def dispatch_lock(project: Path, task: str):
         yield
 
 
-def dispatch(project: Path, key: str, stem: str, task: str, claim_id: str) -> dict:
+def dispatch(
+    project: Path,
+    key: str,
+    stem: str,
+    task: str,
+    claim_id: str,
+    context_refs: list[str] | None = None,
+) -> dict:
     card = child(project, ".agenticdoc", key, "tasks", stem + ".md")
     card_text = card.read_text(encoding="utf-8")
     acceptance_argv(card_text)
@@ -565,6 +572,8 @@ def dispatch(project: Path, key: str, stem: str, task: str, claim_id: str) -> di
             "key": key, "task_key": task, "card_path": str(card), "cli": "pi", "type": task_type,
             "description": f"{assignment}\nPM verification cwd: {json.dumps(workspace)}",
         }
+        if context_refs:
+            payload["context_refs"] = list(context_refs)
         if lite:
             payload.update(workflow=active_workflow, claim_id=claim_id)
         proc = subprocess.run(
@@ -857,6 +866,14 @@ def run_cli(*, default_workflow: str = LITE_WORKFLOW, default_claim_id: str = DE
                 default=default_claim_id,
                 help=f"ClaimId for lightweight tasks (default: {default_claim_id}); existing ClaimId for SDD",
             )
+        if action == "dispatch":
+            command.add_argument(
+                "--context-ref",
+                action="append",
+                default=[],
+                dest="context_refs",
+                help="Optional read-only evidence path under .agenticdoc/<key>/evidence/ (repeatable, max 5)",
+            )
         if action in {"verify", "check"}:
             command.add_argument("--ac", action="append", default=[], help="Acceptance criterion verified by this command")
             command.add_argument("argv", nargs=argparse.REMAINDER, help="-- PROGRAM ARG ... from the dispatched card")
@@ -928,7 +945,7 @@ def run_cli(*, default_workflow: str = LITE_WORKFLOW, default_claim_id: str = DE
                     else f"pm-{len(key)}-{key}-{stem}"
                 )
                 if args.action == "dispatch":
-                    result = dispatch(project, key, stem, task, args.claim_id)
+                    result = dispatch(project, key, stem, task, args.claim_id, context_refs=args.context_refs)
                 else:
                     argv = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
                     result, code = verify(project, key_dir, task, args.claim_id, argv, args.ac)

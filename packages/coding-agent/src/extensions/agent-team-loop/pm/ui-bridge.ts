@@ -102,7 +102,7 @@ import {
 import { RECOVERY_CONTRACT_HEADING, recoveryContractSection } from "../worker/output-sections.ts";
 import { isSameOrUnder } from "../worker/read-scope.ts";
 import { runPlanModeCommand } from "./plan-mode-command.ts";
-import { registerReplanTool } from "./replan.ts";
+import { type ReplanEnvelopeLineage, registerReplanTool, validateContextRefsViaPython } from "./replan.ts";
 import { registerTrim } from "./trim.ts";
 
 // W1 (mw-worker-output-contract): shape classification and the basename
@@ -3102,6 +3102,37 @@ export function renderWriteFaceLine(entries: readonly string[]): string {
  * `dispatch.py::render_write_face_line` (a declared-but-empty section renders
  * the `-` undeclared marker; the block-list carrier is used when an entry
  * contains `,`). A card without the section keeps the pre-W-08 bytes. */
+export function validateContextRefs(
+	agenticdocRoot: string,
+	ownerKey: string,
+	refs: string[] | undefined,
+): { ok: true; refs: string[] } | { ok: false; reason: string } {
+	return validateContextRefsViaPython(path.dirname(agenticdocRoot), ownerKey, refs);
+}
+
+function renderContextRefsSection(refs: string[] | undefined): string {
+	if (!refs || refs.length === 0) return "";
+	const bullets = refs.map((ref) => `- \`${ref}\``).join("\n");
+	return (
+		"## 上游只读证据引用\n" +
+		"以下路径由宿主在 L0 派发时附加，仅作上游事实参考；与冻结任务卡冲突时一律以冻结任务卡为准，" +
+		`不得跳过 AC/FLOW/VC 或突破 \`write_face\`：\n${bullets}`
+	);
+}
+
+function mergeRuntimeLineageHeader(frontmatter: string, lineage: ReplanEnvelopeLineage | undefined): string {
+	if (!lineage) return frontmatter;
+	const extra: string[] = [];
+	const upstream = lineage.upstreamRuns
+		.filter((item) => item.card && item.run_id)
+		.map((item) => `${item.card}=${item.run_id}`)
+		.join(", ");
+	if (upstream) extra.push(`upstream_runs: ${upstream}`);
+	if (lineage.replanSourceRun) extra.push(`replan_source_run: ${lineage.replanSourceRun}`);
+	if (extra.length === 0) return frontmatter;
+	return `${frontmatter.replace(/\r?\n$/, "")}\n${extra.join("\n")}\n`;
+}
+
 function mergeCardHeader(frontmatter: string, cardPath: string, cardSha256: string, sections: CardSections): string {
 	const header = frontmatter.replace(/\r?\n$/, "");
 	const writeFaceEntries = cardWriteFaceEntries(sections);
@@ -3523,6 +3554,10 @@ export function writeDispatchTaskMd(
 		/** `l2_read_byte_cap` value from `claimBudgetCaps`, same rule as
 		 * {@link readFileCap}. */
 		readByteCap?: number;
+		/** Host-resolved runtime lineage (upstream completed runs + replan source). */
+		lineage?: ReplanEnvelopeLineage;
+		/** Validated read-only L0 dispatch evidence paths under `.agenticdoc/<key>/evidence/`. */
+		contextRefs?: string[];
 	},
 ): { ok: true; path: string; injected: boolean } {
 	let frontmatter = mergeAllowForeignWrite(
@@ -3535,13 +3570,16 @@ export function writeDispatchTaskMd(
 	if (input.card) {
 		frontmatter = mergeCardHeader(frontmatter, input.card.headerPath, input.card.sha256, input.card.sections);
 	}
+	frontmatter = mergeRuntimeLineageHeader(frontmatter, input.lineage);
 	// T-08: merge chain end — the decision id is the last head line, so the
 	// existing `card_path:` / `write_face:` positions other suites pin stay fixed.
 	frontmatter = mergeDecisionHeader(frontmatter, input.decision);
 	const taskDir = workerTaskDir(deps.agenticdocRoot, deps.ownerKey, input.taskKey);
 	fs.mkdirSync(taskDir, { recursive: true });
 	const taskMdPath = path.join(taskDir, "task.md");
-	const body = input.card ? applyCardSeedSections(input.body, input.card.sections) : input.body;
+	const seedBody = input.card ? applyCardSeedSections(input.body, input.card.sections) : input.body;
+	const refsSection = renderContextRefsSection(input.contextRefs);
+	const body = refsSection ? `${seedBody.trimEnd()}\n\n${refsSection}` : seedBody;
 	const plain = `${frontmatter}\n${body}\n`;
 	const content = input.injectWriteSurface ? applyWriteSurfaceContract(plain, input.type, input.writeScope) : plain;
 	fs.writeFileSync(taskMdPath, content, "utf8");
@@ -3604,8 +3642,14 @@ export function registerWorkerTools(
 			card_path: Type.String({
 				description:
 					"REQUIRED. Path to the dispatch card (task book) this worker is generated from — relative to the repo root or absolute, e.g. '.agenticdoc/<key>/tasks/T-02-slug.md'. The card must carry the dispatch envelope (type + 上下文 / 要求 / 交付格式), the per-type extras (coding: 写入允许面/写入禁止面/验收命令/改动历史; research: 唯一证据文件; review: 审计目标/未覆盖面声明), and the seed minimum (a goal.md reference plus at least one path:line reference); an incomplete or missing card refuses the dispatch with zero side effects. The card's envelope, extras and context are injected as the seed (not an upper bound on what the worker may read) and recorded via card_path/card_sha256 in task.md for traceability. " +
-					"For a worker successor, set parent_worker_run in the card header to the exact run_id from the PM terminal readback.",
+					"For worker-deadline recovery or L1 amend cards, set parent_worker_run in the card header to the exact failed/timed-out run_id; ordinary depends_on successors do not set or hand-edit parent_worker_run (the host resolves upstream_runs automatically at dispatch).",
 			}),
+			context_refs: Type.Optional(
+				Type.Array(Type.String(), {
+					description:
+						"Optional read-only evidence file paths under .agenticdoc/<key>/evidence/ (at most 5) to attach to the runtime envelope on L0 dispatch without editing frozen cards. Paths only — never overrides frozen card write_face, acceptance commands, or AC/FLOW/VC.",
+				}),
+			),
 			description: Type.String({
 				description: "Full task description and instructions for the worker agent.",
 			}),
@@ -3657,6 +3701,7 @@ export function registerWorkerTools(
 				task_key,
 				decision_preparation,
 				card_path,
+				context_refs,
 				description,
 				cli = "pi",
 				model,
@@ -3669,6 +3714,7 @@ export function registerWorkerTools(
 				task_key: string;
 				decision_preparation?: DecisionPreparation;
 				card_path: string;
+				context_refs?: string[];
 				description: string;
 				cli?: string;
 				model?: string;
@@ -3697,6 +3743,11 @@ export function registerWorkerTools(
 			}
 			const refusal = adapted?.ok ? null : foreignLiveClaimRefusal(indexStore, ownerKey);
 			if (refusal) return { content: [{ type: "text", text: refusal }], details: undefined };
+
+			const contextRefsCheck = validateContextRefs(agenticdocRoot, ownerKey, context_refs);
+			if (!contextRefsCheck.ok) {
+				return { content: [{ type: "text", text: contextRefsCheck.reason }], details: undefined };
+			}
 
 			const validCli = ["pi", "claude", "codex"];
 			if (!validCli.includes(cli)) {
@@ -3875,7 +3926,7 @@ export function registerWorkerTools(
 			}
 
 			let published = false;
-			const publish = () => {
+			const publish = (lineage?: ReplanEnvelopeLineage) => {
 				writeDispatchTaskMd(
 					{ agenticdocRoot, ownerKey },
 					{
@@ -3893,6 +3944,8 @@ export function registerWorkerTools(
 						injectWriteSurface: writelessRole,
 						allowForeignWrite,
 						card: { headerPath: cardGate.headerPath, sha256: cardGate.sha256, sections: cardGate.sections },
+						lineage,
+						contextRefs: contextRefsCheck.refs,
 						// T-08/T-04c: the decision this dispatch ADOPTED (D-041). `suggest` and
 						// unavailable advice carry no decision, so the bytes stay pre-T-08.
 						decision: modelPlan.triage?.decision,
@@ -4358,12 +4411,20 @@ export function registerWorkerCommands(
 			let typeArg = "";
 			let keyArg = "";
 			let cardArg = "";
+			const contextRefsArg: string[] = [];
 			let imagesArg: "yes" | "no" | undefined;
 			let allowForeignWriteArg = false;
 			while (
-				["--card", "--model", "--type", "--reason", "--key", "--images", "--allow-foreign-write"].includes(
-					parts[idx] ?? "",
-				)
+				[
+					"--card",
+					"--context-ref",
+					"--model",
+					"--type",
+					"--reason",
+					"--key",
+					"--images",
+					"--allow-foreign-write",
+				].includes(parts[idx] ?? "")
 			) {
 				const flag = parts[idx];
 				if (flag === "--allow-foreign-write") {
@@ -4378,6 +4439,7 @@ export function registerWorkerCommands(
 					return;
 				}
 				if (flag === "--card") cardArg = value;
+				else if (flag === "--context-ref") contextRefsArg.push(value);
 				else if (flag === "--model") model = value;
 				else if (flag === "--type") typeArg = value;
 				else if (flag === "--reason") modelReason = value;
@@ -4424,6 +4486,11 @@ export function registerWorkerCommands(
 			const crossKeyRefusal = foreignLiveClaimRefusal(indexStore, ownerKey);
 			if (crossKeyRefusal) {
 				ctx.ui.notify(crossKeyRefusal, "warning");
+				return;
+			}
+			const contextRefsCheck = validateContextRefs(agenticdocRoot, ownerKey, contextRefsArg);
+			if (!contextRefsCheck.ok) {
+				ctx.ui.notify(contextRefsCheck.reason, "warning");
 				return;
 			}
 			const cardInput = { cardPath: cardArg, ownerKey, agenticdocRoot, projectDir };
@@ -4530,7 +4597,7 @@ export function registerWorkerCommands(
 			// DP-1 ledger + (on disagreement) the one PM wake for this dispatch.
 			emitDispatchTriage(pi, agenticdocRoot, modelPlan.triage);
 			let published = false;
-			const publish = () => {
+			const publish = (lineage?: ReplanEnvelopeLineage) => {
 				writeDispatchTaskMd(
 					{ agenticdocRoot, ownerKey },
 					{
@@ -4547,6 +4614,8 @@ export function registerWorkerCommands(
 						injectWriteSurface: writelessRole,
 						allowForeignWrite: allowForeignWriteArg,
 						card: { headerPath: cardGate.headerPath, sha256: cardGate.sha256, sections: cardGate.sections },
+						lineage,
+						contextRefs: contextRefsCheck.refs,
 						// T-08/T-04c: the decision this dispatch ADOPTED (D-041). `suggest` and
 						// unavailable advice carry no decision, so the bytes stay pre-T-08.
 						decision: modelPlan.triage?.decision,

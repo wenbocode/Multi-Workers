@@ -12,6 +12,13 @@
 
 正常接续、worker 成功和继续派发现有任务沿用当前计划，不例行调用重规划。剩余工作确需调整、重派被 `replan-required` 拒绝或用户要求重划时，优先检查具体 `task`。同一任务证据未变时复用已有 `issue` / `snapshot`；只有提出计划变更才调用 `preview`，来源变化或工具报告快照失效后重新检查。
 
+### 静态契约与运行信封分离
+
+- `tasks/<card>.md` 是静态契约，由 PLAN 或 `replan_tasks apply` 冻结；`workers/<task>/task.md` 是宿主每次派发时合成的运行信封。
+- 非 `worker-deadline`、非 L1 `amend` 的普通后继卡不在表头手写或修改 `parent_worker_run`；前置 `depends_on`（支持行内列表、YAML 块列表与 `T-001` 前缀别名）完成后直接 L0 派发，宿主自动解析经 `card_sha256` 校验的 `upstream_runs`（`direct-exec` 证据接手标为 `evidence:<path>`）与 `replan_source_run` 并注入运行信封。
+- L0 派发可通过可选参数 `context_refs`（`dispatch_worker` 的 `context_refs`、`/worker --context-ref`、`codex_pm.py`/`mw_lite.py dispatch --context-ref`）附加最多 5 条本 key `.agenticdoc/<key>/evidence/**` 下的只读证据路径；校验由 Python 单一事实源执行，宿主仅写入路径与只读约束声明，不内联正文、不修改冻结卡，也不得覆写 `write_face`、验收命令或 AC/FLOW/VC。
+- 被已 `applied` / `publishing` 非 `schedule` replan 替代的源卡状态收敛为 `superseded`，自动移出 `ready` 集合与 `[parallel]` 提示；key 级 `inspect(section="cards")` 每项返回 `{"card": "<stem>", "status": "<status>"}`。冻结卡漂移拆分为 `frozen-card-modified`（正文偏离冻结版本）与 `card-concurrent-change`（派发期 `card_hash` 竞态）。
+
 ## 三级重规划（L0 / L1 / L2）
 
 | 层级 | 触发 | PM 动作 |
