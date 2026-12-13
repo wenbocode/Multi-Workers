@@ -33,6 +33,7 @@ const UBT_ARTIFACT_SUFFIXES = [
 	"Engine/Saved",
 	"Engine/DerivedDataCache",
 	"Engine/Programs/UnrealBuildTool",
+	"Engine/Programs/AutomationTool/Saved",
 	...["Win64", "Linux", "LinuxArm64", "Mac", "DotNET"].map((platform) => `Engine/Binaries/${platform}`),
 ];
 const UBT_POLICY_LINES = [

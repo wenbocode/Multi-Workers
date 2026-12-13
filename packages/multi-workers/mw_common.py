@@ -6596,6 +6596,7 @@ ENGINE_BUILD_ARTIFACT_SUFFIXES = (
     ("Engine", "Saved"),
     ("Engine", "DerivedDataCache"),
     ("Engine", "Programs", "UnrealBuildTool"),
+    ("Engine", "Programs", "AutomationTool", "Saved"),
     *(("Engine", "Binaries", platform) for platform in ("Win64", "Linux", "LinuxArm64", "Mac", "DotNET")),
 )
 

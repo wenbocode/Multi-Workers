@@ -21,6 +21,7 @@ ARTIFACT_SUFFIXES = (
     "Engine/Saved",
     "Engine/DerivedDataCache",
     "Engine/Programs/UnrealBuildTool",
+    "Engine/Programs/AutomationTool/Saved",
     *(f"Engine/Binaries/{name}" for name in ("Win64", "Linux", "LinuxArm64", "Mac", "DotNET")),
 )
 
@@ -46,6 +47,7 @@ DENIED_ENTRIES = (
     "Engine/Config/BaseEngine.ini",
     "Engine/Binaries/ThirdParty/SDK.dll",
     "Engine/Plugins/Example/Source/Feature.cpp",
+    "Engine/Programs/AutomationTool/Scripts/BuildPlugin.cs",
     "Engine/InstalledBuild.txt",
     "Engine/Intermediate/Build/../Source/Engine.cpp",
     "Game/**",
