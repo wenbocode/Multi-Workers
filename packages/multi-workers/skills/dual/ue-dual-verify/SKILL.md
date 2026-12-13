@@ -28,8 +28,8 @@ python <MW_PY> ue-verify status --project <control_root> --json
 多个 key / 外部 Agent 共享同一物理目标 `(game_root, engine_root)` 的构建队列，自动合并并发请求并避让存活的 `UnrealEditor.exe` / `UnrealEditor-Cmd.exe` / `verify.json`：
 
 ```powershell
-# 提交构建（立即启动 active 或合并进 next 槽）
-python <MW_PY> ue-build submit --project <control_root> --key <key> --toolchain build_editor --json
+# 提交构建（立即启动 active 或合并进 next 槽；传 --watch 自动透传防漂移）
+python <MW_PY> ue-build submit --project <control_root> --key <key> --toolchain build_editor [--watch <source_file>] --json
 
 # 查看队列与近期收据
 python <MW_PY> ue-build status --project <control_root> --toolchain build_editor --key <key> --json
@@ -39,6 +39,11 @@ python <MW_PY> ue-build wait --project <control_root> --toolchain build_editor -
 ```
 
 底层目标发现与单次工具链运行：`mw ue-toolchain targets --project <control_root>`、`mw ue-toolchain run <name> --project <control_root> --out <run_dir> [--watch <file>]`。
+
+### 两阶段插件构建验证策略（防多任务互相 dirty）
+
+- **开发期隔离编验（不污染共享 Game 根）**：若插件源码仍在控制区、暂不部署到共享 `<Game>/Plugins/`，应使用 UE 原生 `RunUAT BuildPlugin -Plugin="<控制区>.uplugin" -Package="<控制区缓存>" -TargetPlatforms=Win64` 在临时宿主中独立验证编译；**不要**直接把控制区路径通过 `--args="-Plugin=..."` 传给 `Build.bat <ProjectEditor>`（UBT foreign-plugin 分支不做目录预扫描，会报 `RulesError`）。
+- **收口联调与 Automation / Editor 验证**：需要跑真实项目 Automation Test 或有头 Editor 验证时，先经 `mw ue-deploy` 镜像到 `<Game>/Plugins/`，再走 `mw ue-build submit --watch ...` → `mw ue-verify automation|editor`。
 
 ---
 

@@ -15,6 +15,7 @@ from __future__ import annotations
 import ctypes
 from datetime import datetime, timezone
 import hashlib
+import inspect
 import json
 import os
 import pathlib
@@ -306,12 +307,23 @@ def _spawn_runner_process(queue_dir: pathlib.Path) -> int:
     return proc.pid
 
 
+def _dedup_extend(items: list[str], extra: list[str] | None) -> list[str]:
+    out = list(items)
+    for raw in extra or []:
+        if isinstance(raw, str):
+            val = raw.strip()
+            if val and val not in out:
+                out.append(val)
+    return out
+
+
 def submit_build(
     project_dir: pathlib.Path,
     key: str,
     toolchain: str,
     *,
     extra_args: str | None = None,
+    watch: list[str] | None = None,
     no_spawn: bool = False,
     pid_alive_fn: Callable[[int | None], bool] = is_pid_alive,
     spawn_fn: Callable[[pathlib.Path], int] = _spawn_runner_process,
@@ -320,6 +332,7 @@ def submit_build(
     clean_key = key.strip()
     if not clean_key:
         raise UeBuildError("--key must be non-empty")
+    clean_watch = _dedup_extend([], watch)
     meta = resolve_dual_target(project_dir, toolchain)
     queue_dir: pathlib.Path = meta["queue_dir"]
     queue_dir.mkdir(parents=True, exist_ok=True)
@@ -332,18 +345,22 @@ def submit_build(
         active_alive = isinstance(active, dict) and pid_alive_fn(active.get("pid"))
 
         if not active_alive:
-            # Reclaim dead active batch's keys into the new active batch so no waiter is lost.
+            # Reclaim dead active batch's keys and watches into the new active batch so no waiter is lost.
             carried_keys: list[str] = []
+            carried_watch: list[str] = []
             if isinstance(active, dict):
                 for k in active.get("keys") or []:
                     if isinstance(k, str) and k:
                         carried_keys = _dedup_append(carried_keys, k)
+                carried_watch = _dedup_extend(carried_watch, active.get("watch"))
             next_slot = state.get("next")
             if isinstance(next_slot, dict):
                 for k in next_slot.get("keys") or []:
                     if isinstance(k, str) and k:
                         carried_keys = _dedup_append(carried_keys, k)
+                carried_watch = _dedup_extend(carried_watch, next_slot.get("watch"))
             carried_keys = _dedup_append(carried_keys, clean_key)
+            carried_watch = _dedup_extend(carried_watch, clean_watch)
 
             batch_id = _new_batch_id()
             state["active"] = {
@@ -352,6 +369,7 @@ def submit_build(
                 "keys": carried_keys,
                 "project": meta["control_root"],
                 "args": extra_args,
+                "watch": carried_watch,
                 "started_at": _utc_now(),
             }
             state["next"] = None
@@ -367,6 +385,7 @@ def submit_build(
                 "slot": slot,
                 "batch_id": batch_id,
                 "keys": carried_keys,
+                "watch": carried_watch,
                 "target_id": meta["target_id"],
                 "toolchain": toolchain,
                 "queue_dir": str(queue_dir),
@@ -377,12 +396,14 @@ def submit_build(
         # Active build is running: coalesce into the single `next` slot.
         next_slot = state.get("next")
         if not isinstance(next_slot, dict):
-            next_slot = {"keys": [], "project": meta["control_root"], "args": extra_args}
+            next_slot = {"keys": [], "project": meta["control_root"], "args": extra_args, "watch": []}
         next_keys = _dedup_append(
             [k for k in (next_slot.get("keys") or []) if isinstance(k, str) and k],
             clean_key,
         )
+        next_watch = _dedup_extend(next_slot.get("watch") or [], clean_watch)
         next_slot["keys"] = next_keys
+        next_slot["watch"] = next_watch
         if not next_slot.get("project"):
             next_slot["project"] = meta["control_root"]
         if extra_args and not next_slot.get("args"):
@@ -396,6 +417,7 @@ def submit_build(
             "active_batch_id": active.get("batch_id"),
             "active_keys": active.get("keys") or [],
             "next_keys": next_keys,
+            "next_watch": next_watch,
             "target_id": meta["target_id"],
             "toolchain": toolchain,
             "queue_dir": str(queue_dir),
@@ -410,6 +432,7 @@ def _default_toolchain_exec(
     toolchain: str,
     runs_dir: pathlib.Path,
     extra_args: str | None,
+    watch: list[str] | None = None,
 ) -> dict[str, Any]:
     mw_py = pathlib.Path(__file__).resolve().parent / "mw.py"
     runs_dir.mkdir(parents=True, exist_ok=True)
@@ -427,6 +450,8 @@ def _default_toolchain_exec(
     ]
     if extra_args and extra_args.strip():
         cmd.append(f"--args={extra_args.strip()}")
+    for w in _dedup_extend([], watch):
+        cmd.extend(["--watch", w])
     started = time.time()
     proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
     seconds = round(time.time() - started, 2)
@@ -551,18 +576,32 @@ def run_queue(
                 "reason": busy_reason,
             }
         else:
-            result = toolchain_exec_fn(
-                str(batch.get("project") or ""),
-                toolchain,
-                runs_dir,
-                batch.get("args"),
-            )
+            batch_watch = _dedup_extend([], batch.get("watch"))
+            exec_params = inspect.signature(toolchain_exec_fn).parameters
+            if len(exec_params) >= 5 or any(
+                p.kind == inspect.Parameter.VAR_POSITIONAL for p in exec_params.values()
+            ):
+                result = toolchain_exec_fn(
+                    str(batch.get("project") or ""),
+                    toolchain,
+                    runs_dir,
+                    batch.get("args"),
+                    batch_watch,
+                )
+            else:
+                result = toolchain_exec_fn(
+                    str(batch.get("project") or ""),
+                    toolchain,
+                    runs_dir,
+                    batch.get("args"),
+                )
 
         receipt = {
             "batch_id": batch["batch_id"],
             "target_id": target_id,
             "toolchain": toolchain,
             "keys": list(batch.get("keys") or []),
+            "watch": _dedup_extend([], batch.get("watch")),
             "ok": bool(result.get("ok")),
             "exit_code": int(result.get("exit_code", 1)),
             "error_line_count": int(result.get("error_line_count", 0)),
@@ -591,6 +630,7 @@ def run_queue(
                     "keys": next_keys,
                     "project": next_slot.get("project") or batch.get("project"),
                     "args": next_slot.get("args"),
+                    "watch": _dedup_extend([], next_slot.get("watch")),
                     "started_at": _utc_now(),
                 }
                 state["next"] = None
@@ -695,6 +735,7 @@ def cmd_ue_build(args: Any) -> int:
                 args.key,
                 args.toolchain,
                 extra_args=args.args,
+                watch=list(getattr(args, "watch", None) or []),
                 no_spawn=bool(getattr(args, "no_spawn", False)),
             )
             if args.json:

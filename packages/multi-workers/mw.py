@@ -16354,6 +16354,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ub_submit_p.add_argument("--key", required=True, help="Owning project key")
     ub_submit_p.add_argument("--toolchain", required=True, help="Configured toolchain.<NAME> command")
     ub_submit_p.add_argument("--args", default=None, help="Extra arguments forwarded to ue-toolchain run")
+    ub_submit_p.add_argument("--watch", action="append", default=[], help="Source file path(s) forwarded to ue-toolchain run --watch (deduped across coalesced batches)")
     ub_submit_p.add_argument("--no-spawn", action="store_true", help=argparse.SUPPRESS)
     ub_submit_p.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
 

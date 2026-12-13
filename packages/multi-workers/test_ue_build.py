@@ -196,3 +196,62 @@ def test_cli_submit_wait_and_status_end_to_end(tmp_path: pathlib.Path, monkeypat
     st_data = json.loads(st.stdout)
     assert st_data["active"] is None
     assert len(st_data["recent_done"]) == 1
+
+
+def test_watch_coalesced_and_forwarded_to_toolchain(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    broker_dir = tmp_path / "broker-watch"
+    monkeypatch.setenv(ue_build.ENV_UE_BUILD_DIR, str(broker_dir))
+    ctrl, _, _ = _make_dual_project(tmp_path)
+    f1 = ctrl / "a.cpp"
+    f2 = ctrl / "b.cpp"
+    f1.write_text("int a = 1;\n", encoding="utf-8")
+    f2.write_text("int b = 2;\n", encoding="utf-8")
+
+    # 1) Coalescing merges and deduplicates watch lists across next-slot submits.
+    r1 = ue_build.submit_build(
+        ctrl, "k1", "build_editor", watch=[str(f1)],
+        pid_alive_fn=lambda pid: pid == 99999,
+        spawn_fn=lambda _q: 99999,
+    )
+    assert r1["watch"] == [str(f1)]
+    r2 = ue_build.submit_build(
+        ctrl, "k2", "build_editor", watch=[str(f1), str(f2)],
+        pid_alive_fn=lambda pid: pid == 99999,
+        spawn_fn=lambda _q: 88888,
+    )
+    assert r2["slot"] == "next"
+    assert r2["next_watch"] == [str(f1), str(f2)]
+
+    # 2) End-to-end CLI submit --watch populates meta.json `watched` in ue-toolchain run.
+    broker_e2e = tmp_path / "broker-watch-e2e"
+    env = dict(os.environ)
+    env[ue_build.ENV_UE_BUILD_DIR] = str(broker_e2e)
+    env[ue_build.ENV_EDITOR_WAIT_SEC] = "0"
+    mw_py = MW_DIR / "mw.py"
+
+    sub = subprocess.run(
+        [
+            sys.executable, str(mw_py), "ue-build", "submit",
+            "--project", str(ctrl), "--key", "key-watch", "--toolchain", "build_editor",
+            "--watch", str(f1), "--watch", str(f2), "--json",
+        ],
+        capture_output=True, text=True, env=env, check=False,
+    )
+    assert sub.returncode == 0, sub.stderr
+    sub_data = json.loads(sub.stdout)
+    assert sub_data["watch"] == [str(f1), str(f2)]
+
+    wait = subprocess.run(
+        [
+            sys.executable, str(mw_py), "ue-build", "wait",
+            "--project", str(ctrl), "--toolchain", "build_editor",
+            "--batch", sub_data["batch_id"], "--timeout", "30", "--json",
+        ],
+        capture_output=True, text=True, env=env, check=False,
+    )
+    assert wait.returncode == 0, wait.stderr
+    wait_data = json.loads(wait.stdout)
+    assert wait_data["ok"] is True
+    assert wait_data["watch"] == [str(f1), str(f2)]
+    meta = json.loads((pathlib.Path(wait_data["run_dir"]) / "meta.json").read_text(encoding="utf-8"))
+    assert len(meta.get("watched") or []) == 2
