@@ -171,3 +171,26 @@ def test_two_control_roots_do_not_share_ownership(roots, tmp_path):
     _assert_payload(game)
     _cli(control, "target", "clear")
     assert not (game / dual_skills.SLOT).exists()
+
+
+def test_ue_dual_verify_skill_syncs_and_honors_per_skill_scope(roots):
+    control, game, engine = roots
+    verify_slot = Path(".agents", "skills", "ue-dual-verify")
+    verify_src = dual_skills.SKILLS_ROOT / "ue-dual-verify" / "SKILL.md"
+    assert verify_src.is_file()
+
+    _cli(control, "target", "set", "--game", game, "--engine", engine)
+    for project in (control, game):
+        assert (project / verify_slot / "SKILL.md").read_bytes() == verify_src.read_bytes()
+
+    preferences = control / ".agenticdoc" / "dual-skills.json"
+    preferences.write_text('{"ue-dual-verify": "control"}\n', encoding="utf-8")
+    _cli(control, "target", "skills-sync")
+    assert (control / verify_slot / "SKILL.md").is_file()
+    assert not (game / verify_slot).exists()
+    # ue-editor-ui defaults to "both" and stays installed in game.
+    _assert_payload(game)
+
+    _cli(control, "target", "clear")
+    assert not (control / verify_slot).exists()
+    assert not (game / dual_skills.SLOT).exists()

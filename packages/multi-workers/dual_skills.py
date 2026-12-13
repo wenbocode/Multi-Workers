@@ -14,9 +14,22 @@ import tempfile
 
 import mw_common
 
-SOURCE = Path(__file__).resolve().parent / "skills" / "dual" / "ue-editor-ui"
+SKILLS_ROOT = Path(__file__).resolve().parent / "skills" / "dual"
+MANAGED_SKILLS = ("ue-editor-ui", "ue-dual-verify")
+SOURCE = SKILLS_ROOT / "ue-editor-ui"
 SLOT = Path(".agents", "skills", "ue-editor-ui")
 MARKER = ".mw-managed.json"
+
+
+def _skill_specs() -> list[tuple[str, Path, Path]]:
+    """Return (name, source_dir, relative_slot) for all managed dual skills."""
+    specs: list[tuple[str, Path, Path]] = []
+    for name in MANAGED_SKILLS:
+        if name == "ue-editor-ui":
+            specs.append((name, SOURCE, SLOT))
+        else:
+            specs.append((name, SKILLS_ROOT / name, Path(".agents", "skills", name)))
+    return specs
 
 
 def _entries(directory: Path) -> dict[str, bytes]:
@@ -71,8 +84,8 @@ def _management_record(target: Path) -> dict:
     return record if isinstance(record, dict) else {}
 
 
-def _sync_slot(root: Path, owner: str, source: dict[str, bytes] | None) -> None:
-    target = root / SLOT
+def _sync_slot(root: Path, slot: Path, owner: str, source: dict[str, bytes] | None) -> None:
+    target = root / slot
     _safe_location(target)
     exists = target.exists()
     if not exists and source is None:
@@ -174,49 +187,63 @@ def sync(project: Path) -> int:
     return 0
 
 
-def _deployment_scope(project: Path) -> str:
+def _deployment_scopes(project: Path) -> dict[str, str]:
+    scopes = {name: "both" for name in MANAGED_SKILLS}
     path = project / ".agenticdoc" / "dual-skills.json"
     if not path.exists() and not path.is_symlink():
-        return "both"
+        return scopes
     _safe_location(path)
     try:
         preferences = json.loads(path.read_text(encoding="utf-8"))
     except ValueError as error:
         raise ValueError(f"invalid dual skill preferences at {path}: {error}") from error
-    if not isinstance(preferences, dict) or set(preferences) != {"ue-editor-ui"}:
-        raise ValueError(f"{path} must contain only the 'ue-editor-ui' setting")
-    scope = preferences["ue-editor-ui"]
-    if scope not in ("control", "both"):
-        raise ValueError(f"{path}: 'ue-editor-ui' must be 'control' or 'both'")
-    return scope
+    valid_names = set(MANAGED_SKILLS)
+    if not isinstance(preferences, dict) or not preferences or not set(preferences).issubset(valid_names):
+        allowed = ", ".join(repr(n) for n in MANAGED_SKILLS)
+        raise ValueError(f"{path} must contain only supported skill settings ({allowed})")
+    for name, scope in preferences.items():
+        if scope not in ("control", "both"):
+            raise ValueError(f"{path}: {name!r} must be 'control' or 'both'")
+        scopes[name] = scope
+    return scopes
 
 
 def _sync_locked(project: Path, receipt: Path) -> None:
     config = mw_common.load_target_config(project)
     previous = _recorded_roots(receipt)
-    desired = set()
-    source = None
-    if config["mode"] == "dual":
-        desired = {project}
-        if _deployment_scope(project) == "both":
-            desired.add(Path(config["game_root"]))
-        if config["engine_root"] is not None:
-            engine = Path(config["engine_root"])
-            if any((root / SLOT).is_relative_to(engine) for root in previous | desired):
-                raise ValueError(f"dual skill slot overlaps the engine root: {engine}")
-        source = _entries(SOURCE)
-        if "SKILL.md" not in source:
-            raise ValueError(f"release skill missing: {SOURCE / 'SKILL.md'}")
+    specs = _skill_specs()
+    desired_by_skill: dict[str, set[Path]] = {name: set() for name, _, _ in specs}
+    sources: dict[str, dict[str, bytes] | None] = {name: None for name, _, _ in specs}
 
-    pending = previous | desired
+    if config["mode"] == "dual":
+        scopes = _deployment_scopes(project)
+        for name, src_dir, slot in specs:
+            skill_roots = {project}
+            if scopes[name] == "both":
+                skill_roots.add(Path(config["game_root"]))
+            if config["engine_root"] is not None:
+                engine = Path(config["engine_root"])
+                if any((root / slot).is_relative_to(engine) for root in previous | skill_roots):
+                    raise ValueError(f"dual skill slot overlaps the engine root: {engine}")
+            entries = _entries(src_dir)
+            if "SKILL.md" not in entries:
+                raise ValueError(f"release skill missing: {src_dir / 'SKILL.md'}")
+            desired_by_skill[name] = skill_roots
+            sources[name] = entries
+
+    desired_union: set[Path] = set().union(*desired_by_skill.values()) if desired_by_skill else set()
+    pending = previous | desired_union
     if pending != previous:
         _atomic_json(receipt, sorted(map(str, pending)))
-    for root in sorted(desired):
-        _sync_slot(root, str(project), source)
-    for root in sorted(previous - desired):
-        _sync_slot(root, str(project), None)
 
-    if not desired:
+    for name, _, slot in specs:
+        skill_desired = desired_by_skill[name]
+        for root in sorted(skill_desired):
+            _sync_slot(root, slot, str(project), sources[name])
+        for root in sorted(previous - skill_desired):
+            _sync_slot(root, slot, str(project), None)
+
+    if not desired_union:
         receipt.unlink(missing_ok=True)
-    elif desired != pending:
-        _atomic_json(receipt, sorted(map(str, desired)))
+    elif desired_union != pending:
+        _atomic_json(receipt, sorted(map(str, desired_union)))
