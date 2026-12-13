@@ -4883,7 +4883,7 @@ export async function runMwTargetCommand(
 ): Promise<void> {
 	const parts = splitCommandLine(argsText);
 	const action = parts[0] ?? "";
-	if (action === "show" || action === "clear" || action === "on" || action === "off") {
+	if (action === "show" || action === "clear" || action === "on" || action === "off" || action === "skills-sync") {
 		const r = runner(projectDir, [action]);
 		ctx.ui.notify(
 			r.ok ? r.output || `mw target ${action}: ok` : `mw target ${action} failed: ${r.error}`,
@@ -4935,7 +4935,7 @@ export async function runMwTargetCommand(
 		return;
 	}
 	ctx.ui.notify(
-		"Usage: /mw target show | vcs [p4|git|none|local] | set --game <dir> [--engine <dir>] [--vcs git|p4|none] [--uproject <file>] | clear | on | off",
+		"Usage: /mw target show | vcs [p4|git|none|local] | set --game <dir> [--engine <dir>] [--vcs git|p4|none] [--uproject <file>] | clear | on | off | skills-sync",
 		"warning",
 	);
 }
