@@ -1473,6 +1473,54 @@ interface ShellToken {
  * matches scope entries, this one decides `verbatim` on command words. */
 const LIVE_EXPANSION_CHARS = new Set(["$", "`", "*", "?", "[", "{"]);
 
+/** PowerShell keywords that may directly precede a scriptblock `{` without
+ * intervening whitespace (e.g. `try{Set-Content ...}`, `else{...}`). */
+const POWERSHELL_BLOCK_KEYWORDS = new Set(["try", "catch", "finally", "else", "do", "begin", "process", "end"]);
+
+/** True when an unquoted `{` at `openIndex` opens a single-word brace
+ * expansion (`{a,b}`, `{1..5}`) rather than a shell/PowerShell block. */
+function isBraceExpansionAt(command: string, openIndex: number): boolean {
+	let depth = 1;
+	let hasSeparator = false;
+	for (let j = openIndex + 1; j < command.length; j++) {
+		const c = command[j];
+		if (c === "\\" && j + 1 < command.length) {
+			j++;
+			continue;
+		}
+		if (
+			c === " " ||
+			c === "\t" ||
+			c === "\r" ||
+			c === "\n" ||
+			c === "'" ||
+			c === '"' ||
+			c === ">" ||
+			c === "<" ||
+			c === "|" ||
+			c === ";" ||
+			c === "&" ||
+			c === "(" ||
+			c === ")"
+		) {
+			return false;
+		}
+		if (c === "{") {
+			depth += 1;
+			continue;
+		}
+		if (c === "}") {
+			depth -= 1;
+			if (depth === 0) return hasSeparator;
+			continue;
+		}
+		if (depth === 1 && (c === "," || (c === "." && command[j + 1] === "."))) {
+			hasSeparator = true;
+		}
+	}
+	return false;
+}
+
 /** Split a shell command into quote-aware tokens; control operators become
  * their own tokens, so `echo "a > b"` never yields a redirect. */
 export function tokenizeShellCommand(command: string): ShellToken[] {
@@ -1480,6 +1528,7 @@ export function tokenizeShellCommand(command: string): ShellToken[] {
 	let word = "";
 	let hasWord = false;
 	let inert = true;
+	let wordBraceDepth = 0;
 	const append = (ch: string, live: boolean): void => {
 		word += ch;
 		if (live && (LIVE_EXPANSION_CHARS.has(ch) || (ch === "~" && word.length === 1))) inert = false;
@@ -1490,6 +1539,7 @@ export function tokenizeShellCommand(command: string): ShellToken[] {
 			word = "";
 			hasWord = false;
 			inert = true;
+			wordBraceDepth = 0;
 		}
 	};
 	let i = 0;
@@ -1534,7 +1584,7 @@ export function tokenizeShellCommand(command: string): ShellToken[] {
 			i = end;
 			continue;
 		}
-		if (ch === " " || ch === "\t") {
+		if (ch === " " || ch === "\t" || ch === "\r") {
 			flush();
 			i++;
 			continue;
@@ -1542,6 +1592,46 @@ export function tokenizeShellCommand(command: string): ShellToken[] {
 		if (ch === "\n") {
 			flush();
 			tokens.push(markLineBreak({ text: ";", operator: true, verbatim: true }));
+			i++;
+			continue;
+		}
+		if (ch === "{") {
+			if (!hasWord) {
+				if (command[i + 1] === "}" || isBraceExpansionAt(command, i)) {
+					hasWord = true;
+					append(ch, true);
+					wordBraceDepth += 1;
+				} else {
+					tokens.push({ text: "{", operator: true, verbatim: true });
+				}
+				i++;
+				continue;
+			}
+			if (
+				wordBraceDepth === 0 &&
+				POWERSHELL_BLOCK_KEYWORDS.has(word.toLowerCase()) &&
+				!isBraceExpansionAt(command, i)
+			) {
+				flush();
+				tokens.push({ text: "{", operator: true, verbatim: true });
+				i++;
+				continue;
+			}
+			append(ch, true);
+			wordBraceDepth += 1;
+			i++;
+			continue;
+		}
+		if (ch === "}") {
+			if (wordBraceDepth > 0) {
+				hasWord = true;
+				append(ch, true);
+				wordBraceDepth -= 1;
+				i++;
+				continue;
+			}
+			flush();
+			tokens.push({ text: "}", operator: true, verbatim: true });
 			i++;
 			continue;
 		}
@@ -1745,6 +1835,59 @@ const POWERSHELL_WRITE_COMMANDS = new Set([
 	"remove-item",
 ]);
 const POWERSHELL_PATH_FLAGS = new Set(["-path", "-literalpath", "-filepath", "-destination"]);
+/** PowerShell switch parameters (arity 0) for `POWERSHELL_WRITE_COMMANDS` so
+ * they never swallow a following positional path (e.g. `Out-File -Append a.txt`,
+ * `Remove-Item -Recurse -Force a.txt`, `Set-Content -Force a.txt x`). */
+const POWERSHELL_SWITCH_FLAGS = new Set([
+	"-append",
+	"-asbytestream",
+	"-confirm",
+	"-debug",
+	"-force",
+	"-noclobber",
+	"-nonewline",
+	"-passthru",
+	"-raw",
+	"-recurse",
+	"-verbose",
+	"-wait",
+	"-whatif",
+]);
+
+/** Consume one PowerShell argument value or comma-separated array literal
+ * (`a.txt, b.txt`, `"a.txt", "b.txt"`, `"a.txt" , "b.txt"`), returning the
+ * individual item tokens and the last consumed index in `operands`. */
+function consumePowerShellArgList(operands: ShellToken[], start: number): { items: ShellToken[]; end: number } {
+	const items: ShellToken[] = [];
+	let idx = start;
+	while (idx < operands.length) {
+		const token = operands[idx];
+		if (token.text === ",") {
+			if (idx + 1 < operands.length && !operands[idx + 1].text.startsWith("-")) {
+				idx += 1;
+				continue;
+			}
+			break;
+		}
+		const trailingComma = token.text.endsWith(",");
+		const body = trailingComma ? token.text.slice(0, -1) : token.text;
+		if (body !== "") {
+			for (const part of body.split(",")) {
+				if (part !== "") items.push({ text: part, operator: false, verbatim: token.verbatim });
+			}
+		}
+		if (trailingComma && idx + 1 < operands.length && !operands[idx + 1].text.startsWith("-")) {
+			idx += 1;
+			continue;
+		}
+		if (operands[idx + 1]?.text === "," && idx + 2 < operands.length && !operands[idx + 2].text.startsWith("-")) {
+			idx += 2;
+			continue;
+		}
+		break;
+	}
+	return { items, end: idx };
+}
 
 /** AC-017(b)/T-02: `.NET` static FILE/DIRECTORY write methods, mapped to the
  * 0-based argument index that carries the target. This is the write-verb/target
@@ -2072,7 +2215,7 @@ function extractCommand(
 	for (const placeholder of skip.placeholders) if (placeholder !== "") childOpaque.add(placeholder);
 	const recurseShell = (payload: string): void => {
 		if (depth >= MAX_UNWRAP_DEPTH) return;
-		extractFromTokens(tokenizeShellCommand(payload), depth + 1, out, childOpaque);
+		extractFromTokens(tokenizeShellCommand(stripDataRegions(payload)), depth + 1, out, childOpaque);
 	};
 	const inlineTargets = (patterns: RegExp[], script: ShellToken): void => {
 		for (const value of matchInline(patterns, script.text)) {
@@ -2351,17 +2494,58 @@ function extractCommand(
 				break;
 			}
 			if (!POWERSHELL_WRITE_COMMANDS.has(commandName)) break;
+			let hasExplicitPath = false;
+			const positionalGroups: ShellToken[][] = [];
 			for (let k = 0; k < operandTokens.length; k++) {
-				const value = operandTokens[k].text;
-				if (value.startsWith("-")) {
-					if (POWERSHELL_PATH_FLAGS.has(value.toLowerCase()) && operandTokens[k + 1] !== undefined) {
-						add(operandTokens[k + 1], `${commandName} -Path`);
+				const token = operandTokens[k];
+				const value = token.text;
+				if (value.startsWith("-") && value !== "-") {
+					const colonIndex = value.indexOf(":");
+					const flagName = (colonIndex === -1 ? value : value.slice(0, colonIndex)).toLowerCase();
+					const attached = colonIndex === -1 ? undefined : value.slice(colonIndex + 1);
+					if (POWERSHELL_PATH_FLAGS.has(flagName)) {
+						hasExplicitPath = true;
+						if (attached !== undefined) {
+							if (attached !== "") {
+								const trailingComma = attached.endsWith(",");
+								const body = trailingComma ? attached.slice(0, -1) : attached;
+								for (const part of body.split(",")) {
+									if (part !== "") {
+										add({ text: part, operator: false, verbatim: token.verbatim }, `${commandName} -Path`);
+									}
+								}
+								if (
+									trailingComma &&
+									operandTokens[k + 1] !== undefined &&
+									!operandTokens[k + 1].text.startsWith("-")
+								) {
+									const more = consumePowerShellArgList(operandTokens, k + 1);
+									for (const item of more.items) add(item, `${commandName} -Path`);
+									k = more.end;
+								}
+							}
+						} else if (operandTokens[k + 1] !== undefined && !operandTokens[k + 1].text.startsWith("-")) {
+							const consumed = consumePowerShellArgList(operandTokens, k + 1);
+							for (const item of consumed.items) add(item, `${commandName} -Path`);
+							k = consumed.end;
+						}
+						continue;
+					}
+					if (attached !== undefined || POWERSHELL_SWITCH_FLAGS.has(flagName)) {
+						continue;
+					}
+					if (operandTokens[k + 1] !== undefined && !operandTokens[k + 1].text.startsWith("-")) {
+						const consumed = consumePowerShellArgList(operandTokens, k + 1);
+						k = consumed.end;
 					}
 					continue;
 				}
-				const previous = operandTokens[k - 1];
-				if (previous?.text.startsWith("-")) continue;
-				add(operandTokens[k], commandName);
+				const consumed = consumePowerShellArgList(operandTokens, k);
+				positionalGroups.push(consumed.items);
+				k = consumed.end;
+			}
+			if (!hasExplicitPath && positionalGroups.length > 0) {
+				for (const item of positionalGroups[0]) add(item, commandName);
 			}
 			break;
 		}

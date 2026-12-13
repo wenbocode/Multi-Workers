@@ -45,7 +45,7 @@ export function engineCopyBlockReason(config: WorkspaceConfig, cwd: string, comm
 	for (const token of tokens) {
 		if (token.operator) {
 			copying = false;
-			commandPosition = [";", "|", "||", "&&", "&"].includes(token.text);
+			commandPosition = [";", "|", "||", "&&", "&", "{", "("].includes(token.text);
 			continue;
 		}
 		if (commandPosition) {
