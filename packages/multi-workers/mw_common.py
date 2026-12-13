@@ -193,6 +193,8 @@ TASK_TYPE_TO_ROLE: dict[str, str] = {
     # coding task. W10 renamed the type `decision` -> `decide_prepare` (no
     # alias: the old value is no longer a recognized type or role).
     "decide_prepare": "decide_prepare",
+    # mw-dual-ue-verify: dual-only UE verification runner (no source write tools).
+    "ue-verify": "review",
 }
 
 STALE_FILE_NAME = "_workers.stale.parallel"

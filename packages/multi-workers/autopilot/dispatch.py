@@ -142,6 +142,12 @@ REGISTRY: dict[str, DispatchType] = {
     "decide_prepare": DispatchType(
         "decide_prepare", DECIDE_PREPARE_TOOLS, "pi", "timi", False,
     ),
+    # Dual-only UE verification worker (mw-dual-ue-verify): read-only file tools
+    # plus `bash` to run `mw ue-build` / `mw ue-verify`. PM-dispatched only
+    # (conductor_dispatchable=False); tool order locked against TS TOOL_ALLOWLISTS.
+    "ue-verify": DispatchType(
+        "ue-verify", DECIDE_PREPARE_TOOLS, "pi", "timi", False, False,
+    ),
 }
 
 SCRATCH_OWNER = "_scratch"

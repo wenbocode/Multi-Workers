@@ -665,6 +665,14 @@ export async function dispatchTask(
 		if (refusal !== null) return refusal;
 
 		const taskType = readTaskType(content).type ?? "";
+		if (taskType === "ue-verify" && taskConfig.mode !== "dual") {
+			return {
+				ok: false,
+				code: "resource-limited",
+				reason: "ue-verify-requires-dual",
+				detail: `${entry.taskKey}: type ue-verify requires dual mode (current mode=${taskConfig.mode})`,
+			};
+		}
 		const imagesRequired = readTaskHeaderScalar(content, "images") === "yes";
 		let vision: { checked: string; model: string } | undefined;
 		if (taskType === "vision" && imagesRequired) {

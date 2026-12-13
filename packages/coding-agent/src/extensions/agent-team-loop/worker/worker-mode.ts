@@ -203,6 +203,10 @@ const TOOL_ALLOWLISTS: Record<string, string[]> = {
 	// order as the Python-side REGISTRY entry in autopilot/dispatch.py. W10:
 	// the type value is `decide_prepare` (was `decision`; no alias kept).
 	decide_prepare: ["read", "find", "grep", "ls", "bash"],
+	// Dual-only UE verification runner (mw-dual-ue-verify): read-only file tools
+	// plus `bash` to run `mw ue-build` / `mw ue-verify`. No `write` or `edit`.
+	// Same order as autopilot/dispatch.py REGISTRY["ue-verify"].
+	"ue-verify": ["read", "find", "grep", "ls", "bash"],
 	fallback: ["read", "write", "edit", "bash", "find", "grep", "ls"],
 };
 

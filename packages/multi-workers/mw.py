@@ -73,6 +73,7 @@ import replan_tasks
 import thinking_config
 import ue_build
 import ue_deploy
+import ue_verify
 import usage
 import worktree_cmd
 from mw_common import (
@@ -9008,6 +9009,11 @@ def cmd_ue_build(args: argparse.Namespace) -> int:
     return ue_build.cmd_ue_build(args)
 
 
+def cmd_ue_verify(args: argparse.Namespace) -> int:
+    """Forward dual UE verification commands to ue_verify."""
+    return ue_verify.cmd_ue_verify(args)
+
+
 # ── Subcommand: rag (RAG server config + skill sync, mw-rag-integration) ────
 #
 # Verbs (D-010): list / probe / sync (`audit` is added by T-10). `sync` is the
@@ -16368,6 +16374,45 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ub_run_p = ue_build_sub.add_parser("_run", help=argparse.SUPPRESS)
     ub_run_p.add_argument("--queue-dir", required=True, help=argparse.SUPPRESS)
 
+    ue_verify_p = sub.add_parser(
+        "ue-verify",
+        help="Dual-mode UE verification runner (headless Automation Test + headed Editor Python driver)",
+    )
+    ue_verify_sub = ue_verify_p.add_subparsers(dest="verify_action", required=True)
+
+    uv_status_p = ue_verify_sub.add_parser("status", help="Show physical-target verify slot, Editor process, and active build state")
+    uv_status_p.add_argument("--project", required=True, help="Control workspace directory")
+    uv_status_p.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
+    uv_auto_p = ue_verify_sub.add_parser("automation", help="Run headless UnrealEditor-Cmd Automation Tests with index.json parsing")
+    uv_auto_p.add_argument("--project", required=True, help="Control workspace directory")
+    uv_auto_p.add_argument("--filter", required=True, help="UE Automation test filter expression")
+    uv_auto_p.add_argument("--out", required=True, help="Evidence output directory for this run")
+    uv_auto_p.add_argument("--key", default=None, help="Owning project key (for --wait-build and lock metadata)")
+    uv_auto_p.add_argument("--wait-build", default=None, help="Wait for mw ue-build receipt of this toolchain before running")
+    uv_auto_p.add_argument("--build-batch", default=None, help="Specific ue-build batch_id to wait for")
+    uv_auto_p.add_argument("--build-timeout", type=float, default=3600.0, help="Max seconds waiting for --wait-build")
+    uv_auto_p.add_argument("--no-null-rhi", action="store_true", help="Omit -NullRHI (for rendering/GPU automation tests)")
+    uv_auto_p.add_argument("--timeout", type=float, default=600.0, help="Max test run seconds (default: 600)")
+    uv_auto_p.add_argument("--watch", action="append", default=[], help="Source file path to hash before/after for drift detection")
+    uv_auto_p.add_argument("--extra-args", default=None, help="Extra arguments appended to UnrealEditor-Cmd")
+    uv_auto_p.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
+    uv_ed_p = ue_verify_sub.add_parser("editor", help="Run headed UnrealEditor.exe with -ExecCmds=PY <driver>, self-proof, and optional modal watchdog")
+    uv_ed_p.add_argument("--project", required=True, help="Control workspace directory")
+    uv_ed_p.add_argument("--driver", required=True, help="Python driver script path executed via -ExecCmds=PY")
+    uv_ed_p.add_argument("--out", required=True, help="Evidence output directory for this run")
+    uv_ed_p.add_argument("--key", default=None, help="Owning project key (for --wait-build and lock metadata)")
+    uv_ed_p.add_argument("--wait-build", default=None, help="Wait for mw ue-build receipt of this toolchain before running")
+    uv_ed_p.add_argument("--build-batch", default=None, help="Specific ue-build batch_id to wait for")
+    uv_ed_p.add_argument("--build-timeout", type=float, default=3600.0, help="Max seconds waiting for --wait-build")
+    uv_ed_p.add_argument("--modal-title", action="append", default=[], help="Exact Win32 modal dialog title to close via WM_CLOSE")
+    uv_ed_p.add_argument("--expect-verify", action="append", default=[], help="Required log token/substring that must appear in run.log")
+    uv_ed_p.add_argument("--timeout", type=float, default=300.0, help="Max editor session seconds (default: 300)")
+    uv_ed_p.add_argument("--watch", action="append", default=[], help="Source file path to hash before/after for drift detection")
+    uv_ed_p.add_argument("--extra-args", default=None, help="Extra arguments appended to UnrealEditor.exe")
+    uv_ed_p.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
     toolchain_p = sub.add_parser(
         "ue-toolchain",
         help="Dual-mode UE toolchain discipline (practice guide; UE game dev: game repo + "
@@ -16937,6 +16982,7 @@ if __name__ == "__main__":
         "ue-toolchain": cmd_toolchain,
         "ue-deploy": cmd_ue_deploy,
         "ue-build": cmd_ue_build,
+        "ue-verify": cmd_ue_verify,
         "worktree": cmd_worktree,
         "rag": cmd_rag,
         "scope-review": cmd_scope_review,

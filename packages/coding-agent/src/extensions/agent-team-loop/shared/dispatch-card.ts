@@ -231,6 +231,7 @@ export const DISPATCH_TYPE_VOCABULARY = [
 	// that only fills a decision book from evidence, never edits code. The type
 	// value is `decide_prepare` (was `decision`; no alias kept).
 	"decide_prepare",
+	"ue-verify",
 	"verifier",
 	"reviewer",
 	"repair",
@@ -250,7 +251,7 @@ export function isKnownDispatchType(type: string): boolean {
  * Python mirror and audit consumers; the extras check now consults the
  * vocabulary directly, so this is descriptive rather than exhaustive.
  */
-export const TYPES_WITHOUT_EXTRA_RULES: readonly string[] = ["vision", "rag-research"];
+export const TYPES_WITHOUT_EXTRA_RULES: readonly string[] = ["vision", "rag-research", "ue-verify"];
 
 /** Item-name patterns for `typeExtrasMissing`; keys mirror `TYPE_EXTRA_SECTIONS`. */
 const TYPE_EXTRA_PATTERNS: Readonly<Record<string, ReadonlyArray<readonly [string, RegExp]>>> = {

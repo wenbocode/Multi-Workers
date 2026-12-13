@@ -28,6 +28,7 @@ import mw_common
 
 
 ENV_UE_BUILD_DIR = "MW_UE_BUILD_DIR"
+ENV_UE_PHYS_DIR = "MW_UE_PHYS_DIR"
 ENV_EDITOR_WAIT_SEC = "MW_UE_BUILD_EDITOR_WAIT_SEC"
 DEFAULT_EDITOR_WAIT_SEC = 600.0
 DEFAULT_WAIT_POLL_SEC = 0.5
@@ -49,6 +50,26 @@ def _norm_target_path(raw: str | None) -> str:
     if os.name == "nt" or (len(resolved) >= 2 and resolved[1] == ":"):
         resolved = resolved.lower()
     return resolved
+
+
+def compute_phys_id(game_root: str, engine_root: str | None) -> str:
+    """Deterministic 16-hex physical target id shared across build and verify."""
+    payload = f"{_norm_target_path(game_root)}|{_norm_target_path(engine_root)}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def ue_phys_base_dir() -> pathlib.Path:
+    override = os.environ.get(ENV_UE_PHYS_DIR, "").strip()
+    if override:
+        return pathlib.Path(override)
+    local_app = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app:
+        return pathlib.Path(local_app) / "mw" / "ue-phys"
+    return pathlib.Path.home() / ".mw" / "ue-phys"
+
+
+def phys_dir_for(game_root: str, engine_root: str | None) -> pathlib.Path:
+    return ue_phys_base_dir() / compute_phys_id(game_root, engine_root)
 
 
 def compute_target_id(game_root: str, engine_root: str | None, toolchain: str) -> str:
@@ -120,20 +141,99 @@ def is_pid_alive(pid: int | None) -> bool:
 
 
 def is_editor_running() -> bool:
-    """Detect whether any UnrealEditor.exe process is currently running."""
+    """Detect whether any UnrealEditor.exe or UnrealEditor-Cmd.exe process is currently running."""
     if os.name != "nt":
         return False
+    targets = {"unrealeditor.exe", "unrealeditor-cmd.exe"}
     try:
-        proc = subprocess.run(
-            ["tasklist", "/FI", "IMAGENAME eq UnrealEditor.exe", "/NH"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-        return "unrealeditor.exe" in (proc.stdout or "").lower()
-    except OSError:
+        TH32CS_SNAPPROCESS = 0x00000002
+        INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", ctypes.c_uint32),
+                ("cntUsage", ctypes.c_uint32),
+                ("th32ProcessID", ctypes.c_uint32),
+                ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+                ("th32ModuleID", ctypes.c_uint32),
+                ("cntThreads", ctypes.c_uint32),
+                ("th32ParentProcessID", ctypes.c_uint32),
+                ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", ctypes.c_uint32),
+                ("szExeFile", ctypes.c_wchar * 260),
+            ]
+
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+        snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if not snap or snap == INVALID_HANDLE_VALUE:
+            return False
+        try:
+            entry = PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            if not kernel32.Process32FirstW(snap, ctypes.byref(entry)):
+                return False
+            while True:
+                if entry.szExeFile.lower() in targets:
+                    return True
+                if not kernel32.Process32NextW(snap, ctypes.byref(entry)):
+                    break
+            return False
+        finally:
+            kernel32.CloseHandle(snap)
+    except Exception:
         return False
+
+
+def active_verify_holder(
+    game_root: str | None,
+    engine_root: str | None,
+    *,
+    pid_alive_fn: Callable[[int | None], bool] = is_pid_alive,
+) -> dict[str, Any] | None:
+    """Return the active ue-verify slot holder for this physical target if its PID is alive."""
+    if not game_root:
+        return None
+    holder = _read_json(phys_dir_for(game_root, engine_root) / "verify.json")
+    if not isinstance(holder, dict):
+        return None
+    if pid_alive_fn(holder.get("pid")):
+        return holder
+    return None
+
+
+def has_active_build_for_phys(
+    game_root: str,
+    engine_root: str | None,
+    *,
+    pid_alive_fn: Callable[[int | None], bool] = is_pid_alive,
+) -> dict[str, Any] | None:
+    """Return an active ue-build batch targeting the same physical (game, engine) pair."""
+    base = ue_build_base_dir()
+    if not base.is_dir():
+        return None
+    want_game = _norm_target_path(game_root)
+    want_engine = _norm_target_path(engine_root)
+    for child in base.iterdir():
+        if not child.is_dir():
+            continue
+        state = _read_json(_queue_file(child))
+        if not isinstance(state, dict):
+            continue
+        if _norm_target_path(state.get("game_root")) != want_game:
+            continue
+        if _norm_target_path(state.get("engine_root")) != want_engine:
+            continue
+        active = state.get("active")
+        if isinstance(active, dict) and pid_alive_fn(active.get("pid")):
+            return {
+                "target_id": str(state.get("target_id") or child.name),
+                "toolchain": str(state.get("toolchain") or ""),
+                "batch_id": str(active.get("batch_id") or ""),
+                "pid": active.get("pid"),
+                "keys": list(active.get("keys") or []),
+            }
+    return None
 
 
 def _new_batch_id() -> str:
@@ -421,12 +521,26 @@ def run_queue(
             batch = dict(active)
             target_id = str(state.get("target_id") or queue_dir.name)
             toolchain = str(state.get("toolchain") or "")
+            phys_game = state.get("game_root")
+            phys_engine = state.get("engine_root")
         finally:
             mw_common.release_lock(lock)
 
         started_at = str(batch.get("started_at") or _utc_now())
         t0 = time.monotonic()
-        if not _wait_for_editor_clear(editor_running_fn, editor_wait_sec, editor_poll_sec):
+
+        def _editor_or_verify_busy() -> bool:
+            if editor_running_fn():
+                return True
+            return active_verify_holder(phys_game, phys_engine, pid_alive_fn=pid_alive_fn) is not None
+
+        if not _wait_for_editor_clear(_editor_or_verify_busy, editor_wait_sec, editor_poll_sec):
+            busy_reason = (
+                "verify-running"
+                if active_verify_holder(phys_game, phys_engine, pid_alive_fn=pid_alive_fn) is not None
+                and not editor_running_fn()
+                else "editor-running"
+            )
             result = {
                 "ok": False,
                 "exit_code": 1,
@@ -434,7 +548,7 @@ def run_queue(
                 "run_dir": "",
                 "errors_file": None,
                 "seconds": round(time.monotonic() - t0, 2),
-                "reason": "editor-running",
+                "reason": busy_reason,
             }
         else:
             result = toolchain_exec_fn(

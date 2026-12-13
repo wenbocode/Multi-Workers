@@ -1473,7 +1473,7 @@ TYPE_EXTRA_SECTIONS: dict[str, tuple[str, ...]] = {
 # extras check instead of being reported as unknown (the design §1.2 extras
 # for them are out of T-01's card scope, so the service layer must not invent
 # a stricter rule — P-04).
-TYPES_WITHOUT_EXTRA_RULES: tuple[str, ...] = ("vision", "rag-research")
+TYPES_WITHOUT_EXTRA_RULES: tuple[str, ...] = ("vision", "rag-research", "ue-verify")
 
 # Single-source dispatch type vocabulary (mirror of the TS
 # `DISPATCH_TYPE_VOCABULARY` in `shared/dispatch-card.ts`, T-07/P-08). Every
@@ -1482,7 +1482,7 @@ TYPES_WITHOUT_EXTRA_RULES: tuple[str, ...] = ("vision", "rag-research")
 # language parity test goes red (T-07 owns the TS side, this file owns the
 # mirror — its write surface forbids launcher.py).
 DISPATCH_TYPE_VOCABULARY: tuple[str, ...] = (
-    "coding", "review", "research", "rag-research", "vision",
+    "coding", "review", "research", "rag-research", "vision", "ue-verify",
     "verifier", "reviewer", "repair", "phase-writer", "roadmap-writer", "codex",
 )
 
