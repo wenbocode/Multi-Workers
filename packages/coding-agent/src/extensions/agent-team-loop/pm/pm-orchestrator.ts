@@ -99,7 +99,13 @@ import {
 import { StateManager } from "./state-manager.ts";
 import { type DispatchRefusal, dispatchTask } from "./task-dispatcher.ts";
 import { canonicalStateJson } from "./triage-client.ts";
-import { createUeBuildNotifyState, formatUeBuildAlert, takeNewUeBuildReceipts } from "./ue-build-notify.ts";
+import {
+	buildUeBuildPromptSection,
+	createUeBuildNotifyState,
+	formatUeBuildAlert,
+	takeNewUeBuildReceipts,
+	UE_BUILD_PROMPT_MARKER,
+} from "./ue-build-notify.ts";
 import {
 	applyWatchWidget,
 	claimState,
@@ -2343,7 +2349,9 @@ export function startWorkerPollLoop(
 					run?.task_key === entry.taskKey && run.owner_key === watch.key && run.run_id
 						? run.stop_kind === "worker-deadline"
 							? `\nworker-deadline: ${run.run_id}。用 read_worker_progress 按 run ID 查看最后进度和活动，用 replan_tasks inspect 核对验收与产物。`
-							: `\n延续本 run 的任务卡在头部使用 parent_worker_run: ${run.run_id}。`
+							: entry.status === "done"
+								? "\n下游依赖卡可直接 L0 派发（宿主自动绑定上游 run_id）；如需附新证据路径请使用 dispatch_worker 的 context_refs，不要手改冻结卡。"
+								: `\n若走 L1 amend 或续跑失败卡，在后继卡头部使用 parent_worker_run: ${run.run_id}。`
 						: "";
 				const goalAnchor = formatKeyGoalReanchor(agenticdocRoot, watch.key);
 				const continuation =
@@ -2521,7 +2529,14 @@ export function buildPmRolePrompt(
 	} else if (!base.includes(PARALLEL_PLAN_PROTOCOL_MARKER)) {
 		withRole = base ? `${base}\n\n${PARALLEL_PLAN_PROTOCOL}` : PARALLEL_PLAN_PROTOCOL;
 	}
-	return appendKeyGoal(withRole, agenticdocRoot, key);
+	const withGoal = appendKeyGoal(withRole, agenticdocRoot, key);
+	if (!withGoal.includes(UE_BUILD_PROMPT_MARKER)) {
+		const ueBuildBlock = buildUeBuildPromptSection(path.dirname(agenticdocRoot));
+		if (ueBuildBlock) {
+			return withGoal ? `${withGoal}\n\n${ueBuildBlock}` : ueBuildBlock;
+		}
+	}
+	return withGoal;
 }
 
 const STEER_NEXT = {

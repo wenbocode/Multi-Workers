@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { resolveWorkspaceConfig } from "../shared/target-config.ts";
 
 export const ENV_UE_BUILD_DIR = "MW_UE_BUILD_DIR";
+export const UE_BUILD_PROMPT_MARKER = "[mw ue-build] 合并构建队列";
 
 export interface UeBuildReceipt {
 	batch_id: string;
@@ -213,4 +214,29 @@ export function formatUeBuildAlert(receipt: UeBuildReceipt): string {
 	const loc = receipt.run_dir ? ` — run_dir: ${receipt.run_dir}` : "";
 	const errHint = !receipt.ok && receipt.errors_file ? `（errors: ${receipt.errors_file}）` : "";
 	return `[mw ue-build] 批次 ${receipt.batch_id}（toolchain=${receipt.toolchain}，keys=${keys}）${verdict}（${detailParts.join("，")}）${loc}${errHint}`;
+}
+
+/**
+ * Dual-mode PM prompt section teaching the PM to submit UE builds through the
+ * coalescing `mw ue-build` queue instead of manually waiting or running UBT
+ * concurrently. Returns null outside dual mode.
+ */
+export function buildUeBuildPromptSection(controlRoot: string): string | null {
+	let config: ReturnType<typeof resolveWorkspaceConfig>;
+	try {
+		config = resolveWorkspaceConfig(controlRoot);
+	} catch {
+		return null;
+	}
+	if (config.mode !== "dual" || !config.gameRoot) return null;
+	const toolchains = Object.keys(config.toolchain ?? {});
+	const tcHint = toolchains.length > 0 ? toolchains.join(", ") : "<toolchain>";
+	const exampleTc = toolchains[0] ?? "<toolchain>";
+	return [
+		UE_BUILD_PROMPT_MARKER,
+		`当前为 dual 模式（多 key 共享同一物理游戏/引擎根）。需要触发 UE 编译/构建时，不要人工干等共享 Engine 释放，也不要并发直跑 UBT 或派发构建 worker；统一通过合并构建队列异步提交：`,
+		`- 异步入队（立刻返回，自动合并进 active/next 双槽，起跑前自动检测 UnrealEditor.exe）：\`mw ue-build submit --project "${config.controlRoot}" --key <key> --toolchain ${exampleTc} --json\``,
+		`- 查看排队与完成状态：\`mw ue-build status --project "${config.controlRoot}" --toolchain ${exampleTc} --json\`（已配置 toolchain：${tcHint}）`,
+		`- 完成通知：构建结束后，本 PM 窗口的后台巡检会自动推送 \`[mw ue-build]\` 终态回执（含 PASS/FAIL、run_dir 与 errors.txt）唤醒会话，无需轮询。`,
+	].join("\n");
 }

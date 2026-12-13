@@ -3,12 +3,15 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { buildPmRolePrompt } from "../../src/extensions/agent-team-loop/pm/pm-orchestrator.ts";
 import {
+	buildUeBuildPromptSection,
 	computeUeBuildTargetId,
 	createUeBuildNotifyState,
 	ENV_UE_BUILD_DIR,
 	formatUeBuildAlert,
 	takeNewUeBuildReceipts,
+	UE_BUILD_PROMPT_MARKER,
 	type UeBuildReceipt,
 } from "../../src/extensions/agent-team-loop/pm/ue-build-notify.ts";
 
@@ -157,5 +160,29 @@ describe("ue-build-notify", () => {
 		const restarted = createUeBuildNotifyState();
 		const afterRestart = takeNewUeBuildReceipts(ctrlDir, "key-a", restarted);
 		expect(afterRestart.map((r) => r.batch_id)).toEqual(["b-after-restart"]);
+	});
+
+	it("injects dual ue-build prompt section idempotently and skips non-dual projects", () => {
+		const section = buildUeBuildPromptSection(ctrlDir);
+		expect(section).not.toBeNull();
+		expect(section).toContain(UE_BUILD_PROMPT_MARKER);
+		expect(section).toContain("mw ue-build submit");
+		expect(section).toContain("build_editor");
+
+		const agenticdocRoot = path.join(ctrlDir, ".agenticdoc");
+		const once = buildPmRolePrompt("BASE", agenticdocRoot, "key-a");
+		expect(once).toContain(UE_BUILD_PROMPT_MARKER);
+		expect(once.split(UE_BUILD_PROMPT_MARKER).length).toBe(2);
+
+		// Idempotent when called again on the already-injected prompt.
+		const twice = buildPmRolePrompt(once, agenticdocRoot, "key-a");
+		expect(twice.split(UE_BUILD_PROMPT_MARKER).length).toBe(2);
+
+		// Non-dual (single) workspace receives no ue-build prompt block.
+		const singleDir = path.join(tmpDir, "single");
+		fs.mkdirSync(path.join(singleDir, ".agenticdoc"), { recursive: true });
+		expect(buildUeBuildPromptSection(singleDir)).toBeNull();
+		const singlePrompt = buildPmRolePrompt("BASE", path.join(singleDir, ".agenticdoc"), "key-a");
+		expect(singlePrompt).not.toContain(UE_BUILD_PROMPT_MARKER);
 	});
 });
