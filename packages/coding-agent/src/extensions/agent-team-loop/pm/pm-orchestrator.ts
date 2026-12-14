@@ -102,7 +102,7 @@ import { canonicalStateJson } from "./triage-client.ts";
 import {
 	buildUeBuildPromptSection,
 	createUeBuildNotifyState,
-	formatUeBuildAlert,
+	formatUeBuildAlerts,
 	takeNewUeBuildReceipts,
 	UE_BUILD_PROMPT_MARKER,
 } from "./ue-build-notify.ts";
@@ -2441,8 +2441,9 @@ export function startWorkerPollLoop(
 			}
 
 			// Dual-mode UE coalescing build queue receipts (mw-dual-ue-build-queue).
-			for (const receipt of takeNewUeBuildReceipts(ueBuildControlRoot, watch.key, ueBuildState)) {
-				deliverPmAlert(pi, formatUeBuildAlert(receipt));
+			const ueReceipts = takeNewUeBuildReceipts(ueBuildControlRoot, watch.key, ueBuildState);
+			if (ueReceipts.length > 0) {
+				deliverPmAlert(pi, formatUeBuildAlerts(ueReceipts));
 			}
 		} catch (err) {
 			// Transient I/O error (e.g. EACCES during concurrent rename) — skip this

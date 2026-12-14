@@ -10,6 +10,7 @@ import {
 	createUeBuildNotifyState,
 	ENV_UE_BUILD_DIR,
 	formatUeBuildAlert,
+	formatUeBuildAlerts,
 	takeNewUeBuildReceipts,
 	UE_BUILD_PROMPT_MARKER,
 	type UeBuildReceipt,
@@ -184,5 +185,75 @@ describe("ue-build-notify", () => {
 		expect(buildUeBuildPromptSection(singleDir)).toBeNull();
 		const singlePrompt = buildPmRolePrompt("BASE", path.join(singleDir, ".agenticdoc"), "key-a");
 		expect(singlePrompt).not.toContain(UE_BUILD_PROMPT_MARKER);
+	});
+
+	it("isolates baselines and coalesced batch notifications per key and joins alerts into one message", () => {
+		const targetId = computeUeBuildTargetId(gameDir, engineDir, "build_editor");
+		// Historical receipt for key-b exists before either window initializes.
+		writeReceipt({
+			batch_id: "b-hist-b",
+			target_id: targetId,
+			toolchain: "build_editor",
+			keys: ["key-b"],
+			ok: true,
+			exit_code: 0,
+			error_line_count: 0,
+			errors_file: null,
+			run_dir: "/tmp/hist-b",
+			reason: null,
+			started_at: "2026-12-13T00:00:00Z",
+			finished_at: "2026-12-13T00:01:00Z",
+			seconds: 5,
+		});
+
+		// Window A initializes first and creates its own per-key ack file.
+		const stateA = createUeBuildNotifyState();
+		expect(takeNewUeBuildReceipts(ctrlDir, "key-a", stateA)).toEqual([]);
+
+		// Window B opens/reloads later: must NOT replay b-hist-b just because Window A wrote an ack file.
+		const stateB = createUeBuildNotifyState();
+		expect(takeNewUeBuildReceipts(ctrlDir, "key-b", stateB)).toEqual([]);
+
+		// A new coalesced batch covering both key-a and key-b arrives: BOTH windows receive it independently.
+		writeReceipt({
+			batch_id: "b-shared",
+			target_id: targetId,
+			toolchain: "build_editor",
+			keys: ["key-a", "key-b"],
+			ok: true,
+			exit_code: 0,
+			error_line_count: 0,
+			errors_file: null,
+			run_dir: "/tmp/shared",
+			reason: null,
+			started_at: "2026-12-14T00:00:00Z",
+			finished_at: "2026-12-14T00:01:00Z",
+			seconds: 9,
+		});
+		writeReceipt({
+			batch_id: "b-only-b",
+			target_id: targetId,
+			toolchain: "build_editor",
+			keys: ["key-b"],
+			ok: true,
+			exit_code: 0,
+			error_line_count: 0,
+			errors_file: null,
+			run_dir: "/tmp/only-b",
+			reason: null,
+			started_at: "2026-12-14T00:02:00Z",
+			finished_at: "2026-12-14T00:03:00Z",
+			seconds: 7,
+		});
+
+		const gotA = takeNewUeBuildReceipts(ctrlDir, "key-a", stateA);
+		expect(gotA.map((r) => r.batch_id)).toEqual(["b-shared"]);
+
+		const gotB = takeNewUeBuildReceipts(ctrlDir, "key-b", stateB);
+		expect(gotB.map((r) => r.batch_id)).toEqual(["b-shared", "b-only-b"]);
+		const combined = formatUeBuildAlerts(gotB);
+		expect(combined.split("\n")).toHaveLength(2);
+		expect(combined).toContain("b-shared");
+		expect(combined).toContain("b-only-b");
 	});
 });

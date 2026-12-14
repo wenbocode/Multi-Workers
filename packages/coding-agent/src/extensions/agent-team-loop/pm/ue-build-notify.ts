@@ -56,8 +56,12 @@ export function ueBuildBaseDir(): string {
 	return path.join(os.homedir(), ".mw", "ue-build");
 }
 
-function ackFilePath(controlRoot: string): string {
-	return path.join(controlRoot, ".mw", "ue-build-notified.json");
+function safeKeyFileName(watchKey: string): string {
+	return watchKey.replace(/[^A-Za-z0-9._-]/g, "_");
+}
+
+function ackFilePath(controlRoot: string, watchKey: string): string {
+	return path.join(controlRoot, ".mw", "ue-build-notified", `${safeKeyFileName(watchKey)}.json`);
 }
 
 function receiptKey(receipt: UeBuildReceipt): string {
@@ -131,17 +135,17 @@ function listReceiptsForControl(controlRoot: string): UeBuildReceipt[] {
 }
 
 export interface UeBuildNotifyState {
-	initialized: boolean;
-	seen: Set<string>;
+	initializedKeys: Set<string>;
+	seenByKey: Map<string, Set<string>>;
 }
 
 export function createUeBuildNotifyState(): UeBuildNotifyState {
-	return { initialized: false, seen: new Set<string>() };
+	return { initializedKeys: new Set<string>(), seenByKey: new Map<string, Set<string>>() };
 }
 
-function loadAcked(controlRoot: string): Set<string> | null {
+function loadAcked(controlRoot: string, watchKey: string): Set<string> | null {
 	try {
-		const raw = JSON.parse(fs.readFileSync(ackFilePath(controlRoot), "utf8")) as unknown;
+		const raw = JSON.parse(fs.readFileSync(ackFilePath(controlRoot, watchKey), "utf8")) as unknown;
 		if (!Array.isArray(raw)) return null;
 		return new Set(raw.filter((v): v is string => typeof v === "string"));
 	} catch {
@@ -149,8 +153,8 @@ function loadAcked(controlRoot: string): Set<string> | null {
 	}
 }
 
-function saveAcked(controlRoot: string, seen: Set<string>): void {
-	const target = ackFilePath(controlRoot);
+function saveAcked(controlRoot: string, watchKey: string, seen: Set<string>): void {
+	const target = ackFilePath(controlRoot, watchKey);
 	fs.mkdirSync(path.dirname(target), { recursive: true });
 	const tmp = `${target}.tmp.${process.pid}`;
 	fs.writeFileSync(tmp, `${JSON.stringify([...seen].sort(), null, 2)}\n`, "utf8");
@@ -158,47 +162,54 @@ function saveAcked(controlRoot: string, seen: Set<string>): void {
 }
 
 /**
- * Scan dual UE build `done/` receipts for `watchKey` and return any new
- * receipts not yet delivered. First call without a persisted ack file records
- * existing history as baseline (no replay); subsequent calls return only newly
- * completed batches and persist their ids.
+ * Scan dual UE build `done/` receipts strictly for `watchKey` and return any
+ * new receipts not yet delivered to this key. Ack state is persisted per key
+ * so another PM window's history never breaks this key's baseline or steals
+ * coalesced batch notifications.
  */
 export function takeNewUeBuildReceipts(
 	controlRoot: string,
 	watchKey: string | null | undefined,
 	state: UeBuildNotifyState,
 ): UeBuildReceipt[] {
-	if (!state.initialized) {
-		state.initialized = true;
-		const persisted = loadAcked(controlRoot);
+	const cleanKey = watchKey?.trim();
+	if (!cleanKey) return [];
+
+	const allForKey = listReceiptsForControl(controlRoot).filter((r) => r.keys.includes(cleanKey));
+	let seen = state.seenByKey.get(cleanKey);
+	if (!seen) {
+		seen = new Set<string>();
+		state.seenByKey.set(cleanKey, seen);
+	}
+
+	if (!state.initializedKeys.has(cleanKey)) {
+		state.initializedKeys.add(cleanKey);
+		const persisted = loadAcked(controlRoot, cleanKey);
 		if (persisted) {
-			for (const id of persisted) state.seen.add(id);
+			for (const id of persisted) seen.add(id);
 		} else {
-			for (const r of listReceiptsForControl(controlRoot)) {
-				state.seen.add(receiptKey(r));
+			for (const r of allForKey) {
+				seen.add(receiptKey(r));
 			}
-			if (state.seen.size > 0) {
-				try {
-					saveAcked(controlRoot, state.seen);
-				} catch {
-					// Transient write failure — keep process-local baseline.
-				}
+			try {
+				saveAcked(controlRoot, cleanKey, seen);
+			} catch {
+				// Transient write failure — keep process-local baseline.
 			}
+			return [];
 		}
 	}
-	if (!watchKey) return [];
-	const all = listReceiptsForControl(controlRoot);
+
 	const fresh: UeBuildReceipt[] = [];
-	for (const r of all) {
-		if (!r.keys.includes(watchKey)) continue;
+	for (const r of allForKey) {
 		const id = receiptKey(r);
-		if (state.seen.has(id)) continue;
-		state.seen.add(id);
+		if (seen.has(id)) continue;
+		seen.add(id);
 		fresh.push(r);
 	}
 	if (fresh.length > 0) {
 		try {
-			saveAcked(controlRoot, state.seen);
+			saveAcked(controlRoot, cleanKey, seen);
 		} catch {
 			// Best-effort persistence; process-local `seen` still prevents duplicates.
 		}
@@ -214,6 +225,10 @@ export function formatUeBuildAlert(receipt: UeBuildReceipt): string {
 	const loc = receipt.run_dir ? ` — run_dir: ${receipt.run_dir}` : "";
 	const errHint = !receipt.ok && receipt.errors_file ? `（errors: ${receipt.errors_file}）` : "";
 	return `[mw ue-build] 批次 ${receipt.batch_id}（toolchain=${receipt.toolchain}，keys=${keys}）${verdict}（${detailParts.join("，")}）${loc}${errHint}`;
+}
+
+export function formatUeBuildAlerts(receipts: UeBuildReceipt[]): string {
+	return receipts.map(formatUeBuildAlert).join("\n");
 }
 
 /**
