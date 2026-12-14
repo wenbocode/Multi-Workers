@@ -100,6 +100,32 @@ echo %ERRORLEVEL% > "%LOG%.exit"
 - 编辑器主程序/游戏侧产物更新于 `E:\CFBH\Binaries\Win64` 下（基线记录：Editor 构建真实产出/更新了该目录下的产物）。出处：`build-baseline-ue551-20260917.md:100`。
 - **防"陈旧 DLL 假绿"**：构建后对 DLL 做**字面量核验**（`check_dll_v5.py` 12/12、`check_dll_v4.py` 13/13），证明新代码真的进了二进制（`pm-state.md:796`、`T-27b §5`）。字面量编码坑见 §5.4。
 
+### 2.6 `mw ue-build submit` / `mw ue-toolchain run` 的执行期限与准备准入（源码行为）
+
+> 本节只描述源码入口 `E:/gitlite/Multi-Workers/packages/multi-workers/{ue_build.py,mw.py,ue_build_process.py}` 的行为。它与**当前已安装 release**不是同一份代码：全局安装/版本切换需另行授权（`AGENTS.md` §Multi-Workers 运行版本），本节**不代表**任何安装已生效，也**不解除** Canvas 的准备阻塞。
+
+逐字参数（两个入口共用同一命名与语义）：
+
+```
+mw ue-build submit --project <control> --key <key> --toolchain <NAME>
+    [--args=<STRING>] [--watch <PATH>]...
+    [--timeout-sec <POSITIVE_FINITE_SECONDS>] [--prepare <MODE>] [--json]
+
+mw ue-toolchain run <NAME> --project <control> [--out <DIR>]
+    [--args=<STRING>] [--watch <PATH>]...
+    [--timeout-sec <POSITIVE_FINITE_SECONDS>] [--prepare <MODE>] [--json]
+```
+
+- `--timeout-sec`：执行**硬期限**（整个自有进程树，Windows Job Object），**不是** wait 超时。到期即终止自有树并**确认**退出后才写回执：`exit_code=124`、`timed_out=true`、`ok=false`。期限本身的判定是"锁定"的：带期限的 `wait()` 一旦自己 `TimeoutExpired`，本次运行就记为到期——即使随后 `poll()` 已看到晚到的退出码，也不会被翻回"预算内成功"。**省略 = 旧的无期限行为**（`timeout_sec: null`）。`0`／负数／`NaN`／`±Inf`／非数字在**任何入队、run dir、spawn 之前**拒绝：`--timeout-sec must be > 0, got ...` / `must be finite, got ...`。
+- 期限到期后批次是否放行看 `cleanup_confirmed`：**已确认自有树退出**（`cleanup_confirmed=true`）⇒ 回执为非成功超时，队列照常释放、`next` 可升；**未确认**（`cleanup_confirmed=false`）或**未知**（拿不到可信回执）⇒ 写 `state.blocked`、不升 `next`、不报 `ok`。二者不可混谈。
+- 队列身份 = `(args, timeout_sec, prepare)`，在队列锁内冻结并比较；任一不同 ⇒ `execution-identity-conflict`（exit 1，`queue.json` **字节不变**），`--json` 输出 `{"ok":false,"reason":"execution-identity-conflict","conflict":{"slot","batch_id","fields","queued","requested"}}`。期限用 `repr(float)` 无损前推、精确比较：`30.0001234567` 不会变成 `30.0001`，相邻正期限也不会被容差合并。
+- `--prepare <MODE>`：**仅准备**意图，当前一律**启动前拒绝**。`ue-build submit` 在队列解析/创建/读取/加锁/写入/spawn **之前**即非零退出（连队列目录都不会创建）；`mw ue-toolchain run` 在 run dir/cmd.txt/spawn **之前**非零退出。拒绝文案明确 `no queue change, no run dir, no UBT/Editor launched, and preparation is NOT reported complete`；`run_queue` 侧对旧/外部 writer 留下的 `prepare` 槽位仍二次拒绝（回执 `reason=preparation-not-supported`、`tree_exit_state=not-started`）。
+- **两个入口的拒绝输出契约不同（逐字）**：`ue-build submit --json` 输 `{"ok":false,"reason":"preparation-not-supported","prepare":"<MODE>","error":...}`；直连 `mw ue-toolchain run --json` 也输同形 JSON（`ok=false`、`reason`、`started=false`），**不加 `--json` 时只有 stderr 一行、无 JSON**。`started=false` 是直连入口自己声明的"未启动"正面事实，`ue-build` 的 runner 只认这条：没有 meta.json 也没有它时（缺 run dir、缺 `cmd.txt`、目录不可读、目录名碰撞、supervisor 起不来）一律**未知**、阻断后继，绝不推断成 `not-started`。
+- 同一拒绝也覆盖**命令串里带动作图导出 flag** 的请求：`-WriteOutdatedActions`、`-XGEExport`（提交侧扫 `--args`，直连侧扫渲染后的整条命令，含 toolchain 模板）。匹配按**参数边界**：先按引号切 token，token 必须以 `-` 开头，取 `=`/`:` 之前的 switch 名做大小写不敏感比较。因此 `-XGEExport`、`-xgeexport`、`-WriteOutdatedActions=out.json`、`-WriteOutdatedActions:out.json`、`"-XGEExport"` 都被拒绝；而普通参数**值/路径**如 `-Log=E:/temp/-XGEExport/session.log`、`-Label=not-WriteOutdatedActions-backup` 不会被误拒绝（其 switch 名分别是 `Log`/`Label`）。该名单只列 UE5.9 源码复核证明不安全的两个 BuildMode flag，**不是**通用 shell 沙箱／白名单签名平台，也不继续穷举新 UE flag；`--args` 其余内容仍逐字前推。
+- 不支持准备的逐字理由（`reason=preparation-not-supported`，出处 `.agenticdoc/mw-ue-build-preparation-safety/evidence/research/preparation-policy.md`）：UE5.9 源码路径显示 `BuildMode -WriteOutdatedActions`（及 `-XGEExport`）在导出**之前可能**执行 `GatherModuleDependencies` 预处理动作、`DeleteOutdatedProducedItems` 清理、`ActionHistory.Save`、`CreateDirectoriesForProducedItems` 建目录——这些是**条件性可能**的副作用，具体会不会发生取决于目标/编译状态，本次未逐次测量，不能写成"每次都会真实删除"；关键是**没有找到可证明安全的入口**，因此不做安全承诺、不启动。`-SkipBuild` 会跳过整个导出块（拿不到动作清单）；默认 `JsonExport` 不传 `Actions`（只有 target/module 元数据）；`GenerateClangDatabase` 给的是 `compile_commands.json`。四者都不是"仅准备"，替换产物需用户改授权。
+- 回执 `tree_exit_state`（`confirmed|unconfirmed|unknown|not-started|no-claim`，可用 `ue_build.tree_exit_state(result)`/`ue_build.TREE_EXIT_*`）：只有 `cleanup_confirmed=true` 才算自有树已确认退出；`false`（未确认）与 `unknown`（缺 meta／meta 缺 `cleanup_confirmed`／目录不可读／supervisor 未回执）都会写 `state.blocked` 并拒绝后继批次（`ue-build status` 会显示 blocked）；`not-started` **只**来自正面未启动事实（直连入口 `started=false` 的拒绝、或 runner 自己注入的 `prepare` 二次拒绝），才不阻断。`no-claim` 只用于内存 stub（无树事实），生产回执不会落到它。无自动清除与手工 override 入口。
+- **无期限（旧行为）注意**：不带 `--timeout-sec` 时不施加期限，但若父进程已退出而后代仍在跑，会在约 `2s` 宽限后终止这棵自有树，并以 `tree_terminated_after_exit=true`／`reason=residual-tree-terminated-after-parent-exit` **显式失败**（不冒充干净成功）。因此"无期限 = 与旧版完全一致"的说法不成立：旧语义保留了、但不再是静默成功。
+
 ---
 
 ## 3. 真机驱动编辑器

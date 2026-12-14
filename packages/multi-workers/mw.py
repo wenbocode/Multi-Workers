@@ -72,6 +72,7 @@ import rag_templates
 import replan_tasks
 import thinking_config
 import ue_build
+import ue_build_process
 import ue_deploy
 import ue_verify
 import usage
@@ -8868,6 +8869,25 @@ def _toolchain_load_config(project_dir: pathlib.Path) -> dict | None:
         return None
 
 
+def _toolchain_run_refusal(args: argparse.Namespace, message: str, reason: str, *, requested: str | None = None) -> int:
+    """Refuse a `ue-toolchain run` request before it creates anything.
+
+    Keeps the human-readable stderr line and, with `--json`, emits the same
+    machine-readable refusal object the `ue-build submit` entry already uses
+    (`ok=false`, `reason`, `started=false`). `started=false` is the only positive
+    zero-start fact `ue-build`'s production exec accepts: without it a missing run
+    dir/cmd.txt/meta.json is *unknown* (and blocks the queue), never a proof that
+    nothing was launched.
+    """
+    payload: dict = {"ok": False, "error": message, "reason": reason, "started": False}
+    if requested is not None:
+        payload["prepare"] = requested
+    if getattr(args, "json", False):
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    print(f"[mw ue-toolchain] Error: {message}", file=sys.stderr)
+    return 1
+
+
 def _toolchain_run(args: argparse.Namespace) -> int:
     """Execute toolchain.<name> from the control root with the practice
     guide's evidence discipline (§2.2/§2.3/§4.2): verbatim cmd.txt, UTF-8
@@ -8876,30 +8896,80 @@ def _toolchain_run(args: argparse.Namespace) -> int:
     watched sources were not edited while the command ran, EOL-normalized
     so autocr lf flips are not false drift). Verdict = exit 0 AND zero
     error lines AND zero drift; anything else exits 1 so scripts can gate
-    on it (differential acceptance compares two runs' errors.txt sets)."""
+    on it (differential acceptance compares two runs' errors.txt sets).
+
+    --timeout-sec is a HARD execution deadline for the command's whole process
+    tree (ue_build_process.run_bounded -> Job Object on win32), not a wait
+    timeout: on expiry the tree is terminated and its exit confirmed before the
+    verdict is written. --prepare is refused before start: no native, provably
+    bounded preparation entry point exists, so nothing dangerous is ever claimed
+    safe and no UBT is launched for a preparation-only request. The same refusal
+    also covers a rendered command that carries an action-graph export flag
+    (ue_build.PREPARATION_FLAG_TOKENS).
+
+    Every pre-launch refusal (bad deadline, `--prepare`, target-config/unknown
+    toolchain/render failure, export flag) also prints, with `--json`, the same
+    machine-readable object `ue-build submit` uses (`ok=false`, `reason`,
+    `started=false`). `started=false` is the supervisor's own positive zero-start
+    statement: `ue-build`'s production exec accepts it as `not-started` and treats
+    a missing run dir/cmd.txt/meta.json as *unknown* otherwise."""
+    try:
+        # Validate before any side effect (run dir, cmd.txt, spawn): a bad
+        # deadline must be refused pre-start, never coerced to a default.
+        timeout_sec = ue_build_process.validate_timeout_sec(
+            getattr(args, "timeout_sec", None), flag="--timeout-sec"
+        )
+    except ue_build_process.ExecutionDeadlineError as exc:
+        return _toolchain_run_refusal(args, str(exc), "execution-deadline-rejected")
+    prepare_mode = (getattr(args, "prepare", None) or "").strip()
+    if prepare_mode:
+        # Refused before the run dir, cmd.txt and the spawn: a preparation-only
+        # request must never reach a toolchain command that could preprocess, delete
+        # outdated items, rewrite action history or create output directories.
+        return _toolchain_run_refusal(
+            args,
+            f"{ue_build.PREPARATION_UNSUPPORTED_MESSAGE} "
+            f"(--prepare={prepare_mode!r}, reason={ue_build.PREPARATION_UNSUPPORTED_REASON})",
+            ue_build.PREPARATION_UNSUPPORTED_REASON,
+            requested=prepare_mode,
+        )
     project_dir = pathlib.Path(args.project).resolve()
-    config = _toolchain_load_config(project_dir)
-    if config is None:
-        return 1
+    try:
+        config = mw_common.load_target_config(project_dir)
+    except mw_common.TargetConfigError as exc:
+        return _toolchain_run_refusal(
+            args, f"target config {exc.kind}: {exc}", "target-config-error"
+        )
     toolchain = config.get("toolchain") or {}
     template = toolchain.get(args.name)
     if template is None:
-        print(
-            f"[mw ue-toolchain] Error: no toolchain command named '{args.name}' "
+        return _toolchain_run_refusal(
+            args,
+            f"no toolchain command named '{args.name}' "
             f"(configured: {', '.join(toolchain) or 'none'})",
-            file=sys.stderr,
+            "unknown-toolchain",
         )
-        return 1
     try:
         command = mw_common.render_toolchain_command(template, config)
     except mw_common.TargetConfigError as e:
-        print(f"[mw ue-toolchain] Error: {e.kind}: {e}", file=sys.stderr)
-        return 1
+        return _toolchain_run_refusal(args, f"{e.kind}: {e}", "toolchain-command-unrenderable")
     # forwarded extra args (--args "...") are appended verbatim; a single
     # string sidesteps argparse's REMAINDER quirk (everything after the name
     # positional would be swallowed, including --project)
     if args.args and args.args.strip():
         command = command + " " + args.args.strip()
+    # The same frozen preparation policy as `ue-build submit`, also covering a
+    # toolchain template that itself switches UBT into action-graph export mode.
+    # Still before the run dir, cmd.txt and the spawn: nothing is launched for it.
+    try:
+        ue_build.refuse_unsupported_preparation(prepare_mode, command)
+    except ue_build.UeBuildPreparationUnsupported as exc:
+        return _toolchain_run_refusal(
+            args,
+            f"{exc} (reason={ue_build.PREPARATION_UNSUPPORTED_REASON})",
+            ue_build.PREPARATION_UNSUPPORTED_REASON,
+            requested=exc.requested,
+        )
 
     control_root = pathlib.Path(config["control_root"])
     out_parent = pathlib.Path(args.out).resolve() if args.out else None
@@ -8919,13 +8989,50 @@ def _toolchain_run(args: argparse.Namespace) -> int:
     (run_dir / "cmd.txt").write_text(command + "\n", encoding="utf-8", newline="\n")
     print(f"[mw ue-toolchain] run: {command}")
     print(f"[mw ue-toolchain] dir: {run_dir}")
-    started = time.time()
-    proc = subprocess.run(command, shell=True, cwd=str(control_root), capture_output=True)
-    seconds = time.time() - started
-    log_text = (proc.stdout or b"").decode("utf-8", errors="replace") + "\n" + \
-        (proc.stderr or b"").decode("utf-8", errors="replace")
-    (run_dir / "run.log").write_text(log_text, encoding="utf-8", newline="\n")
-    (run_dir / "exit.txt").write_text(f"{proc.returncode}\n", encoding="utf-8", newline="\n")
+    try:
+        exec_res = ue_build_process.run_bounded(
+            command,
+            shell=True,
+            cwd=str(control_root),
+            timeout_sec=timeout_sec,
+            log_path=run_dir / "run.log",
+        )
+    except ue_build_process.ProcessSupervisionError as exc:
+        # Fail closed: no tree supervision means no execution and no verdict.
+        (run_dir / "run.log").write_text(f"[mw ue-toolchain] {exc}\n", encoding="utf-8", newline="\n")
+        (run_dir / "exit.txt").write_text("1\n", encoding="utf-8", newline="\n")
+        (run_dir / "errors.txt").write_text("", encoding="utf-8", newline="\n")
+        (run_dir / "meta.json").write_text(
+            json.dumps(
+                {
+                    "name": args.name,
+                    "template": template,
+                    "command": command,
+                    "cwd": str(control_root),
+                    "exit_code": 1,
+                    "seconds": 0.0,
+                    "error_line_count": 0,
+                    "watched_drift_count": 0,
+                    "watched": [],
+                    "timeout_sec": timeout_sec,
+                    "timed_out": False,
+                    "cleanup_confirmed": False,
+                    "ok": False,
+                    "reason": "process-supervision-unavailable",
+                    "run_dir": str(run_dir),
+                },
+                indent=2,
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+            newline="\n",
+        )
+        print(f"[mw ue-toolchain] Error: {exc}", file=sys.stderr)
+        return 1
+    seconds = float(exec_res["seconds"])
+    returncode = int(exec_res["exit_code"])
+    log_text = (run_dir / "run.log").read_text(encoding="utf-8", errors="replace")
+    (run_dir / "exit.txt").write_text(f"{returncode}\n", encoding="utf-8", newline="\n")
     error_lines = mw_common.scan_build_error_lines(log_text)
     (run_dir / "errors.txt").write_text(
         "".join(line + "\n" for line in error_lines), encoding="utf-8", newline="\n"
@@ -8936,28 +9043,74 @@ def _toolchain_run(args: argparse.Namespace) -> int:
         entry["drift"] = entry["after"] != entry["before"]
     drift = [e for e in watched if e["drift"]]
 
-    ok = proc.returncode == 0 and not error_lines and not drift
+    timed_out = bool(exec_res["timed_out"])
+    cleanup_confirmed = bool(exec_res["cleanup_confirmed"])
+    tree_terminated_after_exit = bool(exec_res.get("tree_terminated_after_exit"))
+    if not cleanup_confirmed:
+        reason = "timeout-cleanup-unconfirmed" if timed_out else "tree-exit-unconfirmed"
+    elif timed_out:
+        reason = "timeout"
+    elif tree_terminated_after_exit:
+        # Unbounded (no --timeout-sec) legacy call whose parent exited while its own
+        # descendants were still alive: they were terminated, so the run is never a
+        # clean success and the parent's exit code is not reported as one.
+        reason = "residual-tree-terminated-after-parent-exit"
+    elif returncode != 0:
+        reason = "toolchain-failed"
+    elif error_lines:
+        reason = "error-signatures"
+    elif drift:
+        reason = "watch-drift"
+    else:
+        reason = None
+    ok = (
+        returncode == 0
+        and not error_lines
+        and not drift
+        and not timed_out
+        and cleanup_confirmed
+        and not tree_terminated_after_exit
+    )
     meta = {
         "name": args.name,
         "template": template,
         "command": command,
         "cwd": str(control_root),
-        "exit_code": proc.returncode,
+        "exit_code": returncode,
         "seconds": round(seconds, 2),
         "error_line_count": len(error_lines),
         "watched_drift_count": len(drift),
         "watched": watched,
+        "timeout_sec": timeout_sec,
+        "timed_out": timed_out,
+        "cleanup_confirmed": cleanup_confirmed,
+        "tree_terminated_after_exit": bool(exec_res.get("tree_terminated_after_exit")),
+        "tree_cleanup": exec_res.get("cleanup_detail"),
         "ok": ok,
+        "reason": reason,
         "run_dir": str(run_dir),
     }
     (run_dir / "meta.json").write_text(
         json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8", newline="\n"
     )
     print(
-        f"[mw ue-toolchain] exit={proc.returncode} seconds={seconds:.1f} "
+        f"[mw ue-toolchain] exit={returncode} seconds={seconds:.1f} "
         f"error_lines={len(error_lines)} watched_drift={len(drift)}/{len(watched)} "
         f"— {'OK' if ok else 'ATTENTION'}"
     )
+    if timed_out:
+        print(
+            f"[mw ue-toolchain] deadline: timeout after {timeout_sec:g}s "
+            f"(tree cleanup confirmed={cleanup_confirmed})",
+            file=sys.stderr,
+        )
+    if tree_terminated_after_exit:
+        print(
+            "[mw ue-toolchain] unbounded run (no --timeout-sec): the command exited "
+            "while its own descendants were still running; they were terminated, so "
+            "this is NOT a clean success. Pass --timeout-sec for a bounded run.",
+            file=sys.stderr,
+        )
     if args.json:
         print(json.dumps(meta, indent=2, ensure_ascii=False))
     return 0 if ok else 1
@@ -16354,6 +16507,16 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ub_submit_p.add_argument("--key", required=True, help="Owning project key")
     ub_submit_p.add_argument("--toolchain", required=True, help="Configured toolchain.<NAME> command")
     ub_submit_p.add_argument("--args", default=None, help="Extra arguments forwarded to ue-toolchain run")
+    ub_submit_p.add_argument("--timeout-sec", type=float, default=None, metavar="SECONDS",
+                             help="Hard execution deadline (positive finite seconds) for this batch's whole "
+                                  "process tree, forwarded to ue-toolchain run --timeout-sec. "
+                                  "0/negative/NaN/Inf are rejected before anything is enqueued. "
+                                  "Requests with a different deadline never share a queue slot")
+    ub_submit_p.add_argument("--prepare", default=None, metavar="MODE",
+                             help="Preparation-only intent. Always refused before the queue is "
+                                  "resolved/created/mutated or a runner is spawned: no native "
+                                  "UE5.9 preparation entry point is proven to bound its side "
+                                  "effects, so it is never treated as a safe export")
     ub_submit_p.add_argument("--watch", action="append", default=[], help="Source file path(s) forwarded to ue-toolchain run --watch (deduped across coalesced batches)")
     ub_submit_p.add_argument("--no-spawn", action="store_true", help=argparse.SUPPRESS)
     ub_submit_p.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
@@ -16440,6 +16603,15 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                           help="String appended verbatim to the rendered command. Use the equals "
                                "form (--args=\"-MaxParallelActions=16\") when the value starts "
                                "with '-' — argparse rejects it as an unknown flag otherwise")
+    tc_run_p.add_argument("--timeout-sec", type=float, default=None, metavar="SECONDS",
+                          help="Hard execution deadline (positive finite seconds) for the command's "
+                               "whole process tree. On expiry the tree is killed and its exit "
+                               "confirmed before the verdict is written (exit 124/timed_out). "
+                               "Omit for the legacy unbounded run")
+    tc_run_p.add_argument("--prepare", default=None, metavar="MODE",
+                          help="Preparation-only intent. Always refused before the run dir is "
+                               "created and before anything is spawned: no native UE5.9 "
+                               "preparation entry point is proven to bound its side effects")
     tc_run_p.add_argument("--json", action="store_true", help="Also print meta.json to stdout")
     tc_targets_p = toolchain_sub.add_parser(
         "targets", help="List UE build target names from <game>/Source/*.Target.cs (read, never guess)")
