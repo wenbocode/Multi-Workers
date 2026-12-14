@@ -1509,3 +1509,82 @@ def test_mw_lite_dispatch_forwards_context_refs_to_codex_dispatch(tmp_path, monk
     )
     assert res["reused"] is False
     assert captured["payload"]["context_refs"] == ["evidence/prev.md"]
+
+
+def test_preview_refuses_card_missing_dispatch_seeds(fixture):
+    """replan_tasks preview refuses cards missing seed:goal.md or seed:path:line before freezing."""
+    project, _, _, _ = fixture
+    inspected = tool(project, "inspect", task="old")
+    args = {k: inspected[k] for k in ("issue", "snapshot")}
+
+    def make_plan(context_line: str) -> dict:
+        md = (
+            f"type: coding\ntimeout: 8\n\n## 上下文\n{context_line}\n## 要求\nAC-001 AC-002\n"
+            "## 交付格式\nresult.json\n## 写入允许面\n- src/seeded.py\n## 写入禁止面\n其它\n"
+            "## 验收命令\npython -m unittest\n## 改动历史\nfirst\n"
+        )
+        return {
+            "action": "narrow",
+            "reason": "seed check",
+            "units": [{
+                "id": "seeded",
+                "markdown": md,
+                "covers": ["AC-001", "AC-002"],
+                "depends_on": [],
+                "resources": [],
+                "reuse": "existing artifacts",
+                "first_check": "check seed",
+                "expected": "pass",
+            }],
+        }
+
+    with pytest.raises(ValueError) as exc_path:
+        tool(project, "preview", **args, plan=make_plan("目标见 goal.md"))
+    assert "seed:path:line" in str(exc_path.value)
+    assert "seed:goal.md" not in str(exc_path.value)
+
+    with pytest.raises(ValueError) as exc_goal:
+        tool(project, "preview", **args, plan=make_plan("入口见 src/seeded.py:12"))
+    assert "seed:goal.md" in str(exc_goal.value)
+    assert "seed:path:line" not in str(exc_goal.value)
+
+    with pytest.raises(ValueError) as exc_both:
+        tool(project, "preview", **args, plan=make_plan("无锚点上下文"))
+    assert "seed:goal.md" in str(exc_both.value)
+    assert "seed:path:line" in str(exc_both.value)
+
+    both = tool(project, "preview", **args, plan=make_plan("目标见 goal.md；入口 src/seeded.py:12"))
+    assert both["initial_batch"] == ["seeded"]
+
+
+def test_preview_unknown_dependency_names_unit_and_external_dep_before_coverage(fixture):
+    """unknown dependency names the offending unit/dep in plan.units[].depends_on and runs before coverage."""
+    project, _, _, _ = fixture
+    inspected = tool(project, "inspect", task="old")
+    args = {k: inspected[k] for k in ("issue", "snapshot")}
+
+    # Intentionally omit AC-002 from covers (matching a partial probe) while referencing an external card.
+    bad_plan = {
+        "action": "narrow",
+        "reason": "replan with external predecessor",
+        "units": [unit("T-003-replan", "AC-001", ["T-002-vault-feasibility-research"])],
+    }
+    with pytest.raises(ValueError) as exc:
+        tool(project, "preview", **args, plan=bad_plan)
+    reason = str(exc.value)
+    assert "unknown dependency in proposed units" in reason
+    assert "T-003-replan" in reason
+    assert "T-002-vault-feasibility-research" in reason
+    assert "plan.units[].depends_on" in reason
+    assert "[]" in reason
+
+    good_plan = {
+        "action": "narrow",
+        "reason": "replan with empty intra-plan depends_on",
+        "units": [{
+            **unit("T-003-replan", "AC-001", []),
+            "covers": ["AC-001", "AC-002"],
+        }],
+    }
+    good = tool(project, "preview", **args, plan=good_plan)
+    assert good["initial_batch"] == ["T-003-replan"]

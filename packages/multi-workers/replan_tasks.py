@@ -21,6 +21,10 @@ import scope_review
 from autopilot import dispatch as cards
 from autopilot import state, write_face
 
+# Keep aligned with packages/coding-agent/src/extensions/agent-team-loop/shared/dispatch-card.ts
+_SEED_GOAL_ANCHOR = "goal.md"
+_SEED_PATH_LINE_RE = re.compile(r"[A-Za-z0-9_][\w./-]*\.[A-Za-z][A-Za-z0-9]{0,7}:\d+")
+
 
 def identifier(value: str) -> str:
     if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,159}", value) or value.endswith("."):
@@ -785,6 +789,19 @@ def preview(project: Path, key_dir: Path, current: dict, plan: dict, *,
         if role not in {*cards.PRODUCER_EXTRA_ITEMS, *cards.REGISTRY} or any(
                 re.search(r"^##[ \t]+" + heading + r"[ \t]*\n\s*(?!#)\S", md, re.M) is None for heading in headings):
             raise ValueError(f"{stem}: expected a dispatchable card with header and sections")
+        missing_seeds = [
+            item
+            for item, present in (
+                ("seed:goal.md", _SEED_GOAL_ANCHOR in md),
+                ("seed:path:line", _SEED_PATH_LINE_RE.search(md) is not None),
+            )
+            if not present
+        ]
+        if missing_seeds:
+            raise ValueError(
+                f"{stem}: missing required dispatch seed(s): {', '.join(missing_seeds)} "
+                "(include a goal.md reference and at least one path:line reference before freezing)"
+            )
         minutes = float(mw_common.read_task_header_scalar(md, "timeout") or 0)
         if not math.isfinite(minutes) or minutes <= 0:
             raise ValueError(f"{stem}: missing positive timeout header")
@@ -795,6 +812,20 @@ def preview(project: Path, key_dir: Path, current: dict, plan: dict, *,
             raise ValueError(f"{stem}: invalid write face: {faces[stem].code}: {faces[stem].detail}")
         resources[stem] = unit.get("resources")
         coverage.update(unit["covers"])
+    unknown_deps = {
+        stem: sorted(deps - graph.keys())
+        for stem, deps in graph.items()
+        if deps - graph.keys()
+    }
+    if unknown_deps:
+        details = "; ".join(f"{stem}: {bad}" for stem, bad in unknown_deps.items())
+        allowed = sorted(graph.keys())
+        raise ValueError(
+            f"unknown dependency in proposed units ({details}); "
+            f"plan.units[].depends_on only accepts ids in this preview ({allowed}); "
+            "omit completed/existing external cards (use [] when there is no intra-plan dependency; "
+            "pending predecessors of the source card are inherited automatically)"
+        )
     structured = current["closure"] or any(not item.startswith("AC-") for item in current["coverage"])
     if (units or choice == "direct-exec" and structured) and (missing := set(current["coverage"]) - coverage):
         raise ValueError(f"unassigned acceptance or required coverage: {sorted(missing)}")
@@ -818,8 +849,6 @@ def preview(project: Path, key_dir: Path, current: dict, plan: dict, *,
                 raise ValueError(f"{stem}: {reason or conflict.reason}")
     elif existing:
         raise ValueError("ready_existing belongs to schedule")
-    if any(deps - graph.keys() for deps in graph.values()):
-        raise ValueError("unknown dependency in proposed units")
     ordered = list(TopologicalSorter(graph).static_order())
     ancestors = {}
     for stem in ordered:
