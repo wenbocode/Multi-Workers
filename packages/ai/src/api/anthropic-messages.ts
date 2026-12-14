@@ -806,8 +806,9 @@ export const streamSimple: StreamFunction<"anthropic-messages", SimpleStreamOpti
 	assertRequestAuth(model.provider, options?.apiKey, options?.headers);
 
 	const base = buildBaseOptions(model, context, options, options?.apiKey);
+	const toolChoice = (options as AnthropicOptions | undefined)?.toolChoice;
 	if (!options?.reasoning) {
-		return stream(model, context, { ...base, thinkingEnabled: false } satisfies AnthropicOptions);
+		return stream(model, context, { ...base, thinkingEnabled: false, toolChoice } satisfies AnthropicOptions);
 	}
 
 	// For models with adaptive thinking: use an effort level.
@@ -818,6 +819,7 @@ export const streamSimple: StreamFunction<"anthropic-messages", SimpleStreamOpti
 			...base,
 			thinkingEnabled: true,
 			effort,
+			toolChoice,
 		} satisfies AnthropicOptions);
 	}
 
@@ -837,6 +839,7 @@ export const streamSimple: StreamFunction<"anthropic-messages", SimpleStreamOpti
 		maxTokens,
 		thinkingEnabled: true,
 		thinkingBudgetTokens: Math.min(adjusted.thinkingBudget, Math.max(0, maxTokens - 1024)),
+		toolChoice,
 	} satisfies AnthropicOptions);
 };
 

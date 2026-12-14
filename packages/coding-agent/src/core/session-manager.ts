@@ -402,7 +402,27 @@ export function sessionEntryToContextMessages(entry: SessionEntry): AgentMessage
 		return [createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp)];
 	}
 	if (entry.type === "compaction") {
-		return [createCompactionSummaryMessage(entry.summary, entry.tokensBefore, entry.timestamp)];
+		const rawCompaction =
+			entry.details && typeof entry.details === "object"
+				? (entry.details as { openaiCompaction?: unknown }).openaiCompaction
+				: undefined;
+		const openaiCompaction =
+			rawCompaction &&
+			typeof rawCompaction === "object" &&
+			typeof (rawCompaction as { provider?: unknown }).provider === "string" &&
+			typeof (rawCompaction as { baseUrl?: unknown }).baseUrl === "string" &&
+			typeof (rawCompaction as { encryptedContent?: unknown }).encryptedContent === "string" &&
+			(rawCompaction as { encryptedContent: string }).encryptedContent.length > 0
+				? {
+						provider: (rawCompaction as { provider: string }).provider,
+						baseUrl: (rawCompaction as { baseUrl: string }).baseUrl,
+						...(typeof (rawCompaction as { id?: unknown }).id === "string"
+							? { id: (rawCompaction as { id: string }).id }
+							: {}),
+						encryptedContent: (rawCompaction as { encryptedContent: string }).encryptedContent,
+					}
+				: undefined;
+		return [createCompactionSummaryMessage(entry.summary, entry.tokensBefore, entry.timestamp, openaiCompaction)];
 	}
 	return [];
 }

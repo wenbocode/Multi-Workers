@@ -306,6 +306,32 @@ describe("window compact model", () => {
 		expect(calls).toEqual([]);
 	});
 
+	it("forwards portable transport timeout and retry controls across providers without leaking source auth", async () => {
+		const { h, calls, command, history } = await fixture();
+		await command("compact-model compact-fixture/summary/model");
+		history();
+		const baseStream = h.session.modelRuntime.streamSimple.bind(h.session.modelRuntime);
+		h.session.agent.streamFunction = (model, context, options) =>
+			baseStream(model, context, {
+				...options,
+				timeoutMs: 123_456,
+				websocketConnectTimeoutMs: 45_000,
+				maxRetries: 2,
+				maxRetryDelayMs: 9_000,
+			});
+		await h.session.compact();
+		expect(calls).toHaveLength(1);
+		expect(calls[0].options).toMatchObject({
+			apiKey: "target-secret",
+			headers: { "x-target": "target-value" },
+			timeoutMs: 123_456,
+			websocketConnectTimeoutMs: 45_000,
+			maxRetries: 2,
+			maxRetryDelayMs: 9_000,
+		});
+		expect(JSON.stringify(calls[0].options)).not.toMatch(/source-secret|source-private|x-source-secret/);
+	});
+
 	it.each(["bad-request", "budget", "cancel"] as const)("preserves context after target %s", async (mode) => {
 		const { h, target, command, history, calls } = await fixture(mode === "budget" ? 23000 : 100000);
 		await command("compact-model compact-fixture/summary/model");

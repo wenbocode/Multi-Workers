@@ -6,7 +6,7 @@
  */
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { ImageContent, Message, TextContent } from "@earendil-works/pi-ai";
+import type { ImageContent, Message, OpenAIResponsesCompactionState, TextContent } from "@earendil-works/pi-ai";
 
 export const COMPACTION_SUMMARY_PREFIX = `The conversation history before this point was compacted into the following summary:
 
@@ -64,6 +64,7 @@ export interface CompactionSummaryMessage {
 	summary: string;
 	tokensBefore: number;
 	timestamp: number;
+	openaiCompaction?: OpenAIResponsesCompactionState;
 }
 
 // Extend CustomAgentMessages via declaration merging
@@ -110,12 +111,14 @@ export function createCompactionSummaryMessage(
 	summary: string,
 	tokensBefore: number,
 	timestamp: string,
+	openaiCompaction?: OpenAIResponsesCompactionState,
 ): CompactionSummaryMessage {
 	return {
 		role: "compactionSummary",
 		summary: summary,
 		tokensBefore,
 		timestamp: new Date(timestamp).getTime(),
+		...(openaiCompaction ? { openaiCompaction } : {}),
 	};
 }
 
@@ -180,6 +183,7 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
 							{ type: "text" as const, text: COMPACTION_SUMMARY_PREFIX + m.summary + COMPACTION_SUMMARY_SUFFIX },
 						],
 						timestamp: m.timestamp,
+						...(m.openaiCompaction ? { openaiCompaction: m.openaiCompaction } : {}),
 					};
 				case "user":
 				case "assistant":

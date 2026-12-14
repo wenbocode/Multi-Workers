@@ -16,7 +16,7 @@
 
 当前压缩实现本身使用独立 session 和 `cacheRetention=none`。切换 compact 模型不会切换任务模型；压缩替换历史可能降低后续请求的缓存命中率。
 
-HTTP 400 摘要错误显示固定分类：
+HTTP 400 及常见上游/传输摘要错误显示固定分类：
 
 | summary | 含义 |
 | --- | --- |
@@ -25,7 +25,13 @@ HTTP 400 摘要错误显示固定分类：
 | context | 上下文超过容量 |
 | request_format | JSON、消息格式或工具调用关系不符合要求 |
 | bad_request | 已知 HTTP 400，但缺少可识别的具体原因 |
+| timeout | 请求或首包/流读取超时（含 408 / 504 / 524） |
+| overloaded | 上游过载或资源耗尽（含 529） |
+| stream_drop | 流未返回终止事件即中断或连接被对端关闭 |
+| network | 网络连接失败或重置 |
+| server_error | 上游 5xx 服务端或网关错误 |
+| provider_error | 网关返回通用 `Provider returned error` |
 
-例如 `MW_CONTEXT_POLICY:SUMMARY_FAILED (summary=parameter; http=400)`。分类只输出允许的枚举与状态，不输出上游错误原文。
+例如 `MW_CONTEXT_POLICY:SUMMARY_FAILED (summary=parameter; http=400)` 或 `MW_CONTEXT_POLICY:SUMMARY_FAILED (summary=timeout; http=504)`。分类只输出允许的枚举与状态，不输出上游错误原文。
 
 源码改动需要按项目现有流程更新扩展 bundle 后重载窗口；仅修改源码不会更新已安装的 bundle。

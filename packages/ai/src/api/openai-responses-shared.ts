@@ -1,6 +1,7 @@
 import type OpenAI from "openai";
 import type {
 	Tool as OpenAITool,
+	ResponseCompactionItemParam,
 	ResponseCreateParamsStreaming,
 	ResponseInput,
 	ResponseInputContent,
@@ -182,6 +183,19 @@ export function convertResponsesMessages<TApi extends Api>(
 	let msgIndex = 0;
 	for (const msg of transformedMessages) {
 		if (msg.role === "user") {
+			if (
+				msg.openaiCompaction &&
+				msg.openaiCompaction.provider === model.provider &&
+				msg.openaiCompaction.baseUrl === model.baseUrl &&
+				msg.openaiCompaction.encryptedContent
+			) {
+				messages.push({
+					type: "compaction",
+					encrypted_content: msg.openaiCompaction.encryptedContent,
+					...(msg.openaiCompaction.id ? { id: msg.openaiCompaction.id } : {}),
+				} satisfies ResponseCompactionItemParam);
+				continue;
+			}
 			if (typeof msg.content === "string") {
 				messages.push({
 					role: "user",

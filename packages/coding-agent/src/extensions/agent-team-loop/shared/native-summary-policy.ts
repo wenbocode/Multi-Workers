@@ -1,4 +1,13 @@
-import type { Api, AssistantMessage, Context, Model, SimpleStreamOptions, Usage } from "@earendil-works/pi-ai";
+import type {
+	Api,
+	AssistantMessage,
+	Context,
+	Model,
+	SimpleStreamOptions,
+	ThinkingLevel,
+	Usage,
+} from "@earendil-works/pi-ai";
+import { projectSummaryFailure } from "./context-summary-diagnostics.ts";
 
 export const NATIVE_SUMMARY_POLICY = {
 	minimumOutputTokens: 16384,
@@ -10,7 +19,7 @@ export const NATIVE_SUMMARY_POLICY = {
 export interface NativeSummaryAttempt {
 	attempt: number;
 	maxTokens: number;
-	reasoning: "off";
+	reasoning: "off" | ThinkingLevel;
 	status: AssistantMessage["stopReason"];
 	usage: Pick<Usage, "input" | "output" | "cacheRead" | "cacheWrite"> | null;
 	reasoningTokens: number | null;
@@ -23,6 +32,14 @@ export interface NativeSummaryReport {
 	summaryStatus: AssistantMessage["stopReason"];
 	invalid: boolean;
 	attempts: NativeSummaryAttempt[];
+}
+
+function fallbackSummaryReasoning(model: Model<Api>, requested?: ThinkingLevel): ThinkingLevel {
+	const candidates: Array<ThinkingLevel | undefined> = ["low", "medium", requested, "high"];
+	for (const level of candidates) {
+		if (level && model.thinkingLevelMap?.[level] !== null) return level;
+	}
+	return "low";
 }
 
 /** Retry only summary generation, before native core can persist or replace context. */
@@ -41,18 +58,31 @@ export async function runNativeSummaryPolicy(
 		Math.max(options?.maxTokens ?? 0, NATIVE_SUMMARY_POLICY.minimumOutputTokens),
 	);
 	let accumulated: Usage | undefined;
+	let retryReason: "truncation" | "reasoning_unsupported" | undefined;
 	for (let index = 0; index < NATIVE_SUMMARY_POLICY.maxAttempts; index++) {
 		options?.signal?.throwIfAborted();
-		const requestOptions = {
+		const attemptReasoning: "off" | ThinkingLevel =
+			retryReason === "reasoning_unsupported" ? fallbackSummaryReasoning(model, options?.reasoning) : "off";
+		const maxTokens =
+			retryReason === "reasoning_unsupported"
+				? initialMaxTokens
+				: Math.min(model.maxTokens, initialMaxTokens * NATIVE_SUMMARY_POLICY.outputGrowth ** index);
+		const requestOptions: SimpleStreamOptions = {
 			...options,
-			maxTokens: Math.min(model.maxTokens, initialMaxTokens * NATIVE_SUMMARY_POLICY.outputGrowth ** index),
+			maxTokens,
 		};
-		delete requestOptions.reasoning;
-		delete requestOptions.thinkingBudgets;
-		// Raw stream callers can carry provider-specific options outside SimpleStreamOptions.
-		Reflect.deleteProperty(requestOptions, "reasoningEffort");
+		if (attemptReasoning === "off") {
+			delete requestOptions.reasoning;
+			delete requestOptions.thinkingBudgets;
+			// Raw stream callers can carry provider-specific options outside SimpleStreamOptions.
+			Reflect.deleteProperty(requestOptions, "reasoningEffort");
+		} else {
+			requestOptions.reasoning = attemptReasoning;
+			delete requestOptions.thinkingBudgets;
+			Reflect.deleteProperty(requestOptions, "reasoningEffort");
+		}
 		const request =
-			index === 0
+			index === 0 || retryReason === "reasoning_unsupported"
 				? context
 				: {
 						...context,
@@ -77,8 +107,8 @@ export async function runNativeSummaryPolicy(
 		const known = values.every((value) => Number.isFinite(value) && value >= 0) && values.some((value) => value > 0);
 		attempts.push({
 			attempt: index + 1,
-			maxTokens: requestOptions.maxTokens,
-			reasoning: "off",
+			maxTokens: requestOptions.maxTokens ?? maxTokens,
+			reasoning: attemptReasoning,
 			status: response.stopReason,
 			usage: known ? { input: values[0], output: values[1], cacheRead: values[2], cacheWrite: values[3] } : null,
 			reasoningTokens:
@@ -115,12 +145,25 @@ export async function runNativeSummaryPolicy(
 					},
 				}
 			: usage;
-		if (
-			index + 1 < NATIVE_SUMMARY_POLICY.maxAttempts &&
-			(response.stopReason === "length" || invalid) &&
-			!response.diagnostics?.some((diagnostic) => diagnostic.type === "mw_context_policy")
-		)
-			continue;
+		const hasPolicyDiagnostic = response.diagnostics?.some((diagnostic) => diagnostic.type === "mw_context_policy");
+		if (index + 1 < NATIVE_SUMMARY_POLICY.maxAttempts && !hasPolicyDiagnostic) {
+			if (response.stopReason === "length" || invalid) {
+				retryReason = "truncation";
+				continue;
+			}
+			if (
+				attemptReasoning === "off" &&
+				model.reasoning &&
+				model.thinkingLevelMap?.off !== null &&
+				response.stopReason === "error"
+			) {
+				const projected = projectSummaryFailure(response);
+				if (projected.category === "parameter" && projected.httpStatus === 400) {
+					retryReason = "reasoning_unsupported";
+					continue;
+				}
+			}
+		}
 		return {
 			response: {
 				...response,

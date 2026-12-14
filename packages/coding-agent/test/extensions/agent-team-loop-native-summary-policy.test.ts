@@ -364,4 +364,73 @@ describe("native summary generation policy", () => {
 		expect(result.stopReason).toBe("stop");
 		expect(bodies).toEqual([expect.objectContaining({ reasoning_effort: "no_think", max_completion_tokens: 16384 })]);
 	});
+
+	it("falls back to low reasoning once when a reasoning model rejects reasoning=off with HTTP 400 parameter error", async () => {
+		const responsesModel: Model<"openai-responses"> = {
+			...model,
+			id: "reasoning-no-off",
+			api: "openai-responses",
+			thinkingLevelMap: undefined,
+		};
+		let count = 0;
+		const h = await harness(
+			() => {
+				if (++count === 1) {
+					return {
+						...assistant("error", ""),
+						errorMessage:
+							"OpenAI API error (400): unsupported_value: Unsupported value: 'none' is not supported for reasoning.effort",
+					};
+				}
+				return assistant("stop", "Recovered summary with fallback reasoning");
+			},
+			{},
+			responsesModel,
+		);
+		const result = await h.runtime.completeSimple(
+			responsesModel,
+			{ systemPrompt: "Summarize history", messages: [] },
+			{ signal: h.signal.signal, reasoning: "high", maxTokens: 8192 },
+		);
+		expect(result.stopReason).toBe("stop");
+		expect(h.calls).toHaveLength(2);
+		expect(h.calls[0].options?.reasoning).toBeUndefined();
+		expect(h.calls[1].options?.reasoning).toBe("low");
+		expect(h.calls[1].options?.maxTokens).toBe(16384);
+		expect(h.calls[1].context.systemPrompt).toBe("Summarize history");
+		expect(h.complete).toHaveBeenCalledOnce();
+		expect(h.complete.mock.calls[0][1]).toMatchObject({
+			summaryStatus: "stop",
+			invalid: false,
+			attempts: [
+				{ attempt: 1, reasoning: "off", status: "error" },
+				{ attempt: 2, reasoning: "low", status: "stop" },
+			],
+		});
+	});
+
+	it("does not retry HTTP 400 parameter errors when thinkingLevelMap.off is explicitly null", async () => {
+		const responsesModel: Model<"openai-responses"> = {
+			...model,
+			id: "reasoning-off-null",
+			api: "openai-responses",
+			thinkingLevelMap: { off: null },
+		};
+		const h = await harness(
+			() => ({
+				...assistant("error", ""),
+				errorMessage: "OpenAI API error (400): unsupported_value: bad param",
+			}),
+			{},
+			responsesModel,
+		);
+		const result = await h.runtime.completeSimple(
+			responsesModel,
+			{ messages: [] },
+			{ signal: h.signal.signal, reasoning: "high" },
+		);
+		expect(result.stopReason).toBe("error");
+		expect(h.calls).toHaveLength(1);
+		expect(h.failure).toHaveBeenCalledOnce();
+	});
 });

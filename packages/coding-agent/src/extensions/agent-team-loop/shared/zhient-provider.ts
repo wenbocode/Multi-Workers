@@ -19,7 +19,11 @@ export function registerZhient(pi: Pick<ExtensionAPI, "registerProvider">): void
 			api: responses ? "openai-responses" : "openai-completions",
 			input: reviewAlias ? ["text"] : ["text", "image"],
 			reasoning: !reviewAlias,
-			...(id === "gpt-6.1-sol" && { thinkingLevelMap: { off: null, minimal: null, xhigh: "xhigh", max: "max" } }),
+			...(id === "gpt-6.1-sol"
+				? { thinkingLevelMap: { off: null, minimal: null, xhigh: "xhigh", max: "max" } }
+				: id === "gpt-6-sol"
+					? { thinkingLevelMap: { off: null } }
+					: {}),
 			// Conservative client caps where the gateway publishes no exact limits.
 			contextWindow: reviewAlias ? 32_768 : responses ? 1_050_000 : 1_000_000,
 			maxTokens: reviewAlias ? 4096 : responses ? 128_000 : 16_384,

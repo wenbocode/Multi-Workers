@@ -100,6 +100,12 @@ export function installProviderPolicies(ctx: ExtensionContext, contextPolicy?: P
 								sessionId: options.sessionId,
 								cacheRetention: options.cacheRetention,
 								maxTokens: options.maxTokens,
+								...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+								...(options.websocketConnectTimeoutMs !== undefined
+									? { websocketConnectTimeoutMs: options.websocketConnectTimeoutMs }
+									: {}),
+								...(options.maxRetries !== undefined ? { maxRetries: options.maxRetries } : {}),
+								...(options.maxRetryDelayMs !== undefined ? { maxRetryDelayMs: options.maxRetryDelayMs } : {}),
 							});
 							for await (const event of stream) output.push(event);
 							output.end(await stream.result());

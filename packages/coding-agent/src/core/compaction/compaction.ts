@@ -6,16 +6,33 @@
  */
 
 import type { AgentMessage, StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
-import { contentText, type RetryCallbacks, type RetryPolicy, retryAssistantCall, uuidv7 } from "@earendil-works/pi-ai";
+import {
+	contentText,
+	type Message,
+	type OpenAIResponsesCompactionState,
+	type RetryCallbacks,
+	type RetryPolicy,
+	retryAssistantCall,
+	uuidv7,
+} from "@earendil-works/pi-ai";
+import { compactOpenAIResponses } from "@earendil-works/pi-ai/api/openai-responses";
 import type { AssistantMessage, Context, Model, SimpleStreamOptions, Usage } from "@earendil-works/pi-ai/compat";
 import { completeSimple } from "@earendil-works/pi-ai/compat";
-import { convertToLlm } from "../messages.ts";
+import { COMPACTION_SUMMARY_PREFIX, COMPACTION_SUMMARY_SUFFIX, convertToLlm } from "../messages.ts";
 import {
 	buildSessionContext,
 	type CompactionEntry,
 	type SessionEntry,
 	sessionEntryToContextMessages,
 } from "../session-manager.ts";
+import {
+	buildInContextCompactionContext,
+	type CompactionContextPrefix,
+	type CompactionStrategy,
+	hasIncompleteToolBatch,
+	isValidInContextSummaryResponse,
+	planCompactionStrategies,
+} from "./compaction-modes.ts";
 import {
 	computeFileLists,
 	createFileOps,
@@ -34,6 +51,10 @@ import {
 export interface CompactionDetails {
 	readFiles: string[];
 	modifiedFiles: string[];
+	/** Compaction strategy that produced this summary, when recorded. */
+	strategy?: CompactionStrategy;
+	/** Opaque OpenAI Responses `/responses/compact` state when produced by B2. */
+	openaiCompaction?: OpenAIResponsesCompactionState;
 }
 
 /**
@@ -722,6 +743,8 @@ export interface CompactionPreparation {
 	fileOps: FileOperations;
 	/** Compaction settions from settings.jsonl	*/
 	settings: CompactionSettings;
+	/** Set by extensions when compaction routes to a different model/provider than the task model. */
+	heterogeneousCompactModel?: boolean;
 }
 
 export function prepareCompaction(
@@ -831,6 +854,48 @@ Be concise. Focus on what's needed to understand the kept suffix.`;
  * @param preparation - Pre-calculated preparation from prepareCompaction()
  * @param customInstructions - Optional custom focus for the summary
  */
+async function tryInContextSummaryWithUsage(
+	prefix: CompactionContextPrefix,
+	model: Model<any>,
+	reserveTokens: number,
+	apiKey: string | undefined,
+	headers?: Record<string, string>,
+	signal?: AbortSignal,
+	customInstructions?: string,
+	thinkingLevel?: ThinkingLevel,
+	streamFn?: StreamFn,
+	env?: Record<string, string>,
+): Promise<{ text: string; usage: Usage } | undefined> {
+	const maxTokens = Math.min(
+		Math.floor(0.8 * reserveTokens),
+		model.maxTokens > 0 ? model.maxTokens : Number.POSITIVE_INFINITY,
+	);
+	const context = buildInContextCompactionContext(prefix, customInstructions);
+	const baseOptions = createSummarizationOptions(model, maxTokens, apiKey, headers, env, signal, thinkingLevel);
+	const requestOptions: SimpleStreamOptions = {
+		...baseOptions,
+		...(prefix.sessionId ? { sessionId: prefix.sessionId } : {}),
+	};
+	if (context.tools && context.tools.length > 0) {
+		Reflect.set(requestOptions, "toolChoice", "none");
+	}
+	try {
+		// Fail fast on Mode A (single attempt) so outer retry budget stays reserved for standalone fallback.
+		const response = streamFn
+			? await (await streamFn(model, context, requestOptions)).result()
+			: await completeSimple(model, context, requestOptions);
+		if (signal?.aborted || response.stopReason === "aborted") {
+			throw new Error("Compaction cancelled");
+		}
+		const validation = isValidInContextSummaryResponse(response);
+		if (!validation.ok) return undefined;
+		return { text: validation.text, usage: response.usage };
+	} catch (error) {
+		if (signal?.aborted) throw error;
+		return undefined;
+	}
+}
+
 export async function compact(
 	preparation: CompactionPreparation,
 	model: Model<any>,
@@ -843,6 +908,7 @@ export async function compact(
 	env?: Record<string, string>,
 	retry?: RetryPolicy,
 	callbacks?: RetryCallbacks,
+	inContextPrefix?: CompactionContextPrefix,
 ): Promise<CompactionResult> {
 	const {
 		firstKeptEntryId,
@@ -856,14 +922,137 @@ export async function compact(
 	} = preparation;
 
 	// Generate summaries and merge into one
-	let summary: string;
-	let summaryUsage: Usage;
+	let summary: string | undefined;
+	let summaryUsage: Usage | undefined;
+	let usedStrategy: CompactionStrategy = "standalone";
+	let openaiCompaction: OpenAIResponsesCompactionState | undefined;
 
-	if (isSplitTurn && turnPrefixMessages.length > 0) {
-		let historyText = "No prior history.";
-		let historyUsage: Usage | undefined;
-		if (messagesToSummarize.length > 0) {
-			const historyResult = await generateSummaryWithUsage(
+	const effectivePrefix = inContextPrefix
+		? {
+				...inContextPrefix,
+				heterogeneousCompactModel:
+					inContextPrefix.heterogeneousCompactModel || preparation.heterogeneousCompactModel,
+			}
+		: undefined;
+	const strategies = planCompactionStrategies(model, effectivePrefix, { enableOpenAIResponsesCompact: true });
+
+	for (const strategy of strategies) {
+		if (strategy === "openai_responses_compact" && effectivePrefix && model.api === "openai-responses") {
+			const summarizedLlmMessages: Message[] = [];
+			const priorFirst = effectivePrefix.messages[0];
+			if (priorFirst?.role === "user" && priorFirst.openaiCompaction) {
+				summarizedLlmMessages.push(priorFirst);
+			} else if (previousSummary) {
+				summarizedLlmMessages.push({
+					role: "user",
+					content: [
+						{ type: "text", text: `${COMPACTION_SUMMARY_PREFIX}${previousSummary}${COMPACTION_SUMMARY_SUFFIX}` },
+					],
+					timestamp: Date.now(),
+				});
+			}
+			summarizedLlmMessages.push(...convertToLlm([...messagesToSummarize, ...turnPrefixMessages]));
+			if (summarizedLlmMessages.length > 0 && !hasIncompleteToolBatch(summarizedLlmMessages)) {
+				try {
+					const compactFn = effectivePrefix.compactOpenAIResponsesFn ?? compactOpenAIResponses;
+					const compacted = await compactFn(
+						model as Model<"openai-responses">,
+						{
+							systemPrompt: effectivePrefix.systemPrompt,
+							messages: summarizedLlmMessages,
+						},
+						{
+							apiKey,
+							headers,
+							signal,
+							sessionId: effectivePrefix.sessionId,
+							...(effectivePrefix.timeoutMs !== undefined ? { timeoutMs: effectivePrefix.timeoutMs } : {}),
+						},
+					);
+					if (signal?.aborted) {
+						throw new Error("Compaction cancelled");
+					}
+					summary = "[OpenAI Responses native compaction checkpoint]";
+					summaryUsage = compacted.usage;
+					usedStrategy = "openai_responses_compact";
+					openaiCompaction = {
+						provider: compacted.provider,
+						baseUrl: compacted.baseUrl,
+						...(compacted.id ? { id: compacted.id } : {}),
+						encryptedContent: compacted.encryptedContent,
+					};
+					break;
+				} catch (error) {
+					if (signal?.aborted) throw error;
+					// Fall through to Mode A (in_context_cache) -> standalone when gateway does not support /responses/compact.
+				}
+			}
+		}
+		if (strategy === "in_context_cache" && effectivePrefix) {
+			const cachedResult = await tryInContextSummaryWithUsage(
+				effectivePrefix,
+				model,
+				settings.reserveTokens,
+				apiKey,
+				headers,
+				signal,
+				customInstructions,
+				thinkingLevel,
+				streamFn,
+				env,
+			);
+			if (cachedResult) {
+				summary = cachedResult.text;
+				summaryUsage = cachedResult.usage;
+				usedStrategy = "in_context_cache";
+				break;
+			}
+		}
+	}
+
+	if (summary === undefined || summaryUsage === undefined) {
+		usedStrategy = "standalone";
+		if (isSplitTurn && turnPrefixMessages.length > 0) {
+			let historyText = "No prior history.";
+			let historyUsage: Usage | undefined;
+			if (messagesToSummarize.length > 0) {
+				const historyResult = await generateSummaryWithUsage(
+					messagesToSummarize,
+					model,
+					settings.reserveTokens,
+					apiKey,
+					headers,
+					signal,
+					customInstructions,
+					previousSummary,
+					thinkingLevel,
+					streamFn,
+					env,
+					retry,
+					callbacks,
+				);
+				historyText = historyResult.text;
+				historyUsage = historyResult.usage;
+			}
+			const turnPrefixResult = await generateTurnPrefixSummary(
+				turnPrefixMessages,
+				model,
+				settings.reserveTokens,
+				apiKey,
+				headers,
+				env,
+				signal,
+				thinkingLevel,
+				streamFn,
+				retry,
+				callbacks,
+			);
+			// Merge into single summary
+			summary = `${historyText}\n\n---\n\n**Turn Context (split turn):**\n\n${turnPrefixResult.text}`;
+			summaryUsage = historyUsage ? combineUsage(historyUsage, turnPrefixResult.usage) : turnPrefixResult.usage;
+		} else {
+			// Just generate history summary
+			const result = await generateSummaryWithUsage(
 				messagesToSummarize,
 				model,
 				settings.reserveTokens,
@@ -878,44 +1067,9 @@ export async function compact(
 				retry,
 				callbacks,
 			);
-			historyText = historyResult.text;
-			historyUsage = historyResult.usage;
+			summary = result.text;
+			summaryUsage = result.usage;
 		}
-		const turnPrefixResult = await generateTurnPrefixSummary(
-			turnPrefixMessages,
-			model,
-			settings.reserveTokens,
-			apiKey,
-			headers,
-			env,
-			signal,
-			thinkingLevel,
-			streamFn,
-			retry,
-			callbacks,
-		);
-		// Merge into single summary
-		summary = `${historyText}\n\n---\n\n**Turn Context (split turn):**\n\n${turnPrefixResult.text}`;
-		summaryUsage = historyUsage ? combineUsage(historyUsage, turnPrefixResult.usage) : turnPrefixResult.usage;
-	} else {
-		// Just generate history summary
-		const result = await generateSummaryWithUsage(
-			messagesToSummarize,
-			model,
-			settings.reserveTokens,
-			apiKey,
-			headers,
-			signal,
-			customInstructions,
-			previousSummary,
-			thinkingLevel,
-			streamFn,
-			env,
-			retry,
-			callbacks,
-		);
-		summary = result.text;
-		summaryUsage = result.usage;
 	}
 
 	// Compute file lists and append to summary
@@ -931,7 +1085,12 @@ export async function compact(
 		firstKeptEntryId,
 		tokensBefore,
 		usage: summaryUsage,
-		details: { readFiles, modifiedFiles } as CompactionDetails,
+		details: {
+			readFiles,
+			modifiedFiles,
+			strategy: usedStrategy,
+			...(openaiCompaction ? { openaiCompaction } : {}),
+		} as CompactionDetails,
 	};
 }
 

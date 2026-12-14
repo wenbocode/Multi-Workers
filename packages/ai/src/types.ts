@@ -401,10 +401,19 @@ export interface DeferredHandle {
 	data?: JsonValue;
 }
 
+export interface OpenAIResponsesCompactionState {
+	provider: string;
+	baseUrl: string;
+	id?: string;
+	encryptedContent: string;
+}
+
 export interface UserMessage {
 	role: "user";
 	content: string | (TextContent | ImageContent)[];
 	timestamp: number; // Unix timestamp in milliseconds
+	/** Opaque OpenAI Responses `/responses/compact` state for same-endpoint replay. */
+	openaiCompaction?: OpenAIResponsesCompactionState;
 }
 
 export interface AssistantMessage {

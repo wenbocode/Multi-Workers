@@ -95,7 +95,7 @@ import {
 	wrapRegisteredTools,
 } from "./extensions/index.ts";
 import { emitSessionShutdownEvent } from "./extensions/runner.ts";
-import type { BashExecutionMessage, CustomMessage } from "./messages.ts";
+import { type BashExecutionMessage, type CustomMessage, convertToLlm } from "./messages.ts";
 import { ModelRegistry } from "./model-registry.ts";
 import type { ModelRuntime } from "./model-runtime.ts";
 import { expandPromptTemplate, type PromptTemplate } from "./prompt-templates.ts";
@@ -1885,6 +1885,31 @@ export class AgentSession {
 		}
 	}
 
+	private async _buildCompactionContextPrefix(
+		reason: "manual" | "threshold" | "overflow",
+		heterogeneousCompactModel?: boolean,
+	) {
+		const transformedMessages = this._extensionRunner.hasHandlers("context")
+			? await this._extensionRunner.emitContext(this.agent.state.messages)
+			: this.agent.state.messages;
+		const httpIdleTimeoutMs = this.settingsManager.getHttpIdleTimeoutMs();
+		const effectiveTimeoutMs = httpIdleTimeoutMs === 0 ? 2147483647 : httpIdleTimeoutMs;
+		const timeoutMs = this.settingsManager.getProviderRetrySettings().timeoutMs ?? effectiveTimeoutMs;
+		return {
+			systemPrompt: this.systemPrompt,
+			tools: this.agent.state.tools.map(({ name, description, parameters }) => ({
+				name,
+				description,
+				parameters,
+			})),
+			messages: convertToLlm(transformedMessages),
+			sessionId: this.sessionManager.getSessionId(),
+			reason,
+			heterogeneousCompactModel,
+			timeoutMs,
+		};
+	}
+
 	/** Shared native implementation; callers establish a safe boundary before entering. */
 	private async _compactNow(customInstructions?: string, parentSignal?: AbortSignal): Promise<CompactionResult> {
 		if (this._compactionAbortController || this._autoCompactionAbortController) {
@@ -1969,6 +1994,7 @@ export class AgentSession {
 					env,
 					this.settingsManager.getRetrySettings(),
 					this._summarizationRetryCallbacks({ source: "compaction", reason: "manual" }),
+					await this._buildCompactionContextPrefix("manual", preparation.heterogeneousCompactModel),
 				);
 				summary = result.summary;
 				firstKeptEntryId = result.firstKeptEntryId;
@@ -2242,6 +2268,7 @@ export class AgentSession {
 					env,
 					this.settingsManager.getRetrySettings(),
 					this._summarizationRetryCallbacks({ source: "compaction", reason }),
+					await this._buildCompactionContextPrefix(reason, preparation.heterogeneousCompactModel),
 				);
 				summary = compactResult.summary;
 				firstKeptEntryId = compactResult.firstKeptEntryId;

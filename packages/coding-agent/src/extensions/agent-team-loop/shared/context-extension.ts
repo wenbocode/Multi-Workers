@@ -327,7 +327,15 @@ export function registerContextPolicy(pi: ExtensionAPI, options: ContextExtensio
 		if (states.get(ctx.modelRegistry)?.pending) automaticNativeSummarySignals.add(event.signal);
 		// Pin this compaction's selection, including retries; edits apply to the next compaction.
 		const selected = windowCompactModels.get(ctx.modelRegistry);
-		if (selected) compactModelsBySignal.set(event.signal, selected);
+		if (selected) {
+			compactModelsBySignal.set(event.signal, selected);
+			if (
+				event.preparation &&
+				(!ctx.model || selected.provider !== ctx.model.provider || selected.id !== ctx.model.id)
+			) {
+				event.preparation.heterogeneousCompactModel = true;
+			}
+		}
 		nativeAttempts.set(event.signal, { attemptId: randomUUID(), attemptStartedAt: new Date().toISOString() });
 		nativeSummarySignalsByRegistry.set(ctx.modelRegistry, event.signal);
 		return undefined;

@@ -77,7 +77,9 @@ type _AiModelFieldsAccountedFor = Assert<
 type _AiModelCostFieldsAccountedFor = Assert<
 	ExactKeys<Model<Api>["cost"], "input" | "output" | "cacheRead" | "cacheWrite" | "tiers">
 >;
-type _AiUserMessageFieldsAccountedFor = Assert<ExactKeys<UserMessage, "role" | "content" | "timestamp">>;
+type _AiUserMessageFieldsAccountedFor = Assert<
+	ExactKeys<UserMessage, "role" | "content" | "timestamp" | "openaiCompaction">
+>;
 type _AiAssistantMessageFieldsAccountedFor = Assert<
 	ExactKeys<
 		AssistantMessage,

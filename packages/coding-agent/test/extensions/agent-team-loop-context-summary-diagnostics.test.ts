@@ -71,7 +71,28 @@ describe("safe summary failure projection", () => {
 		[{ status: "429" }, { category: "unknown" }],
 		[{ message: "429 apples" }, { category: "unknown" }],
 		[{ message: "quota is available" }, { category: "unknown" }],
-		[{ message: "HTTP 503 upstream unavailable" }, { category: "unknown", httpStatus: 503 }],
+		[{ message: "HTTP 503 upstream unavailable" }, { category: "server_error", httpStatus: 503 }],
+		[{ errorMessage: "Request timed out." }, { category: "timeout" }],
+		[{ errorMessage: "Codex SSE response headers timed out after 300000ms" }, { category: "timeout" }],
+		[{ errorMessage: "504 Gateway Timeout" }, { category: "timeout", httpStatus: 504 }],
+		[{ errorMessage: "HTTP 524 origin timeout" }, { category: "timeout", httpStatus: 524 }],
+		[{ cause: { code: "UND_ERR_HEADERS_TIMEOUT" } }, { category: "timeout", errorType: "UND_ERR_HEADERS_TIMEOUT" }],
+		[{ cause: { code: "ETIMEDOUT" } }, { category: "timeout", errorType: "ETIMEDOUT" }],
+		[
+			{ errorMessage: '529 {"type":"error","error":{"type":"overloaded_error"}}' },
+			{ category: "overloaded", httpStatus: 529, errorType: "overloaded_error" },
+		],
+		[{ errorMessage: "Stream ended without finish_reason" }, { category: "stream_drop" }],
+		[{ errorMessage: "terminated" }, { category: "stream_drop" }],
+		[{ errorMessage: "other side closed" }, { category: "stream_drop" }],
+		[{ errorMessage: "Connection error." }, { category: "network" }],
+		[{ errorMessage: "upstream connect error or disconnect/reset before headers" }, { category: "network" }],
+		[
+			{ errorMessage: '500 {"type":"error","error":{"type":"api_error"}}' },
+			{ category: "server_error", httpStatus: 500 },
+		],
+		[{ errorMessage: "502 Bad Gateway" }, { category: "server_error", httpStatus: 502 }],
+		[{ errorMessage: "Provider returned error" }, { category: "provider_error" }],
 	])("projects only supported evidence from %j", (input, expected) => {
 		expect(projectSummaryFailure(input)).toEqual(expected);
 	});
