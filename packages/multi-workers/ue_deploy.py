@@ -235,6 +235,65 @@ def _inventory(root: Path, include: list[str] | None) -> dict[str, Path]:
     return files
 
 
+_P4_CONFIG_FILENAMES = ("p4config.txt", ".p4config", "P4CONFIG", ".p4config.txt")
+_P4_ENV_KEY_RE = re.compile(r"^P4[A-Z0-9_]+$")
+
+
+def _discover_p4_config(start_dir: Path) -> Path | None:
+    """Walk upward from start_dir looking for a P4CONFIG file."""
+    explicit = os.environ.get("P4CONFIG", "").strip()
+    candidates = [explicit, *_P4_CONFIG_FILENAMES] if explicit else list(_P4_CONFIG_FILENAMES)
+    try:
+        current = start_dir.resolve()
+    except OSError:
+        current = start_dir
+    if current.is_file():
+        current = current.parent
+    visited: set[Path] = set()
+    while current not in visited:
+        visited.add(current)
+        for name in candidates:
+            if not name or os.path.sep in name or "/" in name:
+                continue
+            probe = current / name
+            if probe.is_file():
+                return probe
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    return None
+
+
+def _resolve_p4_env(cwd: Path | str) -> dict[str, str] | None:
+    """Build a child env populated from the nearest P4CONFIG file without overriding explicit env vars."""
+    cfg = _discover_p4_config(Path(cwd))
+    if cfg is None:
+        return None
+    env = dict(os.environ)
+    changed = False
+    if not env.get("P4CONFIG", "").strip():
+        env["P4CONFIG"] = cfg.name
+        changed = True
+    try:
+        text = cfg.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return env if changed else None
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if not _P4_ENV_KEY_RE.fullmatch(key) or not value:
+            continue
+        if not env.get(key, "").strip():
+            env[key] = value
+            changed = True
+    return env if changed else None
+
+
 def run_p4(args: list[str], *, cwd: Path | str, runner: Runner | None = None, stdin: str | None = None) -> str:
     """The closed command table is also enforced for injected runners."""
     verb = args[1] if args and args[0] == "-ztag" and len(args) > 1 else (args[0] if args else "")
@@ -247,6 +306,9 @@ def run_p4(args: list[str], *, cwd: Path | str, runner: Runner | None = None, st
                     "encoding": "utf-8", "errors": "replace", "check": False}
     if stdin is not None:
         kwargs["input"] = stdin
+    p4_env = _resolve_p4_env(cwd)
+    if p4_env is not None:
+        kwargs["env"] = p4_env
     result = (runner or subprocess.run)(["p4", *args], **kwargs)
     if result.returncode != 0:
         # `opened` reports an unopened file with exit 1; all other failures

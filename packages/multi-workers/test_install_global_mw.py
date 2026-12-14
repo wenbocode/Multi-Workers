@@ -174,3 +174,48 @@ def test_missing_dist_fails_closed_without_touching_existing_entries(tmp_path: P
     assert mw_py_file.read_text(encoding="utf-8") == before
     assert not (home / ".local" / "share" / "multi-workers" / "releases" / "mw-broken-test").exists()
     assert Path(manifest1["active"]).is_dir()
+
+
+def test_staging_rebuilds_extension_bundle_from_snapshot_without_touching_repo(tmp_path: Path) -> None:
+    repo = _make_fake_repo(tmp_path, py_version="v1", bundle_text="export default () => 'stale-repo-bundle';\n")
+    # Add committed extension TS source and a minimal mw.py `build` handler that
+    # compiles from the staging snapshot's own index.ts into its own dist bundle.
+    _write(repo / install_global_mw.EXTENSION_SRC_REL, "export const SRC_VERSION = 'committed-v1';\n")
+    _write(
+        repo / "packages" / "multi-workers" / "mw.py",
+        "import pathlib, sys\n"
+        "if len(sys.argv) > 1 and sys.argv[1] == 'build':\n"
+        "    root = pathlib.Path(__file__).resolve().parents[2]\n"
+        "    src = (root / 'packages/coding-agent/src/extensions/agent-team-loop/index.ts').read_text(encoding='utf-8')\n"
+        "    out = root / 'packages/multi-workers/dist/extensions/agent-team-loop.js'\n"
+        "    out.parent.mkdir(parents=True, exist_ok=True)\n"
+        "    out.write_text('// rebuilt\\n' + src, encoding='utf-8')\n"
+        "    sys.exit(0)\n",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "add extension src and build handler")
+
+    # Dirty the working tree TS source (uncommitted): staging rebuild must ignore it.
+    _write(repo / install_global_mw.EXTENSION_SRC_REL, "export const SRC_VERSION = 'dirty-uncommitted';\n")
+    repo_bundle_before = (repo / install_global_mw.EXTENSION_BUNDLE_REL).read_text(encoding="utf-8")
+
+    home = tmp_path / "home"
+    home.mkdir()
+    res = _run_cli("--repo", str(repo), "--home", str(home), "--json")
+    assert res.returncode == 0, res.stderr
+    manifest = json.loads(res.stdout)
+    assert manifest["bundle_rebuilt"] is True
+
+    installed_bundle = (home / ".pi" / "agent" / "extensions" / "agent-team-loop.js").read_text(encoding="utf-8")
+    assert "committed-v1" in installed_bundle
+    assert "dirty-uncommitted" not in installed_bundle
+    assert "stale-repo-bundle" not in installed_bundle
+    # Working tree bundle stayed untouched.
+    assert (repo / install_global_mw.EXTENSION_BUNDLE_REL).read_text(encoding="utf-8") == repo_bundle_before
+
+    # --skip-build preserves the repo bundle verbatim without invoking staging build.
+    res_skip = _run_cli("--repo", str(repo), "--home", str(home), "--release-id", "mw-skip-test", "--skip-build", "--json")
+    assert res_skip.returncode == 0, res_skip.stderr
+    manifest_skip = json.loads(res_skip.stdout)
+    assert manifest_skip["bundle_rebuilt"] is False
+    assert (home / ".pi" / "agent" / "extensions" / "agent-team-loop.js").read_text(encoding="utf-8") == repo_bundle_before

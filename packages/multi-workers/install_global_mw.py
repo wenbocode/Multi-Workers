@@ -47,6 +47,7 @@ WORKSPACE_PACKAGES = {
 }
 
 EXTENSION_BUNDLE_REL = Path("packages") / "multi-workers" / "dist" / "extensions" / "agent-team-loop.js"
+EXTENSION_SRC_REL = Path("packages") / "coding-agent" / "src" / "extensions" / "agent-team-loop" / "index.ts"
 
 
 def sha256_file(path: Path) -> str:
@@ -221,6 +222,25 @@ def render_launchers(release_id: str) -> tuple[bytes, bytes]:
     return mw_sh, pi_sh
 
 
+def rebuild_staging_bundle(staging_dir: Path) -> None:
+    """Rebuild agent-team-loop.js inside the clean staging snapshot via its own mw.py build."""
+    mw_py = staging_dir / "packages" / "multi-workers" / "mw.py"
+    if not mw_py.is_file():
+        raise RuntimeError(f"Staging mw.py not found for bundle rebuild: {mw_py}")
+    proc = subprocess.run(
+        [sys.executable, str(mw_py), "build"],
+        cwd=str(staging_dir),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+        raise RuntimeError(f"Staging extension bundle build failed: {detail}")
+
+
 def install_global_release(
     *,
     repo: Path,
@@ -229,6 +249,7 @@ def install_global_release(
     release_id: str | None = None,
     node_modules_source: Path | None = None,
     dry_run: bool = False,
+    skip_build: bool = False,
 ) -> dict:
     commit = resolve_commit(repo, ref)
     short = commit[:9]
@@ -304,10 +325,19 @@ def install_global_release(
                 f"Staging Python parity check failed (missing={missing}, diffs={diffs})"
             )
 
-        repo_bundle_sha = sha256_file(repo / EXTENSION_BUNDLE_REL)
         staging_bundle = staging_dir / EXTENSION_BUNDLE_REL
-        if not staging_bundle.is_file() or sha256_file(staging_bundle) != repo_bundle_sha:
-            raise RuntimeError("Staging extension bundle SHA-256 does not match repo build")
+        bundle_rebuilt = False
+        if not skip_build and (staging_dir / EXTENSION_SRC_REL).is_file():
+            rebuild_staging_bundle(staging_dir)
+            bundle_rebuilt = True
+            if not staging_bundle.is_file():
+                raise RuntimeError(f"Rebuilt staging extension bundle missing: {staging_bundle}")
+            expected_bundle_sha = sha256_file(staging_bundle)
+        else:
+            repo_bundle_sha = sha256_file(repo / EXTENSION_BUNDLE_REL)
+            if not staging_bundle.is_file() or sha256_file(staging_bundle) != repo_bundle_sha:
+                raise RuntimeError("Staging extension bundle SHA-256 does not match repo build")
+            expected_bundle_sha = repo_bundle_sha
 
         if release_dir.exists():
             shutil.rmtree(release_dir)
@@ -341,7 +371,7 @@ def install_global_release(
 
     # Post-switch verification
     global_bundle_sha = sha256_file(targets["agent-team-loop.js"])
-    if global_bundle_sha != repo_bundle_sha:
+    if global_bundle_sha != expected_bundle_sha:
         raise RuntimeError("Global extension bundle hash mismatch after switch")
     if Path(targets[".mw-py-path"].read_text(encoding="utf-8").strip()).resolve() != mw_py_path.resolve():
         raise RuntimeError(".mw-py-path verification failed after switch")
@@ -363,6 +393,7 @@ def install_global_release(
         "active": str(release_dir),
         "installed_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "verified_python_files": py_count,
+        "bundle_rebuilt": bundle_rebuilt,
         "global_install_sha256": {str(t): sha256_file(t) for t in targets.values()},
         "backup": str(backup_dir),
     }
@@ -388,6 +419,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional existing node_modules directory to hydrate from",
     )
     parser.add_argument("--dry-run", action="store_true", help="Validate preflight and print plan without writing")
+    parser.add_argument("--skip-build", action="store_true", help="Skip rebuilding agent-team-loop.js inside staging")
     parser.add_argument("--json", action="store_true", help="Print machine-readable JSON output")
     return parser
 
@@ -404,6 +436,7 @@ def main(argv: list[str] | None = None) -> int:
             release_id=args.release_id,
             node_modules_source=args.node_modules_source,
             dry_run=args.dry_run,
+            skip_build=args.skip_build,
         )
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

@@ -836,3 +836,41 @@ def test_git_mode_refuses_non_repo_wrong_branch_and_gitignored_file(dual):
     plan_ign = deploy.make_plan(cfg_ok)
     with pytest.raises(deploy.DeployError, match="git coverage missing"):
         deploy.execute_plan(cfg_ok, plan_ign["id"], toolchain_runner=mw.cmd_toolchain)
+
+
+def test_run_p4_auto_discovers_ancestor_p4config_without_overriding_explicit_env(tmp_path, monkeypatch):
+    for var in ("P4CONFIG", "P4CLIENT", "P4USER", "P4PORT", "P4IGNORE"):
+        monkeypatch.delenv(var, raising=False)
+
+    workspace_parent = tmp_path / "Dark"
+    game_dir = workspace_parent / "DarkGame"
+    game_dir.mkdir(parents=True)
+
+    captured: list[dict] = []
+
+    def fake_runner(argv, **kwargs):
+        captured.append(kwargs)
+        return subprocess.CompletedProcess(argv, 0, stdout="Change 12345 created.\n", stderr="")
+
+    # Without any p4config file, env is not injected.
+    deploy.run_p4(["change", "-i"], cwd=game_dir, runner=fake_runner, stdin="Change: new\n")
+    assert "env" not in captured[-1]
+
+    # With ancestor p4config.txt, P4CONFIG and P4* entries are populated automatically.
+    (workspace_parent / "p4config.txt").write_text(
+        "P4PORT=ssl:example:1666\nP4USER=alice\nP4CLIENT=alice_ws\nP4IGNORE=.p4ignore\n",
+        encoding="utf-8",
+    )
+    deploy.run_p4(["change", "-i"], cwd=game_dir, runner=fake_runner, stdin="Change: new\n")
+    env1 = captured[-1]["env"]
+    assert env1["P4CONFIG"] == "p4config.txt"
+    assert env1["P4PORT"] == "ssl:example:1666"
+    assert env1["P4USER"] == "alice"
+    assert env1["P4CLIENT"] == "alice_ws"
+
+    # Explicit environment variables take precedence over p4config.txt.
+    monkeypatch.setenv("P4CLIENT", "explicit_client")
+    deploy.run_p4(["change", "-i"], cwd=game_dir, runner=fake_runner, stdin="Change: new\n")
+    env2 = captured[-1]["env"]
+    assert env2["P4CLIENT"] == "explicit_client"
+    assert env2["P4USER"] == "alice"
