@@ -48,6 +48,9 @@ WORKSPACE_PACKAGES = {
 
 EXTENSION_BUNDLE_REL = Path("packages") / "multi-workers" / "dist" / "extensions" / "agent-team-loop.js"
 EXTENSION_SRC_REL = Path("packages") / "coding-agent" / "src" / "extensions" / "agent-team-loop" / "index.ts"
+GENERATED_SRC_DATA_SUBDIRS = (
+    "ai/src/providers/data",
+)
 
 
 def sha256_file(path: Path) -> str:
@@ -306,6 +309,14 @@ def install_global_release(
             if dst.exists():
                 shutil.rmtree(dst)
             copy_tree(src, dst)
+
+        for rel in GENERATED_SRC_DATA_SUBDIRS:
+            src = repo / "packages" / rel
+            if src.is_dir():
+                dst = staging_dir / "packages" / rel
+                if dst.exists():
+                    shutil.rmtree(dst)
+                copy_tree(src, dst)
 
         copy_tree(nm_src, staging_dir / "node_modules", skip_junctions=True)
         scope_dir = staging_dir / "node_modules" / "@earendil-works"
