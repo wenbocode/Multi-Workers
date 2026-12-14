@@ -65,6 +65,8 @@ $request | ConvertTo-Json -Compress | python $mw decide sign $key --project $pro
 
 Codex 按主记录实施，把关键决定、进度和下一步直接记回本页。实现者自验与另一执行者的复核分别说明；只有自验时如实记录。
 
+涉及截图、界面或图表等视觉核查时，具备原生视觉能力的外部 Agent（如 Codex / Cursor）默认直接自审并对照日志或控件树，将原图与逐图审查记录落盘到 `.agenticdoc/<key>/evidence/`，再用 `check --ac` 绑定对应的留证校验命令，不强制派发 MW `vision` worker。AC 应写明可观察结果与留证要求，而非锁死工具路径。仅当外部 Agent 无图像输入能力或需要第三方独立视觉复核时，才派发 `type: vision` 任务卡。
+
 进入验收后，用 `check` 保存与 AC 对应的真实命令及结果；同一命令可重复提供 `--ac` 覆盖多个验收标准：
 
 ```powershell
@@ -115,7 +117,7 @@ python $pm dispatch --project $project --key $key --claim-id codex --card $card
 python $pm status --project $project --key $key
 ```
 
-只能在 `EXECUTE` 派发。Codex 专属入口核对主记录、索引和 ClaimId 后启用轻量适配；普通 MW 入口仍检查原 SDD 文档。两者继续执行相同的任务卡、工作区、模型、写入范围和队列检查。Worker 按任务卡执行，无需读取或创建 PM 过程文档。
+`coding` 卡片只能在 `EXECUTE` 派发；轻量 key 的 `review` 与 `vision` 卡片在 `EXECUTE` 和 `VERIFY` 阶段均可派发（其中 `vision` 主要用于外部 Agent 无视觉能力或需要独立第三方视觉复核的兜底）。轻量专属入口核对主记录、索引和 ClaimId 后启用轻量适配；普通 MW 入口仍检查原 SDD 文档。两者继续执行相同的任务卡、工作区、模型、写入范围和队列检查。Worker 按任务卡执行，无需读取或创建 PM 过程文档。
 
 派发成功表示已入队。相同 key 和卡名生成稳定任务 ID，重复派发返回已有回执。原卡修改后需要返工时，新增卡名并引用原失败证据。Codex 可以关闭会话，MW 在后台继续运行；下一次先查 `status`，从 `worker.log`、`trace.log` 和 `output.md` 恢复。
 

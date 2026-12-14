@@ -126,12 +126,13 @@ If the user's instructions conflict with any rule in this document, ask for expl
 - 轻量 key 的 `pm-state.md` 仅保留认领接口和 `Phase: init`。AgenticTask 原脚本保持原语义；它的“尚无 SDD 阶段可审计”不是轻量任务验收通过。
 - 接续时先运行 `status --project <控制工作区> --key <key>`，核对主记录、索引、在途 Worker 和证据。`release` 只释放认领并保留阶段；`claim` 恢复未结案的轻量 key，保持已有交付记录。已完成或完整 SDD key 不自动转换。
 - Codex 自己执行的验证用 `check --ac AC-001 -- <程序及参数>` 保存命令和结果；按实际需要区分自验与另一执行者复核。证据绑定目标工作区、源码快照以及主记录的目标、范围和验收标准；同一工作区的其它源码改动也会使旧证据失效，最后一批编辑后重新验证。主记录引用证据路径，不重复复制日志。
+- 视觉核查（截图/界面/图表审查）：具备原生视觉能力的外部 Agent 默认直接自审并对照日志或控件树，将原图与逐图审查记录落盘到 `.agenticdoc/<key>/evidence/` 并用 `check --ac` 绑定验收证据，不强制派发 MW `vision` worker；仅当外部 Agent 无图像输入能力或需要第三方独立视觉复核时，才派发 `type: vision` 任务卡（`EXECUTE` / `VERIFY` 阶段均支持）。
 - 完成全部验收后写 `achieved.md`，记录系统行为变化、验收证据和遗留去向，再运行 `done --summary <交付摘要>`。结案接口检查证据、在途任务和归属，写入回溯记录，把索引设为 `DONE / idle` 并释放 ClaimId。存在未验证项时保留任务状态和下一步。
 
 ### Codex PM 与 MW Worker 交接
 
 - 只有转派工作才在同一 key 的 `tasks/` 建卡。卡片须写明目标及对应 AC、剩余交付、依赖、已有证据、目标工作区、可改文件和验收命令，使 Worker 可以独立开工。
-- `dispatch --card <卡名> --claim-id codex` 使用 Codex 专属的轻量派发适配。任务卡、工作区、模型和写入范围等共享检查继续生效；普通 MW 派发仍检查原 SDD 文档。
+- `dispatch --card <卡名> --claim-id codex` 使用 Codex / MW Lite 专属的轻量派发适配（轻量 key 支持 `coding`，以及 `EXECUTE`/`VERIFY` 阶段的 `review` 与 `vision`）。任务卡、工作区、模型和写入范围等共享检查继续生效；普通 MW 派发仍检查原 SDD 文档。
 - Worker 按卡片实施和验证，在本次运行目录用 `output.md` 交付改动、验证结果和遗留。Worker 无需创建 PM 过程文档；派出单项工作后，当前 Codex PM 继续负责整个 key。
 - PM 阅读实际改动和报告，再用派发时的验收命令执行 `verify --card <卡名> --claim-id codex -- <程序及参数>`，将结果记回主记录。失败时明确修复项和已有证据，再派新卡。
 
@@ -157,4 +158,4 @@ If the user's instructions conflict with any rule in this document, ask for expl
 
 <!-- mw:agent-collaboration -->
 <!-- mw:agent-collaboration-version: 3 -->
-<!-- mw:agent-collaboration-digest: 9ef46877714527d92a5d4245607fef40c7ffe5756a13de74371dab13c2a7a467 -->
+<!-- mw:agent-collaboration-digest: b0bdf348eb7a27638c44f9c27676a69ddf831ea130af5179bb04a3a3cb2b2e6b -->

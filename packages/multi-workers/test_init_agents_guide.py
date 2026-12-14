@@ -53,6 +53,12 @@ def test_new_project_uses_shipped_guide(project):
     mw_lite = project / ".agenticdoc" / "templates" / "mw_lite.md"
     assert mw_lite.read_text(encoding="utf-8") == (PACKAGE / "templates" / "mw_lite.md").read_text(encoding="utf-8")
     assert "Workflow: mw-lite" in installed and "PM mode: mw" in installed
+    assert "具备原生视觉能力的外部 Agent 默认直接自审" in installed
+    assert "~/.pi/agent/extensions/.mw-py-path" in installed
+    assert "PI_CODING_AGENT_DIR" in installed
+    assert "python <MW_DIR>/mw_lite.py init" in installed
+    assert "python <MW_DIR>/mw.py pm-state compact" in installed
+    assert "python packages/multi-workers/mw.py pm-state compact" not in installed
     assert "### Key 和任务卡规模" in installed and "最多 5 条 AC 和 10 张卡" in installed
     assert "至少经真实入口调用一次；脚本或测试能触达就不拉真机" in installed
     assert "中间 `coding` 卡验编译通过、最小正例和必要的破坏性负例" in installed

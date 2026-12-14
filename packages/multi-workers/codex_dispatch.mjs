@@ -17,8 +17,9 @@ import { WorkerStore } from "../coding-agent/src/extensions/agent-team-loop/shar
 const params = JSON.parse(readFileSync(0, "utf8"));
 const cardType = readEnvelope(params.card_path).type;
 const isLiteWorkflow = params.workflow === "mw-lite" || params.workflow === "codex-lite";
-if (cardType !== params.type || (cardType !== "coding" && !(isLiteWorkflow && cardType === "review"))) {
-	throw new Error("The requested worker type must match a coding card or a lightweight review card");
+const isLiteAuxiliary = isLiteWorkflow && (cardType === "review" || cardType === "vision");
+if (cardType !== params.type || (cardType !== "coding" && !isLiteAuxiliary)) {
+	throw new Error("The requested worker type must match a coding card or a lightweight review/vision card");
 }
 const cwd = process.cwd();
 const root = path.join(cwd, ".agenticdoc");

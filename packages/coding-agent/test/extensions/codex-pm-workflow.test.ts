@@ -208,7 +208,7 @@ describe("Codex lightweight dispatch adapter", () => {
 		const fx = await fixture();
 		fs.writeFileSync(fx.doc, document);
 		fx.register(adapter(fx));
-		expect(await fx.dispatch()).toContain("Codex lightweight dispatch refused");
+		expect(await fx.dispatch()).toContain("Lightweight dispatch refused");
 		expectNoDispatch(fx);
 	});
 
@@ -224,7 +224,7 @@ describe("Codex lightweight dispatch adapter", () => {
 		if (!row) throw new Error("Missing fixture row");
 		await fx.index.upsert({ ...row, ...change });
 		fx.register(adapter(fx));
-		expect(await fx.dispatch()).toContain("Codex lightweight dispatch refused");
+		expect(await fx.dispatch()).toContain("Lightweight dispatch refused");
 		expectNoDispatch(fx);
 	});
 
@@ -234,20 +234,20 @@ describe("Codex lightweight dispatch adapter", () => {
 		const original = fs.readFileSync(file, "utf8");
 		fx.register(adapter(fx));
 		fs.appendFileSync(file, `| ${KEY.toUpperCase()} | active | EXECUTE | codex | | | now |\n`);
-		expect(await fx.dispatch()).toContain("Expected one authoritative Codex key row");
+		expect(await fx.dispatch()).toContain("Expected one authoritative lightweight key row");
 		expectNoDispatch(fx);
 		fs.writeFileSync(file, `${original}\n| broken | active | extra |\n`);
-		expect(await fx.dispatch()).toContain("Codex lightweight dispatch refused");
+		expect(await fx.dispatch()).toContain("Lightweight dispatch refused");
 		expectNoDispatch(fx);
 	});
 
-	it("binds the trusted adapter to its explicit key and codex claim", async () => {
+	it("binds the trusted adapter to its explicit key and claim", async () => {
 		const fx = await fixture();
 		fx.register(createCodexDispatchAdapter(fx.root, fx.index, KEY, "other", "coding"));
-		expect(await fx.dispatch()).toContain("explicit key and ClaimId codex");
+		expect(await fx.dispatch()).toContain("active matching claim");
 		expectNoDispatch(fx);
 		fx.register(adapter(fx));
-		expect(await fx.dispatch({ key: "another-key" })).toContain("explicit key and ClaimId codex");
+		expect(await fx.dispatch({ key: "another-key" })).toContain("explicit key and ClaimId");
 		expectNoDispatch(fx);
 	});
 
@@ -271,7 +271,29 @@ describe("Codex lightweight dispatch adapter", () => {
 			}
 			return result;
 		});
-		expect(await fx.dispatch()).toContain("Codex lightweight dispatch refused");
+		expect(await fx.dispatch()).toContain("Lightweight dispatch refused");
 		expectNoDispatch(fx);
+	});
+
+	it("allows lightweight vision cards in EXECUTE and VERIFY, and refuses in SPEC", async () => {
+		const fx = await fixture();
+		const visionAdapter = createCodexDispatchAdapter(fx.root, fx.index, KEY, "codex", "vision");
+		expect(visionAdapter(KEY)).toEqual({ ok: true, phase: "EXECUTE" });
+
+		const row = fx.index.findByKey(KEY);
+		if (!row) throw new Error("Missing fixture row");
+		await fx.index.upsert({ ...row, phase: "VERIFY" });
+		fs.writeFileSync(fx.doc, DOC.replace("Phase: EXECUTE", "Phase: VERIFY"));
+		expect(visionAdapter(KEY)).toEqual({ ok: true, phase: "VERIFY" });
+
+		await fx.index.upsert({ ...row, phase: "SPEC" });
+		fs.writeFileSync(fx.doc, DOC.replace("Phase: EXECUTE", "Phase: SPEC"));
+		const refused = visionAdapter(KEY);
+		expect(refused.ok).toBe(false);
+		if (!refused.ok) {
+			expect(refused.reason).toContain(
+				"Lightweight dispatch requires EXECUTE; lightweight review/vision also supports VERIFY",
+			);
+		}
 	});
 });

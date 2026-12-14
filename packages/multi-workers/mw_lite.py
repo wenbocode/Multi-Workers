@@ -543,14 +543,14 @@ def dispatch(
     lite = resolved is not None and is_lite(key_dir)
     active_workflow = resolved[1] if resolved else None
     task_type = mw_common.read_task_type(card_text).type
-    if task_type != "coding" and not (lite and task_type == "review"):
-        raise ValueError("A coding card is required, or a review card for a lightweight key")
+    if task_type != "coding" and not (lite and task_type in {"review", "vision"}):
+        raise ValueError("A coding card is required, or a review/vision card for a lightweight key")
     task_file = child(key_dir, "workers", task, "task.md")
     with dispatch_lock(project, task):
         owner = key_state(project, key, claim_id)
         phase = owner["phase"].upper()
-        if phase != "EXECUTE" and not (lite and task_type == "review" and phase == "VERIFY"):
-            raise ValueError("Dispatch requires EXECUTE; lightweight review also supports VERIFY")
+        if phase != "EXECUTE" and not (lite and task_type in {"review", "vision"} and phase == "VERIFY"):
+            raise ValueError("Dispatch requires EXECUTE; lightweight review/vision also supports VERIFY")
         existing = next((r for r in queue(project) if r["task_key"] == task), None)
         if existing:
             result = snapshot(key_dir, task, existing)
@@ -563,11 +563,12 @@ def dispatch(
             if key in roadmap.stage_of_key(roadmap.load_roadmap(plan)):
                 raise ValueError("Autopilot owns this roadmap key; use status to follow the conductor's workers")
         workspace = mw_common.workspace_root(mw_common.load_target_config(project))
-        assignment = (
-            f"Independently review tasks/{card.name}. Record findings and limitations in report.md."
-            if task_type == "review"
-            else f"Implement tasks/{card.name}. Record changes, checks and residual issues in output.md."
-        )
+        if task_type == "review":
+            assignment = f"Independently review tasks/{card.name}. Record findings and limitations in report.md."
+        elif task_type == "vision":
+            assignment = f"Inspect visual evidence for tasks/{card.name}. Record findings and limitations in report.md."
+        else:
+            assignment = f"Implement tasks/{card.name}. Record changes, checks and residual issues in output.md."
         payload = {
             "key": key, "task_key": task, "card_path": str(card), "cli": "pi", "type": task_type,
             "description": f"{assignment}\nPM verification cwd: {json.dumps(workspace)}",

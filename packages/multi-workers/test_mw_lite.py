@@ -136,3 +136,105 @@ def test_dual_doc_in_same_key_is_refused(tmp_path: Path) -> None:
     r_status = _run(MW_LITE, "status", "--project", str(proj), "--key", "ambig-key")
     assert r_status.returncode == 2
     assert "both mw_lite.md and codex_doc.md" in r_status.stderr
+
+
+def _write_vision_card(key_dir: Path, name: str = "T-VISION.md") -> Path:
+    card = key_dir / "tasks" / name
+    card.parent.mkdir(parents=True, exist_ok=True)
+    card.write_text(
+        "\n".join(
+            [
+                "type: vision",
+                "## 上下文",
+                "检查截图与控件树一致性。",
+                "## 要求",
+                "逐图检查并记录结论到 report.md。",
+                "## 交付格式",
+                "在 report.md 中记录逐图结论与局限。",
+                "## 验收命令",
+                "```json",
+                '["python", "app.py"]',
+                "```",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    return card
+
+
+def test_mw_lite_vision_dispatch_allowed_in_execute_and_verify(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sys.path.insert(0, str(MW_DIR))
+    import mw_lite
+
+    proj = _setup_project(tmp_path)
+    (proj / ".agenticdoc" / "target.yml").write_text("active: single\n", encoding="utf-8")
+    r = _run(MW_LITE, "init", "--project", str(proj), "--key", "vis-key")
+    assert r.returncode == 0, r.stderr
+    key_dir = proj / ".agenticdoc" / "vis-key"
+    _fill_lite_doc(key_dir / "mw_lite.md")
+    _write_vision_card(key_dir, "T-VIS-SPEC.md")
+
+    # Refused in SPEC phase
+    with pytest.raises(ValueError, match="EXECUTE.*VERIFY"):
+        mw_lite.dispatch(proj, "vis-key", "T-VIS-SPEC", "vis-spec-task", "mw-lite")
+
+    assert _run(MW_LITE, "advance", "--project", str(proj), "--key", "vis-key", "--phase", "EXECUTE").returncode == 0
+
+    captured: list[dict] = []
+    real_run = subprocess.run
+
+    def fake_run(cmd, **kwargs):
+        if cmd and cmd[0] != "node":
+            return real_run(cmd, **kwargs)
+        payload = json.loads(kwargs["input"])
+        captured.append(payload)
+        task_dir = key_dir / "workers" / payload["task_key"]
+        task_dir.mkdir(parents=True, exist_ok=True)
+        (task_dir / "task.md").write_text(
+            f"---\ncard_path: tasks/{Path(payload['card_path']).name}\n---\n",
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout="Dispatched vision worker\n", stderr="")
+
+    monkeypatch.setattr(mw_lite.subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        mw_lite,
+        "queue",
+        lambda _proj: [
+            {
+                "task_key": item["task_key"],
+                "task_path": str(key_dir / "workers" / item["task_key"] / "task.md"),
+                "status": "queued",
+            }
+            for item in captured
+        ],
+    )
+
+    _write_vision_card(key_dir, "T-VIS-EXEC.md")
+    res_exec = mw_lite.dispatch(proj, "vis-key", "T-VIS-EXEC", "vis-exec-task", "mw-lite")
+    assert res_exec["reused"] is False
+    assert captured[-1]["type"] == "vision"
+    assert captured[-1]["workflow"] == "mw-lite"
+    assert "report.md" in captured[-1]["description"]
+
+    assert _run(MW_LITE, "advance", "--project", str(proj), "--key", "vis-key", "--phase", "VERIFY").returncode == 0
+    _write_vision_card(key_dir, "T-VIS-VERIFY.md")
+    res_verify = mw_lite.dispatch(proj, "vis-key", "T-VIS-VERIFY", "vis-verify-task", "mw-lite")
+    assert res_verify["reused"] is False
+    assert captured[-1]["type"] == "vision"
+    assert captured[-1]["task_key"] == "vis-verify-task"
+
+
+def test_mw_lite_vision_dispatch_refused_for_non_lite_key(tmp_path: Path) -> None:
+    sys.path.insert(0, str(MW_DIR))
+    import mw_lite
+
+    proj = _setup_project(tmp_path)
+    key_dir = proj / ".agenticdoc" / "sdd-key"
+    key_dir.mkdir(parents=True)
+    (key_dir / "pm-state.md").write_text("- Key: sdd-key\n- Phase: EXECUTE\n- PM mode: mw\n", encoding="utf-8")
+    _write_vision_card(key_dir, "T-VIS.md")
+
+    with pytest.raises(ValueError, match="review/vision card for a lightweight key"):
+        mw_lite.dispatch(proj, "sdd-key", "T-VIS", "vis-task", "mw-lite")
