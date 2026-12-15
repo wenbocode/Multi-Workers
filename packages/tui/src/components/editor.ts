@@ -298,6 +298,7 @@ export class Editor implements Component, Focusable {
 	private autocompleteList?: SelectList;
 	private autocompleteState: "regular" | "force" | null = null;
 	private autocompletePrefix: string = "";
+	private autocompleteUserNavigated: boolean = false;
 	private autocompleteMaxVisible: number = 5;
 	private autocompleteAbort?: AbortController;
 	private autocompleteDebounceTimer?: ReturnType<typeof setTimeout>;
@@ -669,6 +670,7 @@ export class Editor implements Component, Focusable {
 			}
 
 			if (kb.matches(data, "tui.select.up") || kb.matches(data, "tui.select.down")) {
+				this.autocompleteUserNavigated = true;
 				this.autocompleteList.handleInput(data);
 				return;
 			}
@@ -697,26 +699,39 @@ export class Editor implements Component, Focusable {
 			if (kb.matches(data, "tui.select.confirm")) {
 				const selected = this.autocompleteList.getSelectedItem();
 				if (selected && this.autocompleteProvider) {
-					this.pushUndoSnapshot();
-					this.lastAction = null;
-					const result = this.autocompleteProvider.applyCompletion(
-						this.state.lines,
-						this.state.cursorLine,
-						this.state.cursorCol,
-						selected,
-						this.autocompletePrefix,
-					);
-					this.state.lines = result.lines;
-					this.state.cursorLine = result.cursorLine;
-					this.setCursorCol(result.cursorCol);
-
-					if (this.autocompletePrefix.startsWith("/")) {
+					const isSlashCommandName =
+						this.autocompletePrefix.startsWith("/") && !this.autocompletePrefix.slice(1).includes("/");
+					const typedCommand = isSlashCommandName ? this.autocompletePrefix.slice(1).toLowerCase() : "";
+					const isUnselectedNonPrefixFuzzySlash =
+						isSlashCommandName &&
+						!this.autocompleteUserNavigated &&
+						typedCommand.length > 0 &&
+						!selected.value.toLowerCase().startsWith(typedCommand);
+					if (isUnselectedNonPrefixFuzzySlash) {
 						this.cancelAutocomplete();
-						// Fall through to submit
+						// Fall through to submit the user's literal input without hijacking it
 					} else {
-						this.cancelAutocomplete();
-						if (this.onChange) this.onChange(this.getText());
-						return;
+						this.pushUndoSnapshot();
+						this.lastAction = null;
+						const result = this.autocompleteProvider.applyCompletion(
+							this.state.lines,
+							this.state.cursorLine,
+							this.state.cursorCol,
+							selected,
+							this.autocompletePrefix,
+						);
+						this.state.lines = result.lines;
+						this.state.cursorLine = result.cursorLine;
+						this.setCursorCol(result.cursorCol);
+
+						if (this.autocompletePrefix.startsWith("/")) {
+							this.cancelAutocomplete();
+							// Fall through to submit
+						} else {
+							this.cancelAutocomplete();
+							if (this.onChange) this.onChange(this.getText());
+							return;
+						}
 					}
 				}
 			}
@@ -2112,16 +2127,17 @@ export class Editor implements Component, Focusable {
 	 * Matching is case-sensitive and checks item.value only.
 	 */
 	private getBestAutocompleteMatchIndex(items: Array<{ value: string; label: string }>, prefix: string): number {
-		if (!prefix) return -1;
+		const target = prefix.startsWith("/") && !prefix.slice(1).includes("/") ? prefix.slice(1) : prefix;
+		if (!target) return -1;
 
 		let firstPrefixIndex = -1;
 
 		for (let i = 0; i < items.length; i++) {
 			const value = items[i]!.value;
-			if (value === prefix) {
+			if (value === target) {
 				return i; // Exact match always wins
 			}
-			if (firstPrefixIndex === -1 && value.startsWith(prefix)) {
+			if (firstPrefixIndex === -1 && value.startsWith(target)) {
 				firstPrefixIndex = i;
 			}
 		}
@@ -2309,6 +2325,7 @@ export class Editor implements Component, Focusable {
 
 	private applyAutocompleteSuggestions(suggestions: AutocompleteSuggestions, state: "regular" | "force"): void {
 		this.autocompletePrefix = suggestions.prefix;
+		this.autocompleteUserNavigated = false;
 		this.autocompleteList = this.createAutocompleteList(suggestions.prefix, suggestions.items);
 
 		const bestMatchIndex = this.getBestAutocompleteMatchIndex(suggestions.items, suggestions.prefix);
@@ -2333,6 +2350,7 @@ export class Editor implements Component, Focusable {
 		this.autocompleteState = null;
 		this.autocompleteList = undefined;
 		this.autocompletePrefix = "";
+		this.autocompleteUserNavigated = false;
 	}
 
 	private cancelAutocomplete(): void {

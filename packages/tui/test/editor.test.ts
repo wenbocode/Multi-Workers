@@ -2772,6 +2772,136 @@ describe("Editor component", () => {
 			assert.strictEqual(editor.getText(), "/model gpt-4o-mini");
 		});
 
+		it("does not hijack unselected non-prefix fuzzy slash command on Enter", async () => {
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			const provider = new CombinedAutocompleteProvider(
+				[{ name: "mw-spec-goal", description: "spec goal" }],
+				"/tmp",
+			);
+			editor.setAutocompleteProvider(provider);
+
+			const submitted: string[] = [];
+			editor.onSubmit = (text) => submitted.push(text);
+
+			for (const ch of "/goal") {
+				editor.handleInput(ch);
+			}
+			await flushAutocomplete();
+			assert.strictEqual(editor.isShowingAutocomplete(), true);
+
+			editor.handleInput("\r");
+
+			assert.deepStrictEqual(submitted, ["/goal"]);
+			assert.strictEqual(editor.isShowingAutocomplete(), false);
+		});
+
+		it("still completes prefix-matched slash command on Enter", async () => {
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			const provider = new CombinedAutocompleteProvider(
+				[{ name: "mw-spec-goal", description: "spec goal" }],
+				"/tmp",
+			);
+			editor.setAutocompleteProvider(provider);
+
+			const submitted: string[] = [];
+			editor.onSubmit = (text) => submitted.push(text);
+
+			for (const ch of "/mw-s") {
+				editor.handleInput(ch);
+			}
+			await flushAutocomplete();
+			assert.strictEqual(editor.isShowingAutocomplete(), true);
+
+			editor.handleInput("\r");
+
+			assert.deepStrictEqual(submitted, ["/mw-spec-goal"]);
+		});
+
+		it("completes non-prefix fuzzy slash command on Enter after explicit arrow navigation", async () => {
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			const provider = new CombinedAutocompleteProvider(
+				[{ name: "mw-spec-goal", description: "spec goal" }],
+				"/tmp",
+			);
+			editor.setAutocompleteProvider(provider);
+
+			const submitted: string[] = [];
+			editor.onSubmit = (text) => submitted.push(text);
+
+			for (const ch of "/goal") {
+				editor.handleInput(ch);
+			}
+			await flushAutocomplete();
+			assert.strictEqual(editor.isShowingAutocomplete(), true);
+
+			editor.handleInput("\x1b[B"); // Down arrow
+			editor.handleInput("\r");
+
+			assert.deepStrictEqual(submitted, ["/mw-spec-goal"]);
+		});
+
+		it("still completes non-prefix fuzzy slash command on Tab", async () => {
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			const provider = new CombinedAutocompleteProvider(
+				[{ name: "mw-spec-goal", description: "spec goal" }],
+				"/tmp",
+			);
+			editor.setAutocompleteProvider(provider);
+
+			for (const ch of "/goal") {
+				editor.handleInput(ch);
+			}
+			await flushAutocomplete();
+			assert.strictEqual(editor.isShowingAutocomplete(), true);
+
+			editor.handleInput("\t");
+
+			assert.strictEqual(editor.getText(), "/mw-spec-goal ");
+			assert.strictEqual(editor.isShowingAutocomplete(), false);
+		});
+
+		it("selects exact slash command match over earlier fuzzy item on Enter", async () => {
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			const mockProvider: AutocompleteProvider = {
+				getSuggestions: async (lines, _cursorLine, cursorCol) => {
+					const beforeCursor = (lines[0] || "").slice(0, cursorCol);
+					if (beforeCursor === "/goal") {
+						return {
+							prefix: "/goal",
+							items: [
+								{ value: "mw-spec-goal", label: "mw-spec-goal" },
+								{ value: "goal", label: "goal" },
+							],
+						};
+					}
+					return null;
+				},
+				applyCompletion: (lines, cursorLine, cursorCol, item, prefix) => {
+					const line = lines[cursorLine] || "";
+					const before = line.slice(0, cursorCol - prefix.length);
+					const after = line.slice(cursorCol);
+					const next = `${before}/${item.value} ${after}`;
+					const nextLines = [...lines];
+					nextLines[cursorLine] = next;
+					return { lines: nextLines, cursorLine, cursorCol: before.length + item.value.length + 2 };
+				},
+			};
+			editor.setAutocompleteProvider(mockProvider);
+
+			const submitted: string[] = [];
+			editor.onSubmit = (text) => submitted.push(text);
+
+			for (const ch of "/goal") {
+				editor.handleInput(ch);
+			}
+			await flushAutocomplete();
+			assert.strictEqual(editor.isShowingAutocomplete(), true);
+
+			editor.handleInput("\r");
+
+			assert.deepStrictEqual(submitted, ["/goal"]);
+		});
+
 		it("awaits async slash command argument completions", async () => {
 			const editor = new Editor(createTestTUI(), defaultEditorTheme);
 			const provider = new CombinedAutocompleteProvider(

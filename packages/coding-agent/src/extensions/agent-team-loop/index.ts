@@ -1,6 +1,7 @@
 import * as path from "node:path";
 import type { ExtensionAPI } from "../../core/extensions/types.ts";
 import { initiatorRoleFromWorkerTask, registerAskDecisionTool } from "./pm/decision-tool.ts";
+import { registerGoalCommand } from "./pm/goal-command.ts";
 import { registerSubmitDecisionHandoffTool, type SubmitDecisionHostHandle } from "./pm/host-submit.ts";
 import { pmActivate } from "./pm/pm-orchestrator.ts";
 import {
@@ -150,6 +151,7 @@ async function compose(pi: ExtensionAPI): Promise<AgentTeamLoopComposition> {
 			runtimeHost: host.adapterHooks(),
 		});
 		pmActivate(pi, projectDir, host, submitHandle);
+		registerGoalCommand(pi, projectDir);
 		registerSpecGoalCommand(pi, projectDir);
 		// PM branch: the SAME entry, with the structural `pm` role. The PM is the
 		// only initiator of dp2 (主动 checkpoint) and of the dp25 sign-off material
