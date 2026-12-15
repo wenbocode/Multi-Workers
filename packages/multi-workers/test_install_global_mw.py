@@ -219,3 +219,45 @@ def test_staging_rebuilds_extension_bundle_from_snapshot_without_touching_repo(t
     manifest_skip = json.loads(res_skip.stdout)
     assert manifest_skip["bundle_rebuilt"] is False
     assert (home / ".pi" / "agent" / "extensions" / "agent-team-loop.js").read_text(encoding="utf-8") == repo_bundle_before
+
+
+def test_refuses_downgraded_ai_model_data_and_syncs_staging_src_from_dist(tmp_path: Path) -> None:
+    repo = _make_fake_repo(tmp_path, py_version="v1")
+    dist_data = repo / "packages" / "ai" / "dist" / "providers" / "data"
+    src_data = repo / "packages" / "ai" / "src" / "providers" / "data"
+    _write(
+        dist_data / ".manifest.json",
+        json.dumps({"schemaVersion": 3, "generatedAt": "2026-11-24T03:09:36.062Z", "structureHash": "new", "files": {}}),
+    )
+    _write(dist_data / "zai-coding-cn.json", json.dumps({"openai-completions": {"glm-5.4": {"id": "glm-5.4"}}}))
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "add runtime model data with glm-5.4")
+
+    home = tmp_path / "home"
+    home.mkdir()
+
+    # Working tree src/providers/data has older check snapshot, while dist/providers/data is current:
+    # staging ai/src/providers/data must mirror dist/providers/data (preserving glm-5.4).
+    _write(
+        src_data / ".manifest.json",
+        json.dumps({"schemaVersion": 3, "generatedAt": "2026-11-18T11:33:22.509Z", "structureHash": "old", "files": {}}),
+    )
+    _write(src_data / "zai-coding-cn.json", json.dumps({"openai-completions": {"glm-5.3": {"id": "glm-5.3"}}}))
+
+    ok = _run_cli("--repo", str(repo), "--home", str(home), "--json")
+    assert ok.returncode == 0, ok.stderr
+    release_dir = Path(json.loads(ok.stdout)["active"])
+    staged_src_zai = (release_dir / "packages" / "ai" / "src" / "providers" / "data" / "zai-coding-cn.json").read_text(
+        encoding="utf-8"
+    )
+    assert "glm-5.4" in staged_src_zai
+
+    # Working tree dist/providers/data downgraded older than HEAD must fail closed.
+    _write(
+        dist_data / ".manifest.json",
+        json.dumps({"schemaVersion": 3, "generatedAt": "2026-11-18T11:33:22.509Z", "structureHash": "old", "files": {}}),
+    )
+    fail = _run_cli("--repo", str(repo), "--home", str(home), "--release-id", "mw-downgraded-test")
+    assert fail.returncode != 0
+    assert "Refusing to install downgraded packages/ai/dist/providers/data" in fail.stderr
+    assert not (home / ".local" / "share" / "multi-workers" / "releases" / "mw-downgraded-test").exists()

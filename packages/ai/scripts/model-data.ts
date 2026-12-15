@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { cpSync, existsSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 
 export const MODEL_DATA_SCHEMA_VERSION = 3;
@@ -270,4 +270,112 @@ export function validateModelDataDirectory(structure: ModelDataStructure, dataDi
 export function validateGeneratedModelData(packageRoot: string): void {
 	const structure = readModelDataStructure(packageRoot);
 	validateModelDataDirectory(structure, join(packageRoot, "src", "providers", "data"));
+}
+
+function parseManifestTimestamp(generatedAt: string, label: string): number {
+	const parsed = Date.parse(generatedAt);
+	if (Number.isNaN(parsed)) {
+		throw new Error(`${label} has an invalid generation timestamp: ${JSON.stringify(generatedAt)}`);
+	}
+	return parsed;
+}
+
+export function readModelDataManifest(dataDir: string): ModelDataManifest | undefined {
+	const manifestPath = join(dataDir, MODEL_DATA_MANIFEST_FILE);
+	if (!existsSync(manifestPath)) return undefined;
+	const errors: string[] = [];
+	const parsed = readJsonObject(manifestPath, manifestPath, errors);
+	if (!parsed) throw new Error(errors.join("\n"));
+	if (typeof parsed.schemaVersion !== "number") {
+		throw new Error(`${manifestPath} has an invalid schemaVersion`);
+	}
+	if (typeof parsed.generatedAt !== "string") {
+		throw new Error(`${manifestPath} has an invalid generatedAt`);
+	}
+	if (typeof parsed.structureHash !== "string") {
+		throw new Error(`${manifestPath} has an invalid structureHash`);
+	}
+	if (!isRecord(parsed.files)) {
+		throw new Error(`${manifestPath} has an invalid files map`);
+	}
+	const files: Record<string, string> = {};
+	for (const [key, value] of Object.entries(parsed.files)) {
+		if (typeof value !== "string") {
+			throw new Error(`${manifestPath} has a non-string hash for ${key}`);
+		}
+		files[key] = value;
+	}
+	return {
+		schemaVersion: parsed.schemaVersion,
+		generatedAt: parsed.generatedAt,
+		structureHash: parsed.structureHash,
+		files,
+	};
+}
+
+export interface ModelDataDowngradeCheckOptions {
+	sourceDir: string;
+	targetDir?: string;
+	baselineManifest?: ModelDataManifest;
+	baselineLabel?: string;
+	allowDowngrade?: boolean;
+}
+
+export function assertNoModelDataDowngrade(options: ModelDataDowngradeCheckOptions): void {
+	if (options.allowDowngrade) return;
+	const sourceManifest = readModelDataManifest(options.sourceDir);
+	if (!sourceManifest) {
+		throw new Error(`Missing model data manifest in ${options.sourceDir}`);
+	}
+	const sourceTime = parseManifestTimestamp(sourceManifest.generatedAt, options.sourceDir);
+
+	const comparisons: Array<{ label: string; manifest: ModelDataManifest }> = [];
+	if (options.targetDir) {
+		const targetManifest = readModelDataManifest(options.targetDir);
+		if (targetManifest) {
+			comparisons.push({ label: options.targetDir, manifest: targetManifest });
+		}
+	}
+	if (options.baselineManifest) {
+		comparisons.push({
+			label: options.baselineLabel ?? "baseline",
+			manifest: options.baselineManifest,
+		});
+	}
+
+	for (const comparison of comparisons) {
+		const baselineTime = parseManifestTimestamp(comparison.manifest.generatedAt, comparison.label);
+		if (sourceTime < baselineTime) {
+			throw new Error(
+				[
+					`Refusing to downgrade model data from ${comparison.label} (${comparison.manifest.generatedAt}) to older ${options.sourceDir} (${sourceManifest.generatedAt}).`,
+					"This usually happens after running `restore:model-data-snapshot` (the older check baseline) and then running `build:offline`.",
+					"Run `npm --prefix packages/ai run restore:model-data-runtime` to restore the latest committed runtime catalog from HEAD, or `npm run hydrate:model-data` to fetch fresh data, then retry.",
+				].join("\n"),
+			);
+		}
+	}
+}
+
+export interface SyncModelDataOptions {
+	baselineManifest?: ModelDataManifest;
+	baselineLabel?: string;
+	allowDowngrade?: boolean;
+	checkOnly?: boolean;
+}
+
+export function syncModelDataToDist(packageRoot: string, options: SyncModelDataOptions = {}): void {
+	validateGeneratedModelData(packageRoot);
+	const sourceDir = join(packageRoot, "src", "providers", "data");
+	const targetDir = join(packageRoot, "dist", "providers", "data");
+	assertNoModelDataDowngrade({
+		sourceDir,
+		targetDir,
+		baselineManifest: options.baselineManifest,
+		baselineLabel: options.baselineLabel,
+		allowDowngrade: options.allowDowngrade,
+	});
+	if (options.checkOnly) return;
+	rmSync(targetDir, { force: true, recursive: true });
+	cpSync(sourceDir, targetDir, { recursive: true });
 }

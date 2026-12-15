@@ -55,8 +55,9 @@
 		"generate-image-models": "node scripts/generate-image-models.ts --strict",
 		"check:model-data": "node scripts/check-model-data.ts",
 		"restore:model-data-snapshot": "node scripts/restore-model-data-snapshot.mjs",
+		"restore:model-data-runtime": "node scripts/restore-model-data-snapshot.mjs --runtime",
 		"build": "npm run generate-models && npm run build:offline",
-		"build:offline": "npm run check:model-data && tsgo -p tsconfig.build.json && shx rm -rf dist/providers/data && shx cp -r src/providers/data dist/providers/data",
+		"build:offline": "npm run check:model-data && node scripts/sync-model-data-to-dist.ts --check-only && tsgo -p tsconfig.build.json && node scripts/sync-model-data-to-dist.ts",
 		"test": "vitest --run",
 		"prepublishOnly": "npm run clean && npm run build"
 	},

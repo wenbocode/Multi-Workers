@@ -8,6 +8,7 @@ import {
 	MODEL_DATA_SCHEMA_VERSION,
 	type ModelDataStructure,
 	readModelDataStructure,
+	syncModelDataToDist,
 	validateModelDataDirectory,
 } from "../scripts/model-data.ts";
 
@@ -160,5 +161,65 @@ describe("generated model data validation", () => {
 			'import { TEST_PROVIDER_MODELS } from "./providers/test-provider.models.ts";\nimport { MISSING_MODELS } from "./providers/missing.models.ts";\n',
 		);
 		expect(() => readModelDataStructure(packageRoot)).toThrow("aggregator and provider shards do not match");
+	});
+
+	it("refuses to downgrade dist/providers/data when src/providers/data is older", () => {
+		const { dataDir, packageRoot, structure, values } = createFixture();
+		const distDataDir = join(packageRoot, "dist", "providers", "data");
+		mkdirSync(distDataDir, { recursive: true });
+
+		// Seed newer dist data (e.g., 2026-11-24) while src data is older (2026-11-18).
+		const filename = "test-provider.json";
+		const newerContent = `${JSON.stringify({ "openai-completions": { ...values, "model-new": values["model-a"] } })}\n`;
+		writeFileSync(join(distDataDir, filename), newerContent);
+		const newerManifest = createModelDataManifest(
+			structure,
+			{ [filename]: newerContent },
+			"2026-11-24T03:09:36.062Z",
+		);
+		writeFileSync(join(distDataDir, MODEL_DATA_MANIFEST_FILE), `${JSON.stringify(newerManifest)}\n`);
+
+		const olderManifestPath = join(dataDir, MODEL_DATA_MANIFEST_FILE);
+		const olderManifest = JSON.parse(readFileSync(olderManifestPath, "utf8")) as Record<string, unknown>;
+		olderManifest.generatedAt = "2026-11-18T11:33:22.509Z";
+		writeFileSync(olderManifestPath, `${JSON.stringify(olderManifest)}\n`);
+
+		expect(() => syncModelDataToDist(packageRoot)).toThrow("Refusing to downgrade model data");
+		// Existing dist data must remain untouched.
+		expect(readFileSync(join(distDataDir, filename), "utf8")).toBe(newerContent);
+	});
+
+	it("refuses to sync src/providers/data older than the git baseline manifest", () => {
+		const { dataDir, packageRoot, structure } = createFixture();
+		const baselineManifest = createModelDataManifest(structure, {}, "2026-11-24T03:09:36.062Z");
+
+		const olderManifestPath = join(dataDir, MODEL_DATA_MANIFEST_FILE);
+		const olderManifest = JSON.parse(readFileSync(olderManifestPath, "utf8")) as Record<string, unknown>;
+		olderManifest.generatedAt = "2026-11-18T11:33:22.509Z";
+		writeFileSync(olderManifestPath, `${JSON.stringify(olderManifest)}\n`);
+
+		expect(() =>
+			syncModelDataToDist(packageRoot, {
+				baselineManifest,
+				baselineLabel: "HEAD:packages/ai/dist/providers/data",
+			}),
+		).toThrow("HEAD:packages/ai/dist/providers/data");
+	});
+
+	it("syncs src/providers/data to dist/providers/data when not older than baseline", () => {
+		const { dataDir, packageRoot, structure } = createFixture();
+		const baselineManifest = createModelDataManifest(structure, {}, GENERATED_AT);
+
+		expect(() =>
+			syncModelDataToDist(packageRoot, {
+				baselineManifest,
+				baselineLabel: "HEAD:packages/ai/dist/providers/data",
+			}),
+		).not.toThrow();
+
+		const distDataDir = join(packageRoot, "dist", "providers", "data");
+		expect(readFileSync(join(distDataDir, "test-provider.json"), "utf8")).toBe(
+			readFileSync(join(dataDir, "test-provider.json"), "utf8"),
+		);
 	});
 });

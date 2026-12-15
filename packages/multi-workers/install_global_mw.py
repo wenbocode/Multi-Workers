@@ -140,6 +140,48 @@ def find_node_modules_source(repo: Path, global_root: Path, explicit: Path | Non
     )
 
 
+def _parse_iso_utc(raw: str, label: str) -> datetime.datetime:
+    try:
+        parsed = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise RuntimeError(f"Invalid generatedAt timestamp in {label}: {raw!r}") from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+    return parsed.astimezone(datetime.timezone.utc)
+
+
+def validate_ai_model_data_freshness(repo: Path, commit: str) -> None:
+    """Refuse to install a working-tree ai/dist/providers/data snapshot older than the target git commit."""
+    rel_manifest = "packages/ai/dist/providers/data/.manifest.json"
+    worktree_manifest_path = repo / rel_manifest
+    if not worktree_manifest_path.is_file():
+        return
+    git_res = subprocess.run(
+        ["git", "-C", str(repo), "show", f"{commit}:{rel_manifest}"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if git_res.returncode != 0:
+        return
+    worktree_manifest = json.loads(worktree_manifest_path.read_text(encoding="utf-8"))
+    commit_manifest = json.loads(git_res.stdout)
+    wt_raw = worktree_manifest.get("generatedAt")
+    commit_raw = commit_manifest.get("generatedAt")
+    if not isinstance(wt_raw, str) or not isinstance(commit_raw, str):
+        return
+    wt_time = _parse_iso_utc(wt_raw, str(worktree_manifest_path))
+    commit_time = _parse_iso_utc(commit_raw, f"{commit}:{rel_manifest}")
+    if wt_time < commit_time:
+        raise RuntimeError(
+            f"Refusing to install downgraded packages/ai/dist/providers/data ({wt_raw}) "
+            f"older than {commit[:10]} ({commit_raw}). "
+            "Run `node packages/ai/scripts/restore-model-data-snapshot.mjs --runtime --include-dist` "
+            "or rebuild with fresh runtime model data first."
+        )
+
+
 def validate_preflight(repo: Path, required_dists: tuple[str, ...]) -> None:
     missing_dists = [rel for rel in required_dists if not (repo / "packages" / rel).is_dir()]
     if missing_dists:
@@ -266,6 +308,7 @@ def install_global_release(
     targets = global_entry_targets(home)
 
     validate_preflight(repo, DIST_SUBDIRS)
+    validate_ai_model_data_freshness(repo, commit)
     nm_src = find_node_modules_source(repo, global_root, node_modules_source)
 
     plan = {
@@ -311,9 +354,13 @@ def install_global_release(
             copy_tree(src, dst)
 
         for rel in GENERATED_SRC_DATA_SUBDIRS:
-            src = repo / "packages" / rel
+            dst = staging_dir / "packages" / rel
+            dist_data = staging_dir / "packages" / "ai" / "dist" / "providers" / "data"
+            if rel == "ai/src/providers/data" and dist_data.is_dir():
+                src = dist_data
+            else:
+                src = repo / "packages" / rel
             if src.is_dir():
-                dst = staging_dir / "packages" / rel
                 if dst.exists():
                     shutil.rmtree(dst)
                 copy_tree(src, dst)
