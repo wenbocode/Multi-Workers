@@ -24,6 +24,18 @@ from autopilot import state, write_face
 # Keep aligned with packages/coding-agent/src/extensions/agent-team-loop/shared/dispatch-card.ts
 _SEED_GOAL_ANCHOR = "goal.md"
 _SEED_PATH_LINE_RE = re.compile(r"[A-Za-z0-9_][\w./-]*\.[A-Za-z][A-Za-z0-9]{0,7}:\d+")
+INFRASTRUCTURE_RETRY_CATEGORIES = frozenset({"model-unavailable", "spawn-failed", "preflight-deferred"})
+MAX_IN_CARD_RETRIES = 2
+PREFLIGHT_DEFERRED_FILE = "preflight-deferred.json"
+PREFLIGHT_DEFERRED_REASONS = frozenset({
+    "ram_low",
+    "gpu_vram_low",
+    "port_busy",
+    "external_editor_running",
+    "build_lock_held",
+})
+_TRACE_WRITE_FILE_RE = re.compile(r"^\[WRITE_FILE\][ \t]+path=(.+?)[ \t]*$")
+_TRACE_WRITE_UNRESOLVED_RE = re.compile(r"^\[WRITE_UNRESOLVED\][ \t]+pattern=(\S+)[ \t]+target=(.*)$")
 
 
 def identifier(value: str) -> str:
@@ -309,6 +321,87 @@ def run_progress(folder: Path, run_id: object) -> dict | None:
         return None
 
 
+def _active_in_card_retry(record: dict, source: dict) -> dict | None:
+    """Return validated Layer-1 in-card retry metadata when authorized for ``source``."""
+    if record.get("state") != "open":
+        return None
+    entry = record.get("in_card_retry")
+    if not isinstance(entry, dict) or entry.get("source") != source:
+        return None
+    correction = entry.get("correction")
+    if not isinstance(correction, str) or not correction.strip():
+        return None
+    return entry
+
+
+def _in_card_correction_envelope(entry: dict | None) -> dict | None:
+    if not entry:
+        return None
+    return {
+        "attempt": entry.get("attempt"),
+        "max_attempts": entry.get("max_attempts", MAX_IN_CARD_RETRIES),
+        "source_task": entry.get("source_task"),
+        "correction": entry.get("correction"),
+    }
+
+
+def _trace_has_external_writes(folder: Path) -> bool:
+    """True when trace.log recorded any write outside .agenticdoc/ or any unresolved write."""
+    trace = folder / "trace.log"
+    if not trace.is_file():
+        return False
+    try:
+        resolved = local(trace)
+    except ValueError:
+        return True
+    with resolved.open(encoding="utf-8", errors="replace") as lines:
+        for line in lines:
+            if _TRACE_WRITE_UNRESOLVED_RE.match(line):
+                return True
+            matched = _TRACE_WRITE_FILE_RE.match(line)
+            if not matched:
+                continue
+            parts = matched.group(1).strip().replace("\\", "/").split("/")
+            if ".agenticdoc" not in parts:
+                return True
+    return False
+
+
+def _valid_preflight_deferred(folder: Path, raw_run: dict) -> dict | None:
+    """Validate structured preflight-deferred.json with zero-side-effect invariant."""
+    marker = folder / PREFLIGHT_DEFERRED_FILE
+    if not marker.is_file():
+        return None
+    try:
+        data = json.loads(body(marker) or "{}")
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("status") != "deferred":
+        return None
+    reason = data.get("reason")
+    if not isinstance(reason, str) or reason not in PREFLIGHT_DEFERRED_REASONS:
+        return None
+    measured = data.get("measured")
+    if not isinstance(measured, dict) or not measured:
+        return None
+    marker_run_id = data.get("run_id")
+    if marker_run_id is not None:
+        if not isinstance(marker_run_id, str) or not marker_run_id.strip():
+            return None
+        actual_run_id = raw_run.get("run_id")
+        if isinstance(actual_run_id, str) and actual_run_id.strip() and marker_run_id.strip() != actual_run_id.strip():
+            return None
+    if _trace_has_external_writes(folder):
+        return None
+    summary: dict[str, object] = {"status": "deferred", "reason": reason, "measured": measured}
+    detail = data.get("detail")
+    if isinstance(detail, str) and detail.strip():
+        summary["detail"] = detail.strip()[:400]
+    if isinstance(marker_run_id, str) and marker_run_id.strip():
+        summary["run_id"] = marker_run_id.strip()
+    return summary
+
+
 def run_facts(key_dir: Path, task: str, status: str) -> dict:
     folder = local(key_dir / "workers" / identifier(task))
     try:
@@ -355,6 +448,7 @@ def run_facts(key_dir: Path, task: str, status: str) -> dict:
                 category = "budget-overrun"
         except ValueError:
             pass
+    preflight_deferred = None
     if category == "failed":
         if re.search(r"^model unavailable:", output, re.M):
             category = "model-unavailable"
@@ -365,13 +459,19 @@ def run_facts(key_dir: Path, task: str, status: str) -> dict:
                     stream.seek(max(0, log.stat().st_size - 4096))
                     if b"[launcher] spawn failed" in stream.read(4096):
                         category = "spawn-failed"
+            if category == "failed":
+                preflight_deferred = _valid_preflight_deferred(folder, raw)
+                if preflight_deferred is not None:
+                    category = "preflight-deferred"
     progress = run_progress(folder, rid) if deadline else None
     return {"task": task, "run_id": rid, "status": status, "category": category,
             **({"stop_kind": "worker-deadline", "progress_digest": digest(progress) if progress else None}
                if deadline else {}),
+            **({"preflight_deferred": preflight_deferred} if preflight_deferred is not None else {}),
             "elapsed_seconds": elapsed, "timeout_minutes": timeout,
             "card": card, "started": started, "ended": ended,
-            "artifacts": [p for p in ("output.md", "report.md", "progress.md", "run-progress.json", "run.json", "trace.log")
+            "artifacts": [p for p in ("output.md", "report.md", "progress.md", "run-progress.json",
+                                      PREFLIGHT_DEFERRED_FILE, "run.json", "trace.log")
                           if (folder / p).is_file()], "output_digest": digest(output),
             "exit_reason": output.partition("## Exit Reason")[2].split("\n## ")[0].strip()[:1600]}
 
@@ -739,6 +839,9 @@ def preview(project: Path, key_dir: Path, current: dict, plan: dict, *,
         raise ValueError("unknown disposition")
     if not isinstance(plan.get("reason"), str) or not plan["reason"].strip():
         raise ValueError("explain the remaining work or scheduling decision")
+    assumption = plan.get("invalidated_assumption")
+    if assumption is not None and (not isinstance(assumption, str) or not assumption.strip()):
+        raise ValueError("invalidated_assumption must be a non-empty string when provided")
     if not isinstance(units, list) or (choice == "split" and len(units) < 2) or (
         choice in {"narrow", "amend"} and len(units) != 1) or (
             choice not in {"narrow", "split", "amend"} and units):
@@ -850,6 +953,12 @@ def preview(project: Path, key_dir: Path, current: dict, plan: dict, *,
     elif existing:
         raise ValueError("ready_existing belongs to schedule")
     ordered = list(TopologicalSorter(graph).static_order())
+    if choice == "split" and len({frozenset(u["covers"]) for u in units}) == 1 and any(graph.values()):
+        raise ValueError(
+            "horizontal-phase-split-disallowed: split must partition distinct AC/FLOW deliverables "
+            "instead of slicing one target into serial prep/review/runtime stages; "
+            "use authorize_in_card_retry for local in-card fixes"
+        )
     ancestors = {}
     for stem in ordered:
         ancestors[stem] = set(graph[stem])
@@ -1060,7 +1169,7 @@ def execute(project: Path, req: dict) -> dict:
             if not req.get("task"):
                 return result
             facts = result["facts"]
-            if facts["category"] in {"model-unavailable", "spawn-failed"}:
+            if facts["category"] in INFRASTRUCTURE_RETRY_CATEGORIES:
                 target = key_dir / "evidence" / "replan" / (result["issue"] + ".json")
                 record = json.loads(body(target))
                 record["reviewed_infrastructure"] = facts
@@ -1074,12 +1183,77 @@ def execute(project: Path, req: dict) -> dict:
             if progress is None:
                 references.pop("run-progress.json", None)
             return {"issue": result["issue"], "snapshot": result["snapshot"], "state": result["state"],
-                    "facts": {field: facts[field] for field in ("task", "status", "category", "run_id", "stop_kind")
+                    "facts": {field: facts[field] for field in ("task", "status", "category", "run_id",
+                                                                "stop_kind", "preflight_deferred")
                               if field in facts},
                     **({"progress": progress} if progress is not None else {}),
                     "acceptance": result["acceptance"], "coverage": result["coverage"],
                     "evidence_refs": {name: file.relative_to(project).as_posix()
                                       for name, file in references.items() if file.is_file() and file.resolve() == file}}
+        if op == "authorize_in_card_retry":
+            target = local(key_dir / "evidence" / "replan" / (identifier(req["issue"]) + ".json"))
+            record = json.loads(body(target))
+            if record["state"] != "open":
+                raise ValueError("source already handled; cannot authorize in-card retry")
+            current = inspect(project, key_dir, record["source"]["task"])
+            if current["issue"] != record["id"] or current["snapshot"] != req["snapshot"]:
+                raise ValueError("source changed; inspect again")
+            source = current["facts"]
+            if source["status"] not in {"failed", "needs-clarification", "lost", "done"}:
+                raise ValueError("in-card retry requires a terminal worker run")
+            card_ref = source.get("card") or ""
+            if not card_ref or not source_card(key_dir, card_ref).is_file():
+                raise ValueError("in-card retry requires an existing frozen source card")
+            raw_correction = req.get("correction")
+            if not isinstance(raw_correction, str) or not raw_correction.strip():
+                raise ValueError("in-card retry requires a non-empty correction note")
+            correction = raw_correction.strip()[:1200]
+            existing = _active_in_card_retry(record, source)
+            if existing is not None:
+                if existing["correction"] != correction:
+                    raise ValueError("in-card retry already authorized for this run with a different correction")
+                attempt_num = int(existing["attempt"])
+                return {
+                    "state": "authorized",
+                    "issue": record["id"],
+                    "card": card_ref,
+                    "source_task": source["task"],
+                    "attempt": attempt_num,
+                    "remaining": max(0, MAX_IN_CARD_RETRIES - attempt_num),
+                    "correction": existing["correction"],
+                }
+            normalized_card = card_identity(card_ref)
+            prior_count = sum(
+                1
+                for other in records(key_dir)
+                if other["id"] != record["id"]
+                and isinstance(other.get("in_card_retry"), dict)
+                and card_identity(str(other["in_card_retry"].get("card") or "")) == normalized_card
+            )
+            if prior_count >= MAX_IN_CARD_RETRIES:
+                raise ValueError(
+                    f"in-card-retry-exhausted: {card_ref} already used {prior_count}/{MAX_IN_CARD_RETRIES} "
+                    "in-card retries; card assumption may be invalid — use Layer 2 replan (pivot / rescope / escalate)"
+                )
+            attempt_num = prior_count + 1
+            record["in_card_retry"] = {
+                "source_task": source["task"],
+                "card": card_ref,
+                "attempt": attempt_num,
+                "max_attempts": MAX_IN_CARD_RETRIES,
+                "correction": correction,
+                "source": source,
+            }
+            save(target, record)
+            return {
+                "state": "authorized",
+                "issue": record["id"],
+                "card": card_ref,
+                "source_task": source["task"],
+                "attempt": attempt_num,
+                "remaining": MAX_IN_CARD_RETRIES - attempt_num,
+                "correction": correction,
+            }
         if op not in ("preview", "apply"):
             raise ValueError("unknown replan operation")
         target = local(key_dir / "evidence" / "replan" / (identifier(req["issue"]) + ".json"))
@@ -1573,6 +1747,7 @@ def admission_with_envelope(
                 continue
         capture(project, row, row["status"], retry=True)
     known = records(key_dir)
+    latest_in_card: dict | None = None
     for record in known:
         source = record["source"]
         approved = (record["state"] == "applied" and any(ref == card_identity(f"tasks/{u['id']}.md") for u in record["plan"]["units"]))
@@ -1580,6 +1755,11 @@ def admission_with_envelope(
         if task == source["task"] or ((previous_task == source["task"] or retry_family) and not approved) or ref and source["card"] == ref:
             if (task != source["task"] and record["state"] == "open"
                     and record.get("reviewed_infrastructure") == source):
+                continue
+            in_card = _active_in_card_retry(record, source) if task != source["task"] else None
+            if in_card is not None:
+                if latest_in_card is None or int(in_card.get("attempt", 0)) >= int(latest_in_card.get("attempt", 0)):
+                    latest_in_card = in_card
                 continue
             if (source["status"] in {"failed", "needs-clarification", "lost"}
                     or record["state"] in {"publishing", "applied"} and record["plan"]["action"] != "schedule"):
@@ -1591,6 +1771,8 @@ def admission_with_envelope(
             resolve_dispatch_lineage(project, owner, raw_ref, known=known, rows=rows, by_card=by_card, dispatches=dispatches)
             if raw_ref else {"upstream_runs": [], "replan_source_run": None}
         )
+        if latest_in_card is not None:
+            lineage["in_card_correction"] = _in_card_correction_envelope(latest_in_card)
         return None, lineage
     record, unit = by_card[ref]
     if record["state"] != "applied":
@@ -1612,8 +1794,23 @@ def admission_with_envelope(
         if used == ref:
             reviewed = [r for r in known if r["source"]["task"] == row["task_key"]
                         and r["state"] == "open" and r.get("reviewed_infrastructure") == r["source"]
-                        and r["source"]["category"] in {"model-unavailable", "spawn-failed"}]
-            if row["status"] not in {"failed", "lost"} or not reviewed or task == row["task_key"]:
+                        and r["source"]["category"] in INFRASTRUCTURE_RETRY_CATEGORIES]
+            in_card_rows = [
+                entry for r in known
+                if r["source"]["task"] == row["task_key"]
+                and (entry := _active_in_card_retry(r, r["source"])) is not None
+            ]
+            infra_ok = row["status"] in {"failed", "lost"} and bool(reviewed) and task != row["task_key"]
+            in_card_ok = (
+                row["status"] in {"failed", "needs-clarification", "lost", "done"}
+                and bool(in_card_rows)
+                and task != row["task_key"]
+            )
+            if in_card_ok:
+                best = max(in_card_rows, key=lambda item: int(item.get("attempt", 0)))
+                if latest_in_card is None or int(best.get("attempt", 0)) >= int(latest_in_card.get("attempt", 0)):
+                    latest_in_card = best
+            elif not infra_ok:
                 return f"replan-already-dispatched:{row['task_key']}", None
         if row["status"] in {"pending", "running"}:
             other = by_card.get(used)
@@ -1627,6 +1824,8 @@ def admission_with_envelope(
     if missing:
         return "replan-dependency-pending:" + ",".join(sorted(missing)), None
     lineage = resolve_dispatch_lineage(project, owner, raw_ref, known=known, rows=rows, by_card=by_card, dispatches=dispatches)
+    if latest_in_card is not None:
+        lineage["in_card_correction"] = _in_card_correction_envelope(latest_in_card)
     return None, lineage
 
 

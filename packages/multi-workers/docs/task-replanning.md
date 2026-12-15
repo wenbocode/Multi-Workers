@@ -21,11 +21,13 @@
 
 ## 三级重规划（L0 / L1 / L2）
 
+> **核心分层原则**：`replan` 的本质是**原计划假设被现实推翻、需要改变路线**；只要原卡目标、写面、验收命令与技术路线未变，执行层的局部纠错、环境重试与有界探索一律留在 L1 原地闭环，不裂变新卡号。
+
 | 层级 | 触发 | PM 动作 |
 | --- | --- | --- |
 | L0 | worker 成功、正常接续、计划里还有现成可派卡 | 沿用当前计划直接派发，不调用 `replan_tasks` |
-| L1 | 同一张卡第一次 `failed` / `needs-clarification` / `lost`，且缺陷只在卡文本（工件路径笔误、交付格式漏写 `report.md`、上下文表述） | `preview` 用 `action=amend`，`apply` 后按原派发入口发后继卡 |
-| L2 | 同一卡家族累计两次不达预期，或需要改 AC/范围/依赖/资源/写面、拆卡、上抛 | `narrow` / `split`；`escalate` 仍需匹配的 `dp-pm-steer` 裁决 |
+| L1 | 原计划假设未破，仅需原地局部纠错（实现/评审发现局部缺陷）或修卡文本笔误 | **优先 `authorize_in_card_retry`**（每卡最多 2 次，基础设施重试不计入）：不改冻结卡、不造新卡，以 `correction` 摘要原地重派同一冻结卡（新任务 ID）；仅当缺陷在卡文本笔误时用 `preview(action=amend)` |
+| L2 | 原计划假设被现实推翻（方案证伪需切换路线、需重划 AC/范围/依赖/资源/写面、或 L1 卡内纠错配额耗尽） | `narrow` / 纵向 `split`（必须按不同 AC/FLOW 拆分，禁止把同一目标横切为 `prep → review → runtime` 串行阶段卡，建议填写 `invalidated_assumption`）；`escalate` 仍需匹配的 `dp-pm-steer` 裁决 |
 
 `amend` 只发布一张后继卡。`parent_worker_run` 必须等于失败运行的 `run_id`。其余表头、`写入允许面`、`写入禁止面` 与 `验收命令` 必须与父卡逐字相同。`covers` 等于原覆盖，`retained` 为空，依赖与 `resources` 沿用父卡。`reason` 写明具体缺陷。前置依赖仍引用原计划中的卡片。预览、应用和派发都按当前证据检查前置项，前置项未满足时后继卡等待。
 
@@ -49,4 +51,13 @@ PM 可以直接 `apply` 已预览的 `split`、`narrow` 和 `direct-exec`，结�
 
 需要建议时可调用 `ask_decision(dp-pm-steer)`。`escalate` 必须使用匹配的裁决。准备裁决时，将 `preview` 返回的 `basis_id` 放入对应分支的 `basis_catalog`，并提供真实材料与引用。已有运行使用 `facts.task` 作为 `task_key`，未开工卡使用 key 级裁决。传入 `decision_id` 时，`apply` 会核对项目、key、任务、选择和依据。裁决支持其他分支时，按该分支重新预览。凭裁决接手或上抛时先执行动作，记录 `executed` 回执，并将其 `event_id` 作为 `action_evidence`。
 
-Launcher 为当前运行已确认的 wall 或 idle 硬超时保存复盘事项。启动补扫和 PM 检查可恢复离线期间的事项。队列锁内的检查覆盖交互派发和 autopilot。原卡改派任务 ID、已发布卡重复派发、未就绪依赖及半发布版本都会被拦截。只排其它工作或确认已读会保留原任务的阻塞。模型不可用或进程启动失败可在 PM 检查后换新的运行 ID 重试。每次运行的复盘记录在对应 key 的 `evidence/replan/`，原始 worker 产物可继续复核。
+Launcher 为当前运行已确认的 wall 或 idle 硬超时保存复盘事项。启动补扫和 PM 检查可恢复离线期间的事项。队列锁内的检查覆盖交互派发和 autopilot。原卡改派任务 ID、已发布卡重复派发、未就绪依赖及半发布版本都会被拦截。只排其它工作或确认已读会保留原任务的阻塞。模型不可用（`model-unavailable`）、进程启动失败（`spawn-failed`）或环境前置检查暂不可用（`preflight-deferred`）可在 PM `inspect` 后换新的任务 ID 原地重派同一冻结卡，无需 `replan preview/apply` 裂变新卡号。
+
+### `preflight-deferred` 环境暂不可用重入契约
+
+- 仅当 Worker 在执行业务前于前置检查失败退出（`status=failed`），并在本次运行目录 `workers/<task>/preflight-deferred.json` 写入结构化 JSON 时生效：
+  - 必填字段：`status: "deferred"`、`reason`（封闭枚举：`ram_low` | `gpu_vram_low` | `port_busy` | `external_editor_running` | `build_lock_held`）、非空 `measured` 对象（如实测值、阈值或占用进程）；若提供 `run_id`，须与 `run.json` 一致；可选 `detail`。
+  - 零副作用不变量：`trace.log` 不得含任何 `[WRITE_UNRESOLVED]`，且不得含 `.agenticdoc/` 之外的任何 `[WRITE_FILE]`。
+- 满足契约的失败在 `replan_tasks inspect --task <task>` 归类为 `preflight-deferred` 并标记 `reviewed_infrastructure`；环境就绪后允许沿用同一冻结卡（同一 `card_sha256`）以新任务 ID 直接重派。不满足契约或已产生产品写入的运行仍按普通 `failed` 拦截。
+
+每次运行的复盘记录在对应 key 的 `evidence/replan/`，原始 worker 产物可继续复核。

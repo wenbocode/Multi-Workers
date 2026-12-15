@@ -1588,3 +1588,200 @@ def test_preview_unknown_dependency_names_unit_and_external_dep_before_coverage(
     }
     good = tool(project, "preview", **args, plan=good_plan)
     assert good["initial_batch"] == ["T-003-replan"]
+
+
+def test_preflight_deferred_allows_inplace_retry_after_inspection(fixture):
+    project, key, folder, row = fixture
+    run = json.loads(rp.body(folder / "run.json"))
+    put(folder / "trace.log", "[WRITE_FILE] path=.agenticdoc/demo/evidence/preflight.json\n")
+    put(folder / rp.PREFLIGHT_DEFERRED_FILE, json.dumps({
+        "status": "deferred",
+        "reason": "ram_low",
+        "measured": {"free_mib": 25406, "required_mib": 32768},
+        "detail": "RAM free below preflight gate",
+        "run_id": run["run_id"],
+    }))
+    rp.collect_terminal(project, row, "failed")
+    assert not rp.records(key)
+    assert rp.admission(project, "demo", "retry-1", "tasks/base.md").startswith("replan-required:")
+    inspected = tool(project, "inspect", task="old")
+    assert inspected["facts"]["category"] == "preflight-deferred"
+    assert inspected["facts"]["preflight_deferred"]["reason"] == "ram_low"
+    assert inspected["facts"]["preflight_deferred"]["measured"]["free_mib"] == 25406
+    assert rp.PREFLIGHT_DEFERRED_FILE in inspected["evidence_refs"]
+    assert rp.admission(project, "demo", "retry-1", "tasks/base.md") is None
+    assert rp.admission(project, "demo", "old", "tasks/base.md").startswith("replan-required:")
+
+
+def test_preflight_deferred_on_successor_card_allows_inplace_retry(fixture):
+    project, _, _, _ = fixture
+    args, prepared = prepare(project)
+    tool(project, "apply", **args, version=prepared["version"], decision_id=answer(project, prepared))
+    first = dispatch.dispatch(project, "demo", "one", "phase-writer", "check", loop="execute", attempt=1)
+    assert first.ok
+    mw_common.update_status(project, first.task_key, "failed")
+    put(first.task_md.with_name("run.json"), json.dumps({
+        "status": "failed",
+        "task_key": first.task_key,
+        "run_id": "preflight-run-1",
+        "started_at": "2026-11-17T00:00:00Z",
+        "ended_at": "2026-11-17T00:00:15Z",
+    }))
+    put(first.task_md.with_name(rp.PREFLIGHT_DEFERRED_FILE), json.dumps({
+        "status": "deferred",
+        "reason": "gpu_vram_low",
+        "measured": {"free_mib": 9861, "required_mib": 10240},
+        "run_id": "preflight-run-1",
+    }))
+    assert rp.admission(project, "demo", "one-retry-1", "tasks/one.md").startswith("replan-required:")
+    inspected = tool(project, "inspect", task=first.task_key)
+    assert inspected["facts"]["category"] == "preflight-deferred"
+    assert rp.admission(project, "demo", "one-retry-1", "tasks/one.md") is None
+    assert rp.admission(project, "demo", first.task_key, "tasks/one.md").startswith("replan-required:")
+
+
+@pytest.mark.parametrize(("payload", "trace_line"), [
+    ({"status": "failed", "reason": "ram_low", "measured": {"free_mib": 100}}, ""),
+    ({"status": "deferred", "reason": "unknown_reason", "measured": {"free_mib": 100}}, ""),
+    ({"status": "deferred", "reason": "ram_low", "measured": {}}, ""),
+    ({"status": "deferred", "reason": "ram_low", "measured": {"free_mib": 100}, "run_id": "wrong-run"}, ""),
+    ({"status": "deferred", "reason": "ram_low", "measured": {"free_mib": 100}},
+     "[WRITE_FILE] path=packages/app/src/main.py\n"),
+    ({"status": "deferred", "reason": "ram_low", "measured": {"free_mib": 100}},
+     "[WRITE_UNRESOLVED] pattern=redirect target=$OUT\n"),
+])
+def test_preflight_deferred_rejects_invalid_or_side_effect_runs(fixture, payload, trace_line):
+    project, _, folder, _ = fixture
+    put(folder / "trace.log", trace_line)
+    put(folder / rp.PREFLIGHT_DEFERRED_FILE, json.dumps(payload))
+    inspected = tool(project, "inspect", task="old")
+    assert inspected["facts"]["category"] == "failed"
+    assert "preflight_deferred" not in inspected["facts"]
+    assert rp.admission(project, "demo", "retry-1", "tasks/base.md").startswith("replan-required:")
+
+
+def test_in_card_retry_allows_bounded_local_fix_without_new_card(fixture):
+    project, _, _, _ = fixture
+    inspected = tool(project, "inspect", task="old")
+    assert rp.admission(project, "demo", "old-fix-1", "tasks/base.md").startswith("replan-required:")
+    auth = tool(
+        project,
+        "authorize_in_card_retry",
+        issue=inspected["issue"],
+        snapshot=inspected["snapshot"],
+        correction="Fix missing placement return contract check without changing scope",
+    )
+    assert auth["state"] == "authorized"
+    assert auth["attempt"] == 1
+    assert auth["remaining"] == rp.MAX_IN_CARD_RETRIES - 1
+    # Idempotent repeat with identical correction
+    again = tool(
+        project,
+        "authorize_in_card_retry",
+        issue=inspected["issue"],
+        snapshot=inspected["snapshot"],
+        correction="Fix missing placement return contract check without changing scope",
+    )
+    assert again["attempt"] == 1
+    # Different correction on same run is refused
+    with pytest.raises(ValueError, match="different correction"):
+        tool(
+            project,
+            "authorize_in_card_retry",
+            issue=inspected["issue"],
+            snapshot=inspected["snapshot"],
+            correction="Another unrelated correction",
+        )
+    reason, envelope = rp.admission_with_envelope(project, "demo", "old-fix-1", "tasks/base.md")
+    assert reason is None
+    assert envelope is not None
+    assert envelope["in_card_correction"]["attempt"] == 1
+    assert envelope["in_card_correction"]["source_task"] == "old"
+    assert "placement return contract" in envelope["in_card_correction"]["correction"]
+    assert rp.admission(project, "demo", "old", "tasks/base.md").startswith("replan-required:")
+
+
+def test_in_card_retry_on_done_successor_and_exhaustion_excludes_infra(fixture):
+    project, key, _, row = fixture
+    args, prepared = prepare(project)
+    tool(project, "apply", **args, version=prepared["version"], decision_id=answer(project, prepared))
+    first = dispatch.dispatch(project, "demo", "one", "phase-writer", "check", loop="execute", attempt=1)
+    assert first.ok
+    # Run 1 finishes done, but review found a local defect -> L1 in-card retry #1
+    mw_common.update_status(project, first.task_key, "done")
+    put(first.task_md.with_name("run.json"), json.dumps({
+        "status": "done", "task_key": first.task_key, "run_id": "run-1",
+    }))
+    assert "already-dispatched" in rp.admission(project, "demo", "one-fix-1", "tasks/one.md")
+    insp1 = tool(project, "inspect", task=first.task_key)
+    auth1 = tool(project, "authorize_in_card_retry", issue=insp1["issue"], snapshot=insp1["snapshot"],
+                 correction="Fix review defect #1")
+    assert auth1["attempt"] == 1
+    reason, env1 = rp.admission_with_envelope(project, "demo", "one-fix-1", "tasks/one.md")
+    assert reason is None and env1["in_card_correction"]["attempt"] == 1
+
+    # Run 2 hits preflight-deferred (infrastructure retry) -> must NOT consume L1 correction budget
+    fix1_dir = key / "workers" / "one-fix-1"
+    put(fix1_dir / "task.md", f"card_path: tasks/one.md\n" + rp.body(first.task_md))
+    put(fix1_dir / "run.json", json.dumps({"status": "failed", "task_key": "one-fix-1", "run_id": "run-2"}))
+    put(fix1_dir / rp.PREFLIGHT_DEFERRED_FILE, json.dumps({
+        "status": "deferred", "reason": "ram_low", "measured": {"free_mib": 12000}, "run_id": "run-2",
+    }))
+    mw_common.upsert_worker_row(mw_common.workers_path(project), {
+        **row, "task_key": "one-fix-1", "task_path": str(fix1_dir / "task.md"), "status": "failed",
+    })
+    assert tool(project, "inspect", task="one-fix-1")["facts"]["category"] == "preflight-deferred"
+    assert rp.admission(project, "demo", "one-fix-1b", "tasks/one.md") is None
+
+    # Run 3 fails with a code defect -> L1 in-card retry #2 (last allowed)
+    fix1b_dir = key / "workers" / "one-fix-1b"
+    put(fix1b_dir / "task.md", f"card_path: tasks/one.md\n" + rp.body(first.task_md))
+    put(fix1b_dir / "run.json", json.dumps({"status": "failed", "task_key": "one-fix-1b", "run_id": "run-3"}))
+    mw_common.upsert_worker_row(mw_common.workers_path(project), {
+        **row, "task_key": "one-fix-1b", "task_path": str(fix1b_dir / "task.md"), "status": "failed",
+    })
+    insp2 = tool(project, "inspect", task="one-fix-1b")
+    auth2 = tool(project, "authorize_in_card_retry", issue=insp2["issue"], snapshot=insp2["snapshot"],
+                 correction="Fix remaining edge case #2")
+    assert auth2["attempt"] == 2 and auth2["remaining"] == 0
+    assert rp.admission(project, "demo", "one-fix-2", "tasks/one.md") is None
+
+    # Run 4 fails -> L1 budget exhausted, must escalate to Layer 2 replan
+    fix2_dir = key / "workers" / "one-fix-2"
+    put(fix2_dir / "task.md", f"card_path: tasks/one.md\n" + rp.body(first.task_md))
+    put(fix2_dir / "run.json", json.dumps({"status": "failed", "task_key": "one-fix-2", "run_id": "run-4"}))
+    mw_common.upsert_worker_row(mw_common.workers_path(project), {
+        **row, "task_key": "one-fix-2", "task_path": str(fix2_dir / "task.md"), "status": "failed",
+    })
+    insp3 = tool(project, "inspect", task="one-fix-2")
+    with pytest.raises(ValueError, match="in-card-retry-exhausted"):
+        tool(project, "authorize_in_card_retry", issue=insp3["issue"], snapshot=insp3["snapshot"],
+             correction="Third local retry should fail")
+
+
+def test_split_rejects_horizontal_phase_slicing_and_accepts_invalidated_assumption(fixture):
+    project, key, _, _ = fixture
+    inspected = tool(project, "inspect", task="old")
+    args = {k: inspected[k] for k in ("issue", "snapshot")}
+
+    horizontal_plan = {
+        "action": "split",
+        "reason": "prep then review then runtime for same target",
+        "units": [
+            {**unit("prep", "AC-001"), "covers": ["AC-001", "AC-002"]},
+            {**unit("runtime", "AC-001", ["prep"]), "covers": ["AC-001", "AC-002"]},
+        ],
+    }
+    with pytest.raises(ValueError, match="horizontal-phase-split-disallowed"):
+        tool(project, "preview", **args, plan=horizontal_plan)
+
+    vertical_plan = {
+        "action": "split",
+        "reason": "vaulting falsified; split into bypass path and export",
+        "invalidated_assumption": "native vaulting over 150cm obstacle without glide is reachable",
+        "units": [unit("bypass", "AC-001"), unit("export", "AC-002", ["bypass"])],
+    }
+    prepared = tool(project, "preview", **args, plan=vertical_plan)
+    assert prepared["initial_batch"] == ["bypass"]
+    saved = json.loads(rp.body(key / "evidence" / "replan" / (inspected["issue"] + ".json")))
+    assert saved["plan"]["invalidated_assumption"] == vertical_plan["invalidated_assumption"]

@@ -28,9 +28,17 @@ export function requestReplan(project: string, args: Record<string, unknown>): R
 	return { ok: false, reason: "invalid replan response" };
 }
 
+export interface ReplanInCardCorrection {
+	attempt: number;
+	max_attempts: number;
+	source_task: string;
+	correction: string;
+}
+
 export interface ReplanEnvelopeLineage {
 	upstreamRuns: Array<{ card: string; run_id: string }>;
 	replanSourceRun?: string;
+	inCardCorrection?: ReplanInCardCorrection;
 }
 
 export interface ReplanAdmissionResult {
@@ -103,7 +111,7 @@ export function replanAdmissionWithEnvelope(
 	}
 	const rawEnv = result.envelope;
 	if (typeof rawEnv !== "object" || rawEnv === null) return {};
-	const env = rawEnv as { upstream_runs?: unknown; replan_source_run?: unknown };
+	const env = rawEnv as { upstream_runs?: unknown; replan_source_run?: unknown; in_card_correction?: unknown };
 	const upstreamRuns = Array.isArray(env.upstream_runs)
 		? env.upstream_runs.filter(
 				(item): item is { card: string; run_id: string } =>
@@ -117,7 +125,24 @@ export function replanAdmissionWithEnvelope(
 		typeof env.replan_source_run === "string" && env.replan_source_run.trim()
 			? env.replan_source_run.trim()
 			: undefined;
-	return { envelope: { upstreamRuns, replanSourceRun } };
+	const rawCorrection = env.in_card_correction;
+	const inCardCorrection =
+		typeof rawCorrection === "object" &&
+		rawCorrection !== null &&
+		typeof (rawCorrection as { attempt?: unknown }).attempt === "number" &&
+		typeof (rawCorrection as { source_task?: unknown }).source_task === "string" &&
+		typeof (rawCorrection as { correction?: unknown }).correction === "string"
+			? {
+					attempt: (rawCorrection as { attempt: number }).attempt,
+					max_attempts:
+						typeof (rawCorrection as { max_attempts?: unknown }).max_attempts === "number"
+							? (rawCorrection as { max_attempts: number }).max_attempts
+							: 2,
+					source_task: (rawCorrection as { source_task: string }).source_task,
+					correction: (rawCorrection as { correction: string }).correction,
+				}
+			: undefined;
+	return { envelope: { upstreamRuns, replanSourceRun, ...(inCardCorrection ? { inCardCorrection } : {}) } };
 }
 
 export function replanAdmission(
@@ -157,10 +182,11 @@ export function registerReplanTool(pi: ExtensionAPI, project: string, claim: () 
 			"Replan when remaining work must change, a retry is refused by replan-required, or the user requests replanning. Inspect the specific task and reuse issue/snapshot until source evidence changes. Routine resume and successful completion follow the existing plan. Key inventory defaults to a bounded issues page and counts. Request section/offset only as needed. Preview the proposed change, then apply the frozen plan. " +
 			"Apply split, narrow and direct-exec directly as the PM, with acceptance evidence for completed takeover work. A decision_id is optional for these actions. Escalate requires a matching dp-pm-steer decision_id. When preparing a steering decision, use preview.basis_id and omit DP task_key for an unstarted card. For a started card use facts.task. When applying escalations or decision-backed takeovers, first perform the action and pass its executed decision_receipt event_id as action_evidence. Schedule reorders existing independent work. " +
 			"For changed historical deadline evidence, use inspect_deadline_recovery with card and exact parent run, review the observed differences, then authorize_deadline_recovery with the same card, parent, snapshot and recovery_reason. Dispatch an approved ordinary successor with its card timeout. A successor that declares a fixed child budget uses a fresh PM stage allocation. " +
-			"Three tiers: L0 normal resume, worker success and existing ready cards follow the current plan without replan_tasks; L1 use plan.action=amend once after a failed/needs-clarification/lost run to correct card text (wrong paths, delivery format) while keeping headers, write face, acceptance command, covers and dependencies unchanged, with parent_worker_run bound to the failed run; the framework freezes a machine amendment record instead of requiring hand-written scope-review approvals. L2 after a second unsuccessful run in the same card family, or for any scope/dependency/authority change, use narrow/split (and a dp-pm-steer decision for escalate); amend then refuses with escalation-required.",
+			"Three tiers: L0 normal resume, worker success and existing ready cards follow the current plan without replan_tasks; L1 (in-card execution loop, when plan assumptions still hold): use operation=authorize_in_card_retry (up to 2 bounded local fix attempts per frozen card, excluding infrastructure retries) with a concise correction note to re-dispatch the SAME frozen card under a fresh task key without creating new cards, or use plan.action=amend once to fix card text typos while keeping headers, write face, acceptance command, covers and dependencies unchanged. L2 (plan revision, only when reality invalidates a plan assumption or L1 retries are exhausted): use narrow/split (and a dp-pm-steer decision for escalate), record invalidated_assumption, and split only vertically by distinct AC/FLOW deliverables (never slice one target horizontally into serial prep->review->runtime cards).",
 		parameters: Type.Object({
 			operation: Type.Union([
 				Type.Literal("inspect"),
+				Type.Literal("authorize_in_card_retry"),
 				Type.Literal("preview"),
 				Type.Literal("apply"),
 				Type.Literal("inspect_deadline_recovery"),
@@ -183,6 +209,12 @@ export function registerReplanTool(pi: ExtensionAPI, project: string, claim: () 
 			limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 50, description: "Inspect page size; default 20" })),
 			issue: Type.Optional(Type.String()),
 			snapshot: Type.Optional(Type.String()),
+			correction: Type.Optional(
+				Type.String({
+					description:
+						"Concise local defect correction note for authorize_in_card_retry (keeps frozen card scope/write_face/AC unchanged)",
+				}),
+			),
 			card: Type.Optional(Type.String({ description: "Frozen tasks/<card>.md for deadline recovery" })),
 			parent: Type.Optional(Type.String({ description: "Exact timed-out worker run ID for deadline recovery" })),
 			recovery_reason: Type.Optional(Type.String({ description: "Why the reviewed historical recovery is valid" })),
@@ -200,6 +232,12 @@ export function registerReplanTool(pi: ExtensionAPI, project: string, claim: () 
 						Type.Literal("schedule"),
 					]),
 					reason: Type.String(),
+					invalidated_assumption: Type.Optional(
+						Type.String({
+							description:
+								"Which original plan assumption was invalidated by new facts, motivating this L2 route change",
+						}),
+					),
 					retained: Type.Optional(
 						Type.Record(
 							Type.String(),
