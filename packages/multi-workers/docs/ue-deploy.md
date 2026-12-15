@@ -2,7 +2,7 @@
 
 ## 适用范围
 
-`mw ue-deploy` 用于 dual 工作区：控制区保存源码权威，游戏根保存部署镜像。PM 在控制区复核可读差异、生成计划，再经唯一部署入口 `mw ue-deploy execute` 写入镜像并验证；不得把游戏根镜像当作第二份源码权威。
+`mw ue-deploy` 用于 dual 工作区：控制区保存源码权威，游戏根保存部署镜像。PM 在控制区复核可读差异、生成计划，再经唯一部署入口 `mw ue-deploy execute` 写入镜像并验证；不得把游戏根镜像当作第二份源码权威。若需 UE 5.9 基底下的 Unreal MCP、Agent Skill 与 `E2EAcceptanceTests` 全链路开发指引，见 [dual-ue59-dev-guide.md](dual-ue59-dev-guide.md)。
 
 本指南采用 **A 方案（规约层约束）**：任务卡 `write_face` 声明控制区源码，不再直接声明游戏根部署路径；所有游戏根部署只经 execute。这不表示宿主 write-face 已硬拦游戏根写入，也不新增 `target.yml` 解析规则、不改 UE 编译命令、不自动改写其他 dual 项目配置。
 

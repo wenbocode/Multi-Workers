@@ -1,4 +1,5 @@
 > **入仓说明**（Multi-Workers 仓库，2026-09-21）：本文由 AssetImportGate 项目 PM 窗口写成，原文快照入仓供所有 dual 模式项目引用；WXWork 缓存原件会失效，以本仓为准。框架已吸收其**通用不变部分**（§9.B）：`mw ue-toolchain run`（§2.2/2.3 执行留证 + 错误签名双判 + --watch 前后哈希）、`mw ue-toolchain targets`（§2.1 目标名现查）、`mw ue-toolchain hash`（§5.5 EOL 归一化哈希）。`mw ue-toolchain` 的定义域是 **dual 模式 UE 游戏开发**（游戏仓 + 引擎源码仓 + `.uproject`，MSVC/UBT）：`targets` 与错误签名正则是 UE/MSVC 专用，`run` 的留证/判定纪律与 `hash` 是工具链无关的通用件。**项目特定部分**（§9.A：UBT 参数形态、模态窗处理、夹具分区、日志契约前缀）仍按本文逐项目替换。
+> **UE 5.9 全指引导航**：若需以 UE 5.9 为基底接入 **Unreal MCP**、**Agent Skill（UE 5.9 原生 + MW 托管 dual skills）** 与 **`E2EAcceptanceTests`** 端到端验收闭环，请参阅 [dual-ue59-dev-guide.md](dual-ue59-dev-guide.md)。
 
 # dual 模式项目 toolchain 指南（跨项目可移植）
 

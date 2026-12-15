@@ -1,11 +1,11 @@
 ---
 name: ue-dual-verify
-description: Atomic CLI workflow for dual-mode Unreal Engine development: build queue (mw ue-build), headless Automation Tests and headed Editor Python verification (mw ue-verify), deployment mirror sync (mw ue-deploy), and mw-lite AC evidence binding. Use whenever building, deploying, or testing a dual-mode UE project without Computer Use.
+description: Atomic CLI workflow for dual-mode Unreal Engine (UE 5.9 baseline) development: build queue (mw ue-build), headless Automation/E2EAcceptanceTests and headed Editor verification (mw ue-verify), deployment mirror sync (mw ue-deploy), UEVerifyBridge self-verification, Unreal MCP / AgentSkill boundaries, and mw-lite AC evidence binding. Use whenever building, deploying, or verifying a dual-mode UE project without Computer Use.
 ---
 
 # Dual 模式 UE 原子构建与验证指南
 
-本 skill 为外部 Agent（Codex / Cursor / WorkBuddy / Antigravity）与 MW Worker 提供 **dual 模式 UE 项目的原子 CLI 入口**。外部 Agent 自行使用原生 harness/subagent 编排步骤，通过以下原子工具共享物理目标互斥锁与标准留证。
+本 skill 为外部 Agent（Codex / Cursor / WorkBuddy / Antigravity）与 MW Worker 提供 **dual 模式 UE 项目的原子 CLI 入口与 UE 5.9 验证边界**。
 
 > `<MW_PY>` 解析：若当前仓库有 `packages/multi-workers/mw.py` 则用之；否则读 `~/.pi/agent/extensions/.mw-py-path`（或 `$PI_CODING_AGENT_DIR/extensions/.mw-py-path`）取得全局 `mw.py` 路径。
 
@@ -43,18 +43,18 @@ python <MW_PY> ue-build wait --project <control_root> --toolchain build_editor -
 ### 两阶段插件构建验证策略（防多任务互相 dirty）
 
 - **开发期隔离编验（不污染共享 Game 根）**：若插件源码仍在控制区、暂不部署到共享 `<Game>/Plugins/`，应使用 UE 原生 `RunUAT BuildPlugin -Plugin="<控制区>.uplugin" -Package="<控制区缓存>" -TargetPlatforms=Win64` 在临时宿主中独立验证编译；**不要**直接把控制区路径通过 `--args="-Plugin=..."` 传给 `Build.bat <ProjectEditor>`（UBT foreign-plugin 分支不做目录预扫描，会报 `RulesError`）。
-- **收口联调与 Automation / Editor 验证**：需要跑真实项目 Automation Test 或有头 Editor 验证时，先经 `mw ue-deploy` 镜像到 `<Game>/Plugins/`，再走 `mw ue-build submit --watch ...` → `mw ue-verify automation|editor`。
+- **收口联调与 Automation / Editor 验证**：需要跑真实项目 Automation / `E2EAcceptanceTests` 或有头 Editor 验证时，先经 `mw ue-deploy` 镜像到 `<Game>/Plugins/`，再走 `mw ue-build submit --watch ...` → `mw ue-verify automation|editor`。
 
 ---
 
-## 3. 无头自动化测试（`mw ue-verify automation`）
+## 3. 无头自动化测试与 `E2EAcceptanceTests`（`mw ue-verify automation`）
 
 封装 `UnrealEditor-Cmd.exe` 跑 UE 原生 `Automation RunTests`（默认 `-NullRHI`，并默认注入 `-ini:Engine:[/Script/PythonScriptPlugin.PythonScriptPluginSettings]:bRunPipInstallOnStartup=False` 避免 UE 5.9 启动期联网下载大型 wheel）：
 
 ```powershell
 python <MW_PY> ue-verify automation `
   --project <control_root> `
-  --filter "<AutomationFilter>" `
+  --filter "<AutomationOrE2EAcceptanceTestsFilter>" `
   --out <evidence_run_dir> `
   --key <key> `
   [--wait-build build_editor] `
@@ -65,6 +65,7 @@ python <MW_PY> ue-verify automation `
 
 - **严格 fail-closed**：零测试命中（`no-tests-matched`）、任一用例失败、日志出现 UE 致命错误签名、`--watch` 源码漂移、超时（自动强杀进程树）或活跃构建冲突均返回退出码 `1`。
 - **标准五件套**：`<out>/cmd.txt`、`run.log`、`exit.txt`、`errors.txt`、`verdict.json`（及 `report/index.json`）。
+- **`E2EAcceptanceTests` 现场核对**：禁止猜 `--filter`，先从项目 `Source/` 或 `Plugins/` 查精确注册名与插件依赖；若涉及视口/渲染/Slate 截图加 `--no-null-rhi` 或改走有头 `editor` / `UEVerifyBridge`。
 
 ---
 
@@ -111,3 +112,17 @@ python <MW_PY> ue-deploy execute --project <control_root> --plan <plan_id> --jso
     python <MW_PY> ue-verify automation --project <control_root> --filter <Filter> --out <run_dir> --json
   ```
 - **MW 内部派发**：若由 MW PM 派发后台验证，任务卡声明 `type: ue-verify`（仅 `dual` 模式放行，工具白名单收敛为 `read/find/grep/ls/bash`，禁止写源码）。
+
+---
+
+## 7. UE 5.9：Unreal MCP、Agent Skill 与 `UEVerifyBridge`
+
+- **Unreal MCP 按需披露与边界**：
+  - 连接前核对 Editor 日志 `Starting MCP server`（5.9 默认本机 `http://127.0.0.1:8000/mcp`）与当前 `uproject`，防止多窗口串台。
+  - 按需披露顺序：`list_toolsets {}` → `describe_toolsets {"toolset_names":[...]}` / `describe_tools {"tool_names":[...]}` → `call_tool`；引擎内技能用 `ToolsetRegistry.AgentSkillToolset` 的 `ListSkills` / `GetSkills` 按需读取（如 `/Skills/Engine/unreal-log-triage`、`/Script/UEVerifyToolset.UEVerifyUISkill`），不要把全量工具 schema 或长文档塞进常驻上下文。
+  - **双源权威 & 物理锁**：MCP 仅作用于 Game 根活体 Editor，禁止绕过控制区源码权威改插件 C++/.uplugin；MCP 修改的资产/配置须纳入项目 VCS；需跑 `mw ue-build` / `mw ue-verify` 前先保存并优雅退出活体 Editor。
+- **`UEVerifyBridge`（Slate 自省、窗口截图与语义交互）**：
+  - 消费方控制区接入（共享只读工具包 `E:/MWWS/UEVerifyBridge/ueverify.py`，无需改动游戏根或 MW）：`doctor` → `install --project .` → `probe [--bridge]`。
+  - 开发后自验：`plan "<变更描述>"`（仅作关键词提示）→ `check --key <key> --ac AC-001 --tab <Tab> --widget <Widget>`（或 `--asset <Path>`，底层走 `mw_lite.py check` + 独立 `-UserDir` 进程，禁止在用户会话直接运行 `change_driver.py`）→ `report --key <key> ...`。
+  - 可选 C++ Editor 插件 `UEVerifyBridge`（零引擎修改，兼容 `engine_writable: false`）：传 `-UEVerifyToolset` 或控制台 `UEVerify.Toolset.Enable 1` 开启 `UEVerifyToolset`（`Ping` / `DumpSlate` / `CaptureWindow` / `DriverAction` / `CaptureStatus` / `CancelCapture`）；按 `FDriverMetaData::Id` 做语义交互额外传 `-UEVerifyDriver`，严禁 OS 级模拟键鼠。
+- 深度参考见 Multi-Workers 仓库 `packages/multi-workers/docs/dual-ue59-dev-guide.md`。
