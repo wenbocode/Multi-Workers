@@ -281,3 +281,120 @@ def test_non_dual_mode_refused_and_task_type_registered(tmp_path: pathlib.Path) 
     assert "write" not in reg.tools
     assert "edit" not in reg.tools
     assert reg.conductor_dispatchable is False
+
+
+def test_spawn_and_wait_idle_vs_wall_timeout(tmp_path: pathlib.Path) -> None:
+    # 1) Silent process triggers idle timeout well before wall timeout.
+    abslog_silent = tmp_path / "silent.log"
+    res_idle = ue_verify._default_spawn_and_wait(
+        [sys.executable, "-c", "import time; time.sleep(10)"],
+        str(tmp_path),
+        timeout_sec=5.0,
+        modal_titles=None,
+        watcher_log=None,
+        idle_timeout_sec=0.35,
+        abslog_path=abslog_silent,
+        poll_interval_sec=0.05,
+    )
+    assert res_idle["timed_out"] is True
+    assert res_idle["timeout_kind"] == "idle"
+    assert res_idle["exit_code"] == -1
+    assert res_idle["seconds"] < 3.0
+
+    # 2) Process actively appending to -abslog survives past idle_timeout_sec and exits cleanly.
+    abslog_active = tmp_path / "active.log"
+    writer_code = (
+        "import pathlib, sys, time\n"
+        "p = pathlib.Path(sys.argv[1])\n"
+        "for i in range(6):\n"
+        "    with p.open('a', encoding='utf-8') as f:\n"
+        "        f.write(f'shader compile step {i}\\n')\n"
+        "        f.flush()\n"
+        "    time.sleep(0.12)\n"
+    )
+    res_keepalive = ue_verify._default_spawn_and_wait(
+        [sys.executable, "-c", writer_code, str(abslog_active)],
+        str(tmp_path),
+        timeout_sec=5.0,
+        modal_titles=None,
+        watcher_log=None,
+        idle_timeout_sec=0.35,
+        abslog_path=abslog_active,
+        poll_interval_sec=0.05,
+    )
+    assert res_keepalive["timed_out"] is False
+    assert res_keepalive["timeout_kind"] is None
+    assert res_keepalive["exit_code"] == 0
+
+    # 3) Active process exceeding wall timeout triggers wall timeout (not idle).
+    abslog_wall = tmp_path / "wall.log"
+    long_writer_code = (
+        "import pathlib, sys, time\n"
+        "p = pathlib.Path(sys.argv[1])\n"
+        "for i in range(50):\n"
+        "    with p.open('a', encoding='utf-8') as f:\n"
+        "        f.write(f'tick {i}\\n')\n"
+        "        f.flush()\n"
+        "    time.sleep(0.08)\n"
+    )
+    res_wall = ue_verify._default_spawn_and_wait(
+        [sys.executable, "-c", long_writer_code, str(abslog_wall)],
+        str(tmp_path),
+        timeout_sec=0.55,
+        modal_titles=None,
+        watcher_log=None,
+        idle_timeout_sec=0.35,
+        abslog_path=abslog_wall,
+        poll_interval_sec=0.05,
+    )
+    assert res_wall["timed_out"] is True
+    assert res_wall["timeout_kind"] == "wall"
+    assert res_wall["exit_code"] == -1
+
+
+def test_editor_defaults_and_timeout_kind_verdict(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(ue_build.ENV_UE_BUILD_DIR, str(tmp_path / "builds"))
+    monkeypatch.setenv(ue_build.ENV_UE_PHYS_DIR, str(tmp_path / "phys"))
+    control, _game, _engine, _uproject = _make_dual_project(tmp_path)
+    driver = control / "driver.py"
+    driver.write_text("print('hello')\n", encoding="utf-8")
+
+    assert ue_verify.DEFAULT_EDITOR_TIMEOUT_SEC == 900.0
+    assert ue_verify.DEFAULT_IDLE_TIMEOUT_SEC == 240.0
+
+    seen_timeouts: list[float] = []
+
+    def fake_idle_timeout(argv, cwd, timeout_sec, modal_titles, watcher_log):
+        seen_timeouts.append(timeout_sec)
+        return {"pid": 300, "exit_code": -1, "timed_out": True, "timeout_kind": "idle", "seconds": 240.1, "stdout": ""}
+
+    res_idle = ue_verify.run_editor(
+        control,
+        driver,
+        tmp_path / "out_idle",
+        exec_fn=fake_idle_timeout,
+        editor_running_fn=lambda: False,
+    )
+    assert seen_timeouts == [900.0]
+    assert res_idle["ok"] is False
+    assert res_idle["timed_out"] is True
+    assert res_idle["timeout_kind"] == "idle"
+    assert res_idle["reason"] == "timeout:idle"
+    assert res_idle["timeout_sec"] == 900.0
+    assert res_idle["idle_timeout_sec"] == 240.0
+
+    def fake_wall_timeout(argv, cwd, timeout_sec, modal_titles, watcher_log):
+        return {"pid": 301, "exit_code": -1, "timed_out": True, "timeout_kind": "wall", "seconds": 900.1, "stdout": ""}
+
+    res_wall = ue_verify.run_editor(
+        control,
+        driver,
+        tmp_path / "out_wall",
+        idle_timeout_sec=0.0,
+        exec_fn=fake_wall_timeout,
+        editor_running_fn=lambda: False,
+    )
+    assert res_wall["ok"] is False
+    assert res_wall["timeout_kind"] == "wall"
+    assert res_wall["reason"] == "timeout:wall"
+    assert res_wall["idle_timeout_sec"] is None

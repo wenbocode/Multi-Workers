@@ -60,10 +60,10 @@ python <MW_PY> ue-verify automation `
   [--wait-build build_editor] `
   [--no-null-rhi] `
   [--watch <source_file>] `
-  --timeout 600 --json
+  [--timeout 600] [--idle-timeout 240] --json
 ```
 
-- **严格 fail-closed**：零测试命中（`no-tests-matched`）、任一用例失败、日志出现 UE 致命错误签名、`--watch` 源码漂移、超时（自动强杀进程树）或活跃构建冲突均返回退出码 `1`。
+- **严格 fail-closed**：零测试命中（`no-tests-matched`）、任一用例失败、日志出现 UE 致命错误签名、`--watch` 源码漂移、超时（`timeout:idle` 日志静默卡死 / `timeout:wall` 墙钟耗尽，自动强杀进程树）或活跃构建冲突均返回退出码 `1`。
 - **标准五件套**：`<out>/cmd.txt`、`run.log`、`exit.txt`、`errors.txt`、`verdict.json`（及 `report/index.json`）。
 - **`E2EAcceptanceTests` 现场核对**：禁止猜 `--filter`，先从项目 `Source/` 或 `Plugins/` 查精确注册名与插件依赖；若涉及视口/渲染/Slate 截图加 `--no-null-rhi` 或改走有头 `editor` / `UEVerifyBridge`。
 
@@ -82,13 +82,14 @@ python <MW_PY> ue-verify editor `
   [--wait-build build_editor] `
   [--modal-title "<ExactModalTitle>"] `
   [--expect-verify "[VERIFY] TOKEN"] `
-  --timeout 300 --json
+  [--timeout 900] [--idle-timeout 240] --json
 ```
 
 - **硬规则**：
   - 禁止传入 `-ExecutePythonScript`（会置 `GIsRunningUnattendedScript=true` 绕过交互分支，命令会直接拒绝）。
   - 驱动脚本结束前应调用 `unreal.SystemLibrary.quit_editor()` 正常退出。
   - 自动自证 `Cmd: PY == 1`、识别 `0xC0000142` 加载期崩溃，并在传入 `--modal-title` 时启动按子进程 PID 归属的 Win32 `WM_CLOSE` 看门狗（落盘 `modal_watcher.log`）。
+  - **双超时模型（防冷启动误杀）**：默认墙钟总超时 `900s`（覆盖冷启动与着色器编译），默认日志活性超时 `--idle-timeout 240`（监控 `-abslog` 与 stdout 增长；日志持续推进时不杀进程，仅静默挂死才按 `timeout:idle` 强杀，`0` 关闭活性检测）。`verdict.json` 以 `timeout_kind`（`idle` / `wall`）区分卡死与总预算不足。
 
 ---
 

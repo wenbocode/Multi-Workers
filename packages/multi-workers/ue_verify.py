@@ -35,6 +35,10 @@ import ue_build
 
 DLL_INIT_FAILED_CODES = frozenset((-1073741502, 0xC0000142))
 LOCK_DEADLINE_S = 10.0
+DEFAULT_AUTOMATION_TIMEOUT_SEC = 600.0
+DEFAULT_EDITOR_TIMEOUT_SEC = 900.0
+DEFAULT_IDLE_TIMEOUT_SEC = 240.0
+IDLE_POLL_INTERVAL_SEC = 0.25
 
 _UE_ERROR_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"LogWindows:\s*Error:", re.IGNORECASE),
@@ -353,14 +357,32 @@ def _start_modal_watchdog(
     return thread
 
 
+def _stat_signature(path: pathlib.Path | None) -> tuple[int, int] | None:
+    if path is None:
+        return None
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_size, st.st_mtime_ns)
+
+
 def _default_spawn_and_wait(
     argv: list[str],
     cwd: str,
     timeout_sec: float,
     modal_titles: list[str] | None,
     watcher_log: pathlib.Path | None,
+    *,
+    idle_timeout_sec: float | None = None,
+    abslog_path: pathlib.Path | None = None,
+    poll_interval_sec: float = IDLE_POLL_INTERVAL_SEC,
 ) -> dict[str, Any]:
     t0 = time.monotonic()
+    effective_wall = max(0.05, float(timeout_sec))
+    effective_idle = float(idle_timeout_sec) if (idle_timeout_sec is not None and float(idle_timeout_sec) > 0) else None
+    poll_step = max(0.01, min(float(poll_interval_sec), 0.25))
+
     proc = subprocess.Popen(
         argv,
         cwd=cwd,
@@ -375,19 +397,89 @@ def _default_spawn_and_wait(
     if modal_titles and watcher_log is not None:
         watcher_thread = _start_modal_watchdog(proc.pid, modal_titles, watcher_log, stop_event)
 
-    timed_out = False
-    stdout_text = ""
-    try:
-        stdout_text, _ = proc.communicate(timeout=max(1.0, timeout_sec))
-        exit_code = int(proc.returncode if proc.returncode is not None else 1)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        _kill_process_tree(proc.pid)
+    activity_lock = threading.Lock()
+    last_activity = [t0]
+    stdout_chunks: list[str] = []
+
+    def _drain_stdout() -> None:
+        stream = proc.stdout
+        if stream is None:
+            return
         try:
-            stdout_text, _ = proc.communicate(timeout=10)
+            while True:
+                chunk = stream.read(4096)
+                if not chunk:
+                    break
+                stdout_chunks.append(chunk)
+                with activity_lock:
+                    last_activity[0] = time.monotonic()
         except Exception:
-            stdout_text = ""
-        exit_code = -1
+            pass
+        finally:
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+    reader_thread = threading.Thread(target=_drain_stdout, daemon=True)
+    reader_thread.start()
+
+    last_log_sig = _stat_signature(abslog_path)
+    timed_out = False
+    timeout_kind: str | None = None
+    try:
+        while True:
+            rc = proc.poll()
+            if rc is not None:
+                exit_code = int(rc)
+                break
+            now = time.monotonic()
+            sig = _stat_signature(abslog_path)
+            if sig != last_log_sig:
+                last_log_sig = sig
+                with activity_lock:
+                    if now > last_activity[0]:
+                        last_activity[0] = now
+
+            elapsed_wall = now - t0
+            if elapsed_wall >= effective_wall:
+                timed_out = True
+                timeout_kind = "wall"
+                _kill_process_tree(proc.pid)
+                if proc.poll() is None:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                exit_code = -1
+                break
+
+            if effective_idle is not None:
+                with activity_lock:
+                    idle_for = now - last_activity[0]
+                if idle_for >= effective_idle:
+                    timed_out = True
+                    timeout_kind = "idle"
+                    _kill_process_tree(proc.pid)
+                    if proc.poll() is None:
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
+                    exit_code = -1
+                    break
+                remaining = min(effective_wall - elapsed_wall, effective_idle - idle_for)
+            else:
+                remaining = effective_wall - elapsed_wall
+
+            time.sleep(max(0.01, min(poll_step, remaining)))
+
+        if timed_out:
+            try:
+                proc.wait(timeout=5.0)
+            except Exception:
+                pass
+        reader_thread.join(timeout=5.0)
     finally:
         stop_event.set()
         if watcher_thread is not None:
@@ -397,8 +489,9 @@ def _default_spawn_and_wait(
         "pid": proc.pid,
         "exit_code": exit_code,
         "timed_out": timed_out,
+        "timeout_kind": timeout_kind,
         "seconds": round(time.monotonic() - t0, 2),
-        "stdout": stdout_text or "",
+        "stdout": "".join(stdout_chunks),
     }
 
 
@@ -441,7 +534,8 @@ def run_automation(
     build_batch: str | None = None,
     build_timeout: float = 3600.0,
     null_rhi: bool = True,
-    timeout_sec: float = 600.0,
+    timeout_sec: float = DEFAULT_AUTOMATION_TIMEOUT_SEC,
+    idle_timeout_sec: float | None = DEFAULT_IDLE_TIMEOUT_SEC,
     watch: list[str] | None = None,
     extra_args: str | None = None,
     exec_fn: Callable[[list[str], str, float, list[str] | None, pathlib.Path | None], dict[str, Any]] = _default_spawn_and_wait,
@@ -561,9 +655,21 @@ def run_automation(
         )
         argv.extend(_split_extra_args(extra_args))
 
-        exec_res = exec_fn(argv, meta["control_root"], timeout_sec, None, None)
+        if exec_fn is _default_spawn_and_wait:
+            exec_res = _default_spawn_and_wait(
+                argv,
+                meta["control_root"],
+                timeout_sec,
+                None,
+                None,
+                idle_timeout_sec=idle_timeout_sec,
+                abslog_path=log_path,
+            )
+        else:
+            exec_res = exec_fn(argv, meta["control_root"], timeout_sec, None, None)
         exit_code = int(exec_res.get("exit_code", 1))
         timed_out = bool(exec_res.get("timed_out", False))
+        timeout_kind = str(exec_res.get("timeout_kind") or "wall") if timed_out else None
         log_text, abslog_created = _read_run_log(log_path, str(exec_res.get("stdout") or ""))
         errors = scan_ue_errors(log_text)
         report = parse_automation_report(report_dir)
@@ -571,7 +677,7 @@ def run_automation(
 
         reason: str | None = None
         if timed_out:
-            reason = "timeout"
+            reason = f"timeout:{timeout_kind}"
         elif exit_code in DLL_INIT_FAILED_CODES and not abslog_created:
             reason = "dll-init-failed"
         elif drifted:
@@ -597,6 +703,9 @@ def run_automation(
             "null_rhi": null_rhi,
             "exit_code": exit_code,
             "timed_out": timed_out,
+            "timeout_kind": timeout_kind,
+            "timeout_sec": float(timeout_sec),
+            "idle_timeout_sec": float(idle_timeout_sec) if (idle_timeout_sec is not None and float(idle_timeout_sec) > 0) else None,
             "seconds": float(exec_res.get("seconds", 0.0)),
             "abslog_created": abslog_created,
             "error_line_count": len(errors),
@@ -632,7 +741,8 @@ def run_editor(
     build_timeout: float = 3600.0,
     modal_titles: list[str] | None = None,
     expect_verify: list[str] | None = None,
-    timeout_sec: float = 300.0,
+    timeout_sec: float = DEFAULT_EDITOR_TIMEOUT_SEC,
+    idle_timeout_sec: float | None = DEFAULT_IDLE_TIMEOUT_SEC,
     watch: list[str] | None = None,
     extra_args: str | None = None,
     exec_fn: Callable[[list[str], str, float, list[str] | None, pathlib.Path | None], dict[str, Any]] = _default_spawn_and_wait,
@@ -748,9 +858,21 @@ def run_editor(
         ]
         argv.extend(extra_argv)
 
-        exec_res = exec_fn(argv, meta["control_root"], timeout_sec, modal_titles, watcher_log)
+        if exec_fn is _default_spawn_and_wait:
+            exec_res = _default_spawn_and_wait(
+                argv,
+                meta["control_root"],
+                timeout_sec,
+                modal_titles,
+                watcher_log,
+                idle_timeout_sec=idle_timeout_sec,
+                abslog_path=log_path,
+            )
+        else:
+            exec_res = exec_fn(argv, meta["control_root"], timeout_sec, modal_titles, watcher_log)
         exit_code = int(exec_res.get("exit_code", 1))
         timed_out = bool(exec_res.get("timed_out", False))
+        timeout_kind = str(exec_res.get("timeout_kind") or "wall") if timed_out else None
         log_text, abslog_created = _read_run_log(log_path, str(exec_res.get("stdout") or ""))
         errors = scan_ue_errors(log_text)
         drifted = _check_watch_drift(before_watch)
@@ -760,7 +882,7 @@ def run_editor(
 
         reason: str | None = None
         if timed_out:
-            reason = "timeout"
+            reason = f"timeout:{timeout_kind}"
         elif exit_code in DLL_INIT_FAILED_CODES and not abslog_created:
             reason = "dll-init-failed"
         elif drifted:
@@ -783,6 +905,9 @@ def run_editor(
             "driver": str(resolved_driver),
             "exit_code": exit_code,
             "timed_out": timed_out,
+            "timeout_kind": timeout_kind,
+            "timeout_sec": float(timeout_sec),
+            "idle_timeout_sec": float(idle_timeout_sec) if (idle_timeout_sec is not None and float(idle_timeout_sec) > 0) else None,
             "seconds": float(exec_res.get("seconds", 0.0)),
             "abslog_created": abslog_created,
             "cmd_py_count": cmd_py_count,
@@ -862,6 +987,7 @@ def cmd_ue_verify(args: Any) -> int:
                 build_timeout=float(args.build_timeout),
                 null_rhi=not bool(args.no_null_rhi),
                 timeout_sec=float(args.timeout),
+                idle_timeout_sec=float(getattr(args, "idle_timeout", DEFAULT_IDLE_TIMEOUT_SEC)),
                 watch=list(args.watch or []),
                 extra_args=args.extra_args,
             )
@@ -890,6 +1016,7 @@ def cmd_ue_verify(args: Any) -> int:
                 modal_titles=list(args.modal_title or []),
                 expect_verify=list(args.expect_verify or []),
                 timeout_sec=float(args.timeout),
+                idle_timeout_sec=float(getattr(args, "idle_timeout", DEFAULT_IDLE_TIMEOUT_SEC)),
                 watch=list(args.watch or []),
                 extra_args=args.extra_args,
             )
