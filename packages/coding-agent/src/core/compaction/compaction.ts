@@ -747,6 +747,52 @@ export interface CompactionPreparation {
 	heterogeneousCompactModel?: boolean;
 }
 
+function isOpenAICompactionEntry(entry: SessionEntry): boolean {
+	if (entry.type !== "compaction") return false;
+	const raw =
+		entry.details && typeof entry.details === "object"
+			? (entry.details as { openaiCompaction?: unknown }).openaiCompaction
+			: undefined;
+	return (
+		raw !== null &&
+		typeof raw === "object" &&
+		typeof (raw as { encryptedContent?: unknown }).encryptedContent === "string" &&
+		(raw as { encryptedContent: string }).encryptedContent.length > 0
+	);
+}
+
+/**
+ * Returns true if the active session branch contains any OpenAI `/responses/compact`
+ * opaque checkpoint entry.
+ */
+export function hasOpenAICompactionEntry(pathEntries: readonly SessionEntry[]): boolean {
+	return pathEntries.some(isOpenAICompactionEntry);
+}
+
+/**
+ * Strip OpenAI `/responses/compact` entries from a root-to-leaf session branch while
+ * relinking `parentId` pointers so the returned slice remains a valid, unbroken path
+ * for `buildSessionContext()` and `prepareCompaction()`.
+ *
+ * Earlier non-opaque textual compaction entries are preserved.
+ */
+export function stripOpenAICompactionEntries(pathEntries: readonly SessionEntry[]): SessionEntry[] {
+	const result: SessionEntry[] = [];
+	let lastKeptId: string | null = null;
+	for (const entry of pathEntries) {
+		if (isOpenAICompactionEntry(entry)) {
+			continue;
+		}
+		if (entry.parentId !== lastKeptId) {
+			result.push({ ...entry, parentId: lastKeptId });
+		} else {
+			result.push(entry);
+		}
+		lastKeptId = entry.id;
+	}
+	return result;
+}
+
 export function prepareCompaction(
 	pathEntries: SessionEntry[],
 	settings: CompactionSettings,

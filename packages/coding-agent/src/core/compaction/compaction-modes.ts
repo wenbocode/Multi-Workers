@@ -31,6 +31,8 @@ export interface CompactionContextPrefix {
 	heterogeneousCompactModel?: boolean;
 	/** Request timeout in ms forwarded to native compaction endpoints (e.g. OpenAI /responses/compact). */
 	timeoutMs?: number;
+	/** Force-skip OpenAI `/responses/compact` (e.g. during 409 compaction_context_unavailable recovery). */
+	disableOpenAIResponsesCompact?: boolean;
 	/** Optional override for OpenAI `/responses/compact` execution (primarily for testing). */
 	compactOpenAIResponsesFn?: OpenAIResponsesCompactFn;
 }
@@ -44,12 +46,28 @@ const IN_CONTEXT_CACHE_APIS = new Set<string>([
 	"bedrock-converse-stream",
 ]);
 
+const OPENAI_DIRECT_HOSTS = new Set<string>(["api.openai.com"]);
+
+/**
+ * Returns true when `baseUrl` targets the official direct OpenAI API host.
+ * Multi-upstream proxy/aggregator gateways can rotate or lose the original upstream
+ * that sealed an opaque `/responses/compact` checkpoint, causing 409 deadlocks.
+ */
+export function isOpenAIDirectBaseUrl(baseUrl: string | undefined): boolean {
+	if (!baseUrl) return false;
+	try {
+		return OPENAI_DIRECT_HOSTS.has(new URL(baseUrl).hostname.toLowerCase());
+	} catch {
+		return false;
+	}
+}
+
 export function supportsInContextCacheCompaction(model: Pick<Model<Api>, "api" | "provider">): boolean {
 	return IN_CONTEXT_CACHE_APIS.has(model.api);
 }
 
-export function supportsOpenAIResponsesCompact(model: Pick<Model<Api>, "api" | "provider">): boolean {
-	return model.api === "openai-responses";
+export function supportsOpenAIResponsesCompact(model: Pick<Model<Api>, "api" | "provider" | "baseUrl">): boolean {
+	return model.api === "openai-responses" && isOpenAIDirectBaseUrl(model.baseUrl);
 }
 
 /**
@@ -84,7 +102,7 @@ export interface PlanCompactionStrategiesOptions {
  * Priority: B2 (OpenAI /responses/compact) -> A (in-context cache reuse) -> standalone fallback.
  */
 export function planCompactionStrategies(
-	model: Pick<Model<Api>, "api" | "provider">,
+	model: Pick<Model<Api>, "api" | "provider" | "baseUrl">,
 	prefix?: CompactionContextPrefix,
 	options: PlanCompactionStrategiesOptions = {},
 ): CompactionStrategy[] {
@@ -95,7 +113,12 @@ export function planCompactionStrategies(
 		!prefix.heterogeneousCompactModel &&
 		!hasIncompleteToolBatch(prefix.messages);
 
-	if (hasValidPrefix && options.enableOpenAIResponsesCompact && supportsOpenAIResponsesCompact(model)) {
+	if (
+		hasValidPrefix &&
+		options.enableOpenAIResponsesCompact &&
+		!prefix.disableOpenAIResponsesCompact &&
+		supportsOpenAIResponsesCompact(model)
+	) {
 		strategies.push("openai_responses_compact");
 	}
 	if (hasValidPrefix && prefix.reason !== "overflow" && supportsInContextCacheCompaction(model)) {
