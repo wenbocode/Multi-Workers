@@ -160,17 +160,47 @@ def test_sync_can_upgrade_unchanged_release_copy(roots, tmp_path, monkeypatch):
         _assert_payload(project)
 
 
-def test_two_control_roots_do_not_share_ownership(roots, tmp_path):
+def test_two_control_roots_skip_foreign_owned_slots_without_blocking_other_skills(roots, tmp_path):
     control, game, _ = roots
     other_control = tmp_path / "other-control"
     other_control.mkdir()
+    verify_slot = Path(".agents", "skills", "ue-dual-verify")
+    verify_src = dual_skills.SKILLS_ROOT / "ue-dual-verify" / "SKILL.md"
+
+    # First control root owns only ue-editor-ui in game (ue-dual-verify is control-only).
+    (control / ".agenticdoc").mkdir()
+    (control / ".agenticdoc" / "dual-skills.json").write_text('{"ue-dual-verify": "control"}\n', encoding="utf-8")
     _cli(control, "target", "set", "--game", game)
-    result = _cli(other_control, "target", "set", "--game", game, expected=1)
-    assert "skill is managed by" in result.stderr
-    _cli(other_control, "target", "clear")
     _assert_payload(game)
+    assert not (game / verify_slot).exists()
+
+    # Second control root skips the foreign-owned ue-editor-ui slot in game,
+    # still installs its own control copies and the unoccupied ue-dual-verify slot in game.
+    result = _cli(other_control, "target", "set", "--game", game)
+    assert f"skipping {game / dual_skills.SLOT} (managed by {control})" in result.stdout
+    _assert_payload(other_control)
+    assert (other_control / verify_slot / "SKILL.md").read_bytes() == verify_src.read_bytes()
+    assert (game / verify_slot / "SKILL.md").read_bytes() == verify_src.read_bytes()
+    assert dual_skills._management_record(game / dual_skills.SLOT).get("owner") == str(control)
+    assert dual_skills._management_record(game / verify_slot).get("owner") == str(other_control)
+
+    # Clearing second control root removes only its own copies and preserves first control root's game copy.
+    _cli(other_control, "target", "clear")
+    assert not (other_control / dual_skills.SLOT).exists()
+    assert not (other_control / verify_slot).exists()
+    assert not (game / verify_slot).exists()
+    _assert_payload(game)
+
     _cli(control, "target", "clear")
     assert not (game / dual_skills.SLOT).exists()
+
+
+def test_same_owner_normalizes_path_format(tmp_path):
+    owner = tmp_path / "Gaze"
+    assert dual_skills._same_owner(str(owner), str(owner / "." ))
+    if os.name == "nt":
+        assert dual_skills._same_owner(str(owner).replace("\\", "/"), str(owner).lower())
+    assert not dual_skills._same_owner(str(owner), str(tmp_path / "Other"))
 
 
 def test_ue_dual_verify_skill_syncs_and_honors_per_skill_scope(roots):

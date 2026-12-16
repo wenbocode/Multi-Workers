@@ -84,6 +84,12 @@ def _management_record(target: Path) -> dict:
     return record if isinstance(record, dict) else {}
 
 
+def _same_owner(recorded: object, owner: str) -> bool:
+    if not isinstance(recorded, str) or not recorded:
+        return False
+    return os.path.normcase(os.path.normpath(recorded)) == os.path.normcase(os.path.normpath(owner))
+
+
 def _sync_slot(root: Path, slot: Path, owner: str, source: dict[str, bytes] | None) -> None:
     target = root / slot
     _safe_location(target)
@@ -98,10 +104,11 @@ def _sync_slot(root: Path, slot: Path, owner: str, source: dict[str, bytes] | No
         except ValueError:
             current = None
         if current is not None and record.get("files") == current:
-            if record.get("owner") == owner:
+            if _same_owner(record.get("owner"), owner):
                 before = current
-            elif source is not None:
-                raise ValueError(f"skill is managed by {record.get('owner')}: {target}")
+            else:
+                print(f"[mw target skills-sync] skipping {target} (managed by {record.get('owner')})")
+                return
     if exists and before is None:
         if source is not None and not (target / "SKILL.md").is_file():
             raise ValueError(f"skill slot is occupied without a SKILL.md: {target}")
