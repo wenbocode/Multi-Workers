@@ -72,7 +72,7 @@
 /mw ue-deploy execute --plan <plan-id> --toolchain <已配置命令名> --json
 ```
 
-先看文本 diff 再核准计划；哈希不是人工代码评审的替代品。计划有效期为 24 小时，已建立执行 run 的计划只能尝试一次，失败后也须重新 plan；执行时有效 roots/toolchain/vcs/CL/branch/stage/include 必须与冻结计划一致，不能在冻结后切换 VCS 模式、CL、分支、暂存策略或构建命令。pi 的 diff / plan / history 无确认弹窗（但 plan 会写控制区）；execute 必须在交互式 UI 中明确确认，取消、超时、异常或无 UI 均不得启动部署进程。窗口只是固定 argv 薄包装，Python 侧仍重新校验计划与环境；UI 确认不等于验证已通过。
+先看文本 diff 再核准计划；哈希不是人工代码评审的替代品。计划有效期为 24 小时，已建立执行 run 的计划只能尝试一次，失败后也须重新 plan；执行时有效 roots/toolchain/vcs/CL/branch/stage/include 必须与冻结计划一致，不能在冻结后切换 VCS 模式、CL、分支、暂存策略或构建命令。PM 复核 diff 并经 `plan` 冻结后，可直接通过终端 `mw ue-deploy execute` 或 pi `/mw ue-deploy execute` 自行执行部署（无论有无交互 UI，无需人工弹窗确认）；窗口只是固定 argv 薄包装，Python 侧仍严格校验冻结计划、漂移、reconcile 闸与工具链验证，且绝不主动 `p4 submit` / `git commit` / `git push`。
 
 ## execute 验证链
 

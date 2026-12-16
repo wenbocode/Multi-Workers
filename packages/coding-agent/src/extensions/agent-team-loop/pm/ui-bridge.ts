@@ -4940,7 +4940,7 @@ export async function runMwTargetCommand(
 	);
 }
 
-/** /mw ue-deploy — closed argv forwarding; only execute needs explicit consent. */
+/** /mw ue-deploy — closed argv forwarding; execute runs directly against a frozen plan. */
 export async function runMwUeDeployCommand(
 	ctx: ExtensionCommandContext,
 	projectDir: string,
@@ -4971,33 +4971,9 @@ export async function runMwUeDeployCommand(
 		if (flag === "--plan") plan = value;
 		i++;
 	}
-	if (action === "execute") {
-		if (plan === undefined) {
-			ctx.ui.notify(usage, "warning");
-			return;
-		}
-		if (!ctx.hasUI) {
-			ctx.ui.notify("mw ue-deploy execute: 需要交互 UI 明确确认；当前无 UI，未执行部署", "warning");
-			return;
-		}
-		let confirmed: unknown;
-		try {
-			confirmed = await ctx.ui.confirm(
-				"/mw ue-deploy execute",
-				`确认执行部署？\nControl root: ${projectDir}\nPlan id: ${plan}\n会部署到游戏根、执行工具链验证并按配置的 VCS 模式（p4/git/none）处理变更，绝不自动提交；需要你本人明确确认。`,
-				{ timeout: 60_000 },
-			);
-		} catch (error) {
-			ctx.ui.notify(
-				`mw ue-deploy execute: 确认对话框异常: ${error instanceof Error ? error.message : String(error)}；未执行部署`,
-				"error",
-			);
-			return;
-		}
-		if (confirmed !== true) {
-			ctx.ui.notify("mw ue-deploy execute: 未获得明确确认（取消/超时/未返回 true），未执行部署", "warning");
-			return;
-		}
+	if (action === "execute" && plan === undefined) {
+		ctx.ui.notify(usage, "warning");
+		return;
 	}
 	let result: MwCliResult;
 	try {
@@ -7084,7 +7060,7 @@ export function registerMwCommands(
 			}
 
 			ctx.ui.notify(
-				"Usage: /mw version | build|init|start|stop|status|doctor [fix] | update [--apply] | target show|set|clear|on|off | ue-deploy diff|plan|history|execute [flags] (execute requires --plan <id> + confirmation) | partition show|set|clear|on|off | ue-continue-develop-frame install | model show|set|clear|set-fallback|clear-fallback | thinking show|set <default|role> <level>|clear <default|role|all> | decide show|sign [--allow-empty] [--key <k>] | decide dp list|show <id>|export | decide monitor | decide on|off|probe | decide dp on|off <id> | rag <sub> | stats [--since <window>] [--key <k>] [--type <t>] [--model <m>] [--source worker|pm] [--json] | pm-state compact --key <k> --summary <file> [--apply <sha256>] | run-detached [--cwd <dir>] [--run-dir <dir>] [--timeout-min <n>] [--heartbeat-s <n>] -- <cmd...> | ack <task-key>|all | issue report|retry|status|update|reply|bind | issue inbox [id] (dev-only read)",
+				"Usage: /mw version | build|init|start|stop|status|doctor [fix] | update [--apply] | target show|set|clear|on|off | ue-deploy diff|plan|history|execute [flags] (execute requires --plan <id>) | partition show|set|clear|on|off | ue-continue-develop-frame install | model show|set|clear|set-fallback|clear-fallback | thinking show|set <default|role> <level>|clear <default|role|all> | decide show|sign [--allow-empty] [--key <k>] | decide dp list|show <id>|export | decide monitor | decide on|off|probe | decide dp on|off <id> | rag <sub> | stats [--since <window>] [--key <k>] [--type <t>] [--model <m>] [--source worker|pm] [--json] | pm-state compact --key <k> --summary <file> [--apply <sha256>] | run-detached [--cwd <dir>] [--run-dir <dir>] [--timeout-min <n>] [--heartbeat-s <n>] -- <cmd...> | ack <task-key>|all | issue report|retry|status|update|reply|bind | issue inbox [id] (dev-only read)",
 				"warning",
 			);
 		},

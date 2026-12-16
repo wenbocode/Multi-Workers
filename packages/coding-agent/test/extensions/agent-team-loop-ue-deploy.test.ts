@@ -74,10 +74,10 @@ describe("AC-003 / VC-012: closed argv forwarding", () => {
 	it.each(ACTIONS)("forwards %s argv and control root without shell quoting", async (action) => {
 		const args = action === "execute" ? [action, "--plan", "plan-123", "--json"] : [action, "--json"];
 		const { calls, runner } = recordingRunner();
-		const { ctx, confirmations, notifications } = fakeCtx({ confirm: true });
+		const { ctx, confirmations, notifications } = fakeCtx({ confirmThrow: new Error("must not confirm") });
 		await runMwUeDeployCommand(ctx, CONTROL_DIR, args.join(" "), runner);
 		expect(calls).toEqual([{ projectDir: CONTROL_DIR, args }]);
-		expect(confirmations).toHaveLength(action === "execute" ? 1 : 0);
+		expect(confirmations).toHaveLength(0);
 		expect(notifications).toEqual([{ message: "CLI stdout\nCLI warning", type: "info" }]);
 	});
 
@@ -151,82 +151,27 @@ describe("AC-003 / VC-012: closed argv forwarding", () => {
 	});
 });
 
-describe("AC-003 / VC-013: execute confirmation gate", () => {
-	it("waits for explicit true before runner and describes the exact deployment", async () => {
-		const { ctx, confirm, notifications } = fakeCtx();
-		let answer: ((value: unknown) => void) | undefined;
-		confirm.mockImplementation(
-			() =>
-				new Promise<unknown>((resolve) => {
-					answer = resolve;
-				}),
-		);
+describe("AC-003 / VC-013: autonomous PM execute without UI confirmation", () => {
+	it("runs execute directly against a frozen plan without opening a confirm dialog", async () => {
+		const { ctx, confirm, notifications } = fakeCtx({ confirmThrow: new Error("must not confirm") });
 		const { calls, runner } = recordingRunner();
-		const pending = runMwUeDeployCommand(ctx, CONTROL_DIR, 'execute --plan "plan id"', runner);
-		expect(calls).toEqual([]);
-		expect(confirm).toHaveBeenCalledWith(
-			"/mw ue-deploy execute",
-			expect.stringContaining(`Control root: ${CONTROL_DIR}\nPlan id: plan id`),
-			{ timeout: 60_000 },
-		);
-		expect(confirm.mock.calls[0]?.[1]).toContain(
-			"会部署到游戏根、执行工具链验证并按配置的 VCS 模式（p4/git/none）处理变更，绝不自动提交",
-		);
-		if (!answer) throw new Error("Confirmation was not awaited");
-		answer(true);
-		await pending;
+		await runMwUeDeployCommand(ctx, CONTROL_DIR, 'execute --plan "plan id"', runner);
+		expect(confirm).not.toHaveBeenCalled();
 		expect(calls).toEqual([{ projectDir: CONTROL_DIR, args: ["execute", "--plan", "plan id"] }]);
 		expect(notifications.at(-1)?.type).toBe("info");
 	});
 
-	it.each([false, undefined, null, "true", 1])("cancel/non-true (%s) never invokes runner", async (confirm) => {
+	it("runs execute directly when hasUI is false (headless/non-UI PM window)", async () => {
 		const { calls, runner } = recordingRunner();
-		const { ctx, notifications } = fakeCtx({ confirm });
-		await runMwUeDeployCommand(ctx, CONTROL_DIR, "execute --plan p", runner);
-		expect(calls).toEqual([]);
-		expect(notifications.at(-1)).toEqual({
-			message: expect.stringContaining("取消/超时/未返回 true"),
-			type: "warning",
+		const { ctx, confirmations, notifications } = fakeCtx({
+			hasUI: false,
+			confirmThrow: new Error("must not confirm"),
 		});
-	});
-
-	it("dialog exception preserves the reason and invokes no runner", async () => {
-		const { calls, runner } = recordingRunner();
-		const { ctx, notifications } = fakeCtx({ confirmThrow: new Error("dialog boom") });
-		await runMwUeDeployCommand(ctx, CONTROL_DIR, "execute --plan p", runner);
-		expect(calls).toEqual([]);
-		expect(notifications.at(-1)).toEqual({ message: expect.stringContaining("dialog boom"), type: "error" });
-	});
-
-	it("uses the host dialog timeout and refuses its timeout/cancel result", async () => {
-		vi.useFakeTimers();
-		const { calls, runner } = recordingRunner();
-		const { ctx, confirm, notifications } = fakeCtx();
-		confirm.mockImplementation(
-			(_title, _message, opts) =>
-				new Promise<unknown>((resolve) => {
-					if (!opts?.timeout) throw new Error("Confirmation timeout is required");
-					setTimeout(() => resolve(false), opts.timeout);
-				}),
-		);
-		const pending = runMwUeDeployCommand(ctx, CONTROL_DIR, "execute --plan p", runner);
-		await vi.advanceTimersByTimeAsync(59_999);
-		expect(calls).toEqual([]);
-		expect(notifications).toEqual([]);
-		await vi.advanceTimersByTimeAsync(1);
-		await pending;
-		expect(calls).toEqual([]);
-		expect(notifications.at(-1)?.message).toContain("超时");
-		process.stdout.write("[VERIFY] VC-013: explicit_true=pass cancel_exception_timeout_spawn=0\n");
-	});
-
-	it("no UI refuses before even requesting confirmation", async () => {
-		const { calls, runner } = recordingRunner();
-		const { ctx, confirmations, notifications } = fakeCtx({ hasUI: false, confirm: true });
-		await runMwUeDeployCommand(ctx, CONTROL_DIR, "execute --plan p", runner);
-		expect(calls).toEqual([]);
+		await runMwUeDeployCommand(ctx, CONTROL_DIR, "execute --plan p --cl-desc deploy", runner);
 		expect(confirmations).toEqual([]);
-		expect(notifications.at(-1)?.message).toContain("当前无 UI");
+		expect(calls).toEqual([{ projectDir: CONTROL_DIR, args: ["execute", "--plan", "p", "--cl-desc", "deploy"] }]);
+		expect(notifications.at(-1)?.type).toBe("info");
+		process.stdout.write("[VERIFY] VC-013: autonomous_execute=pass headless_no_ui=pass confirm_calls=0\n");
 	});
 });
 
@@ -324,7 +269,7 @@ describe("ueDeployMw and actual /mw registration (mock process boundary)", () =>
 		if (!handler) throw new Error("/mw not registered");
 		for (const action of ACTIONS) {
 			vi.mocked(childProcess.spawnSync).mockClear();
-			const { ctx, confirmations } = fakeCtx({ confirm: true });
+			const { ctx, confirmations } = fakeCtx({ confirmThrow: new Error("must not confirm") });
 			const tail = action === "execute" ? 'execute  --plan "plan id"  --json' : `${action} --json`;
 			await handler(`ue-deploy ${tail}`, ctx);
 			const args = action === "execute" ? [action, "--plan", "plan id", "--json"] : [action, "--json"];
@@ -333,17 +278,24 @@ describe("ueDeployMw and actual /mw registration (mock process boundary)", () =>
 				[MW_PY, "ue-deploy", ...args, `--project=${CONTROL_DIR}`],
 				expect.objectContaining({ encoding: "utf8" }),
 			);
-			expect(confirmations).toHaveLength(action === "execute" ? 1 : 0);
+			expect(confirmations).toHaveLength(0);
 		}
 		vi.mocked(childProcess.spawnSync).mockClear();
-		const cancelled = fakeCtx({ confirm: false });
-		await handler("ue-deploy execute --plan p", cancelled.ctx);
-		expect(childProcess.spawnSync).not.toHaveBeenCalled();
+		const headless = fakeCtx({ hasUI: false, confirmThrow: new Error("must not confirm") });
+		await handler("ue-deploy execute --plan p", headless.ctx);
+		expect(childProcess.spawnSync).toHaveBeenCalledExactlyOnceWith(
+			PYTHON_EXE,
+			[MW_PY, "ue-deploy", "execute", "--plan", "p", `--project=${CONTROL_DIR}`],
+			expect.objectContaining({ encoding: "utf8" }),
+		);
 		const { ctx, notifications } = fakeCtx();
 		await handler("help", ctx);
-		expect(notifications.at(-1)?.message).toContain("ue-deploy diff|plan|history|execute");
+		expect(notifications.at(-1)?.message).toContain(
+			"ue-deploy diff|plan|history|execute [flags] (execute requires --plan <id>)",
+		);
+		expect(notifications.at(-1)?.message).not.toContain("+ confirmation");
 		expect(MW_COMMAND_DESCRIPTION).toContain("ue-deploy");
-		process.stdout.write("[VERIFY] /mw ue-deploy registered: four_actions=pass cancellation_spawn=0\n");
+		process.stdout.write("[VERIFY] /mw ue-deploy registered: four_actions=pass headless_execute=pass\n");
 	});
 
 	it("/mw target vcs queries or updates VCS in current project without re-entering paths", async () => {
