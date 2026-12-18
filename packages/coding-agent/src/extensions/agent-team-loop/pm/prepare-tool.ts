@@ -2,13 +2,15 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "../../../core/extensions/types.ts";
+import { enabledPointRows } from "../shared/decide-policy.ts";
 import { PROVIDER_ID_TO_PREFIX } from "../shared/dispatch-models.ts";
 import { prepareDecisionMw } from "../shared/mw-runner.ts";
 import { readTaskHeaderScalar } from "../shared/task-frontmatter.ts";
+import { readDecidePolicy } from "./triage-client.ts";
 
 export const PREPARE_PROFILE = "bounded-v1";
 const PREPARE_TOOL = "prepare_dp";
-const ABSORB_TOOL = "absorb_dp_preparation";
+export const ABSORB_TOOL = "absorb_dp_preparation";
 
 export function restrictedPrepareEnvelope(taskPath: string): string | undefined {
 	try {
@@ -85,7 +87,11 @@ export function registerRestrictedPrepareWorker(
 	});
 }
 
-export function registerAbsorbDecisionPreparation(pi: ExtensionAPI, projectDir: string): void {
+export function registerAbsorbDecisionPreparation(
+	pi: ExtensionAPI,
+	projectDir: string,
+	options?: { pmLiveSwitch?: boolean },
+): void {
 	pi.registerTool({
 		name: ABSORB_TOOL,
 		label: "Absorb decision materials",
@@ -106,5 +112,13 @@ export function registerAbsorbDecisionPreparation(pi: ExtensionAPI, projectDir: 
 				? { content: [{ type: "text", text: "Absorption was cancelled." }], details: undefined }
 				: prepareResult(projectDir, { ...params, action: "absorb" }),
 	});
-	pi.on("before_agent_start", () => pi.setActiveTools([...new Set([...pi.getActiveTools(), ABSORB_TOOL])]));
+	pi.on("before_agent_start", () => {
+		const active = pi.getActiveTools();
+		if (options?.pmLiveSwitch && (!readDecidePolicy(projectDir).enabled || enabledPointRows(projectDir).size === 0)) {
+			const filtered = active.filter((name) => name !== ABSORB_TOOL);
+			if (filtered.length !== active.length) pi.setActiveTools(filtered);
+			return;
+		}
+		if (!active.includes(ABSORB_TOOL)) pi.setActiveTools([...active, ABSORB_TOOL]);
+	});
 }

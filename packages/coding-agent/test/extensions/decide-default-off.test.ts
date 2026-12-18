@@ -18,9 +18,18 @@ import {
 	ASK_DECISION_TOOL,
 	askDecisionGuidelines,
 	DECISION_MATERIAL_PROMPTS,
+	DECISION_RECEIPT_TOOL,
 	enabledDecisionPoints,
 	registerAskDecisionTool,
 } from "../../src/extensions/agent-team-loop/pm/decision-tool.ts";
+import {
+	registerSubmitDecisionHandoffTool,
+	SUBMIT_DECISION_HANDOFF_TOOL,
+} from "../../src/extensions/agent-team-loop/pm/host-submit.ts";
+import {
+	ABSORB_TOOL,
+	registerAbsorbDecisionPreparation,
+} from "../../src/extensions/agent-team-loop/pm/prepare-tool.ts";
 import {
 	enabledPointRows,
 	readDecideConfigFacts,
@@ -66,10 +75,19 @@ class CapturingApi {
 		this.tools.set(tool.name, tool);
 	}
 
-	beforeAgentStart?: (event: BeforeAgentStartEvent) => BeforeAgentStartEventResult | undefined;
+	beforeAgentStartHandlers: Array<(event: BeforeAgentStartEvent) => BeforeAgentStartEventResult | undefined> = [];
 
-	on(event: string, handler: CapturingApi["beforeAgentStart"]): void {
-		if (event === "before_agent_start") this.beforeAgentStart = handler;
+	on(event: string, handler: (event: BeforeAgentStartEvent) => BeforeAgentStartEventResult | undefined): void {
+		if (event === "before_agent_start") this.beforeAgentStartHandlers.push(handler);
+	}
+
+	fireBeforeAgentStart(event: BeforeAgentStartEvent): string | undefined {
+		let prompt: string | undefined;
+		for (const handler of this.beforeAgentStartHandlers) {
+			const result = handler({ ...event, systemPrompt: prompt ?? event.systemPrompt });
+			if (result?.systemPrompt !== undefined) prompt = result.systemPrompt;
+		}
+		return prompt;
 	}
 
 	getActiveTools(): string[] {
@@ -215,28 +233,51 @@ describe("ask_decision prompt lines follow the switches", () => {
 		expect(line(steer, "Use replan_tasks apply directly")).toContain("Ask dp-pm-steer");
 	});
 
-	it("refreshes the production PM prompt on each run in the existing window", () => {
+	it("hides decision tools and guidelines in production PM while off, and restores them when enabled", () => {
 		const projectDir = project();
 		const capture = new CapturingApi();
-		registerAskDecisionTool(capture as unknown as ExtensionAPI, { initiatorRole: "pm", projectDir });
+		const pi = capture as unknown as ExtensionAPI;
+		registerSubmitDecisionHandoffTool(pi, { projectDir, pmLiveSwitch: true });
+		registerAskDecisionTool(pi, { initiatorRole: "pm", projectDir });
+		registerAbsorbDecisionPreparation(pi, projectDir, { pmLiveSwitch: true });
+		capture.active = [
+			"read",
+			"bash",
+			ASK_DECISION_TOOL,
+			DECISION_RECEIPT_TOOL,
+			SUBMIT_DECISION_HANDOFF_TOOL,
+			ABSORB_TOOL,
+		];
 		const start = () =>
-			capture.beforeAgentStart?.({
+			capture.fireBeforeAgentStart({
 				type: "before_agent_start",
 				prompt: "fixture",
 				systemPrompt: "Existing prompt",
 				systemPromptOptions: { cwd: projectDir },
-			})?.systemPrompt;
+			});
 		expect(capture.tools.get(ASK_DECISION_TOOL)?.promptGuidelines).toBeUndefined();
-		expect(start()).toContain("No decision entry is enabled");
+		expect(start()).toBeUndefined();
+		expect(capture.active).toEqual(["read", "bash"]);
 
 		writeConfig(projectDir, {
 			"decide.json": ON,
 			"decide-points.json": { points: { "dp-sign-key": { enabled: true } } },
 		});
-		expect(start()).toContain(DECISION_MATERIAL_PROMPTS["dp-sign-key"]);
-		expect(start()).not.toContain("No decision entry is enabled");
+		const enabledPrompt = start();
+		expect(enabledPrompt).toContain(DECISION_MATERIAL_PROMPTS["dp-sign-key"]);
+		expect(enabledPrompt).not.toContain("No decision entry is enabled");
+		expect(capture.active).toEqual([
+			"read",
+			"bash",
+			SUBMIT_DECISION_HANDOFF_TOOL,
+			ASK_DECISION_TOOL,
+			DECISION_RECEIPT_TOOL,
+			ABSORB_TOOL,
+		]);
+
 		writeConfig(projectDir, { "decide.json": { enabled: false } });
-		expect(start()).not.toContain(DECISION_MATERIAL_PROMPTS["dp-sign-key"]);
+		expect(start()).toBeUndefined();
+		expect(capture.active).toEqual(["read", "bash"]);
 
 		const named = guidelinesOf({
 			initiatorRole: "pm",

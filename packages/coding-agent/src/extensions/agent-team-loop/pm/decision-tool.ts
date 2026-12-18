@@ -4122,12 +4122,20 @@ export function registerAskDecisionTool(pi: ExtensionAPI, options: AskDecisionTo
 	// Append after the worker recomputes its active set, without changing its allowlist.
 	pi.on("before_agent_start", (event) => {
 		const active = pi.getActiveTools();
-		const missing = [ASK_DECISION_TOOL, DECISION_RECEIPT_TOOL].filter((name) => !active.includes(name));
-		if (missing.length > 0) pi.setActiveTools([...active, ...missing]);
 		if (livePrompt) {
-			const guidelines = askDecisionGuidelines(enabledDecisionPoints(projectDir)).map((line) => `- ${line}`);
+			const enabled = enabledDecisionPoints(projectDir);
+			if (enabled.size === 0) {
+				const filtered = active.filter((name) => name !== ASK_DECISION_TOOL && name !== DECISION_RECEIPT_TOOL);
+				if (filtered.length !== active.length) pi.setActiveTools(filtered);
+				return undefined;
+			}
+			const missing = [ASK_DECISION_TOOL, DECISION_RECEIPT_TOOL].filter((name) => !active.includes(name));
+			if (missing.length > 0) pi.setActiveTools([...active, ...missing]);
+			const guidelines = askDecisionGuidelines(enabled).map((line) => `- ${line}`);
 			return { systemPrompt: `${event.systemPrompt}\n\nDecision tool guidelines\n${guidelines.join("\n")}` };
 		}
+		const missing = [ASK_DECISION_TOOL, DECISION_RECEIPT_TOOL].filter((name) => !active.includes(name));
+		if (missing.length > 0) pi.setActiveTools([...active, ...missing]);
 	});
 
 	// consumed is automatic; executed/settled record only subsequent real actions.

@@ -149,6 +149,7 @@ async function compose(pi: ExtensionAPI): Promise<AgentTeamLoopComposition> {
 			projectDir,
 			hostRuntime: host,
 			runtimeHost: host.adapterHooks(),
+			pmLiveSwitch: true,
 		});
 		pmActivate(pi, projectDir, host, submitHandle);
 		registerGoalCommand(pi, projectDir);
@@ -164,7 +165,7 @@ async function compose(pi: ExtensionAPI): Promise<AgentTeamLoopComposition> {
 			submitHandle,
 			stageSource: () => host.stageIdentity(),
 		});
-		registerAbsorbDecisionPreparation(pi, projectDir);
+		registerAbsorbDecisionPreparation(pi, projectDir, { pmLiveSwitch: true });
 	}
 	return { submitHandle, host };
 }

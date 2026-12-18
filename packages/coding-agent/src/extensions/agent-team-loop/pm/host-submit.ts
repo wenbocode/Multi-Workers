@@ -25,6 +25,7 @@ import type { ExtensionAPI } from "../../../core/extensions/types.ts";
 import {
 	type DecisionPreparation,
 	decisionActorAllowed,
+	enabledPointRows,
 	type PreparedBasis,
 	preparationProblems,
 	selectedDecisionBasis,
@@ -54,7 +55,7 @@ import {
 	type RuntimeHostToolRuntimeSource,
 	type RuntimeOfferExpected,
 } from "./runtime-host-adapter.ts";
-import { canonicalStateJson } from "./triage-client.ts";
+import { canonicalStateJson, readDecidePolicy } from "./triage-client.ts";
 
 // ── Tool surface ───────────────────────────────────────────────────────────
 
@@ -224,6 +225,8 @@ export interface SubmitDecisionToolConfig {
 	clock?: () => number;
 	/** Isolated test agenticdoc root; production derives from projectDir. */
 	agenticdocRootOverride?: string;
+	/** Hide submit_decision_handoff from PM active tools while no decision point is enabled. */
+	pmLiveSwitch?: boolean;
 }
 
 export interface SubmitDecisionHandoffDetails {
@@ -954,6 +957,11 @@ export function registerSubmitDecisionHandoffTool(
 
 	pi.on("before_agent_start", () => {
 		const active = pi.getActiveTools();
+		if (config.pmLiveSwitch && (!readDecidePolicy(projectDir).enabled || enabledPointRows(projectDir).size === 0)) {
+			const filtered = active.filter((name) => name !== SUBMIT_DECISION_HANDOFF_TOOL);
+			if (filtered.length !== active.length) pi.setActiveTools(filtered);
+			return;
+		}
 		if (!active.includes(SUBMIT_DECISION_HANDOFF_TOOL)) pi.setActiveTools([...active, SUBMIT_DECISION_HANDOFF_TOOL]);
 	});
 
