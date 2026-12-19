@@ -17,9 +17,9 @@ strict: false
 
 models:
   # PM 主窗口：下一次窗口启动时套用
-  main: toa/hy4-flash
+  main: toa/hy4
   # coding / phase-writer / repair / roadmap-writer / 无类型任务
-  coding: toa/hy4-flash
+  coding: timi/deepseek-v4.1-flash
   # research / rag-research
   research: toa/hy4-flash
   # review / verifier / reviewer
@@ -27,7 +27,7 @@ models:
   # 图片/截图任务必须使用支持 image 输入的模型
   vision: toa/hy4
   # 未配置时沿用 coding；这里显式设定，便于模板统一审阅
-  decide_prepare: toa/hy4-flash
+  decide_prepare: toa/hy4
 
 thinking:
   default: high
