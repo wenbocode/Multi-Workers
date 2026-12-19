@@ -527,7 +527,10 @@ export interface MainOptions {
 
 export async function main(args: string[], options?: MainOptions) {
 	resetTimings();
-	const extensionFactories = [...builtInExtensions, ...(options?.extensionFactories ?? [])];
+	const noBuiltinExtensions = args.includes("--no-builtin-extensions");
+	const extensionFactories = noBuiltinExtensions
+		? [...(options?.extensionFactories ?? [])]
+		: [...builtInExtensions, ...(options?.extensionFactories ?? [])];
 	const offlineMode = args.includes("--offline") || isTruthyEnvFlag(process.env.PI_OFFLINE);
 	if (offlineMode) {
 		process.env.PI_OFFLINE = "1";
