@@ -39,8 +39,10 @@ pi DeepSeek 是官方直连，默认配置的 `providers.deepseek.proxy_autostar
 
 ## 模型行为
 
+- `packages/ai` 已内置官方 `deepseek-flash`（直连 `https://api.deepseek.com`），不依赖 `.mw/deepseek.json` 也可在原生 `pi` 中直接使用；需要自定义 `baseUrl`、限定模型列表或开启服务端搜索时，再通过 `.mw/deepseek.json` / `~/.mw/deepseek.json` 配置。
 - Flash 支持 text/image；Pro 为 text-only，按 [官方模型表](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/) 配置。
 - 复用 pi 原生 OpenAI chat-completions 适配，支持流、工具和缓存统计。使用 [DeepSeek 思考模式](https://api-docs.deepseek.com/zh-cn/guides/thinking_mode/) 时，工具后续请求会回传 `reasoning_content`。
+- 服务端搜索与阅读链接：在 `.mw/deepseek.json` 或 `~/.mw/deepseek.json` 中可选设置 `"webSearch": true`（启用 `deepseek_web_search`）与 `"readUrl": true`（启用 `deepseek_read_url`），仅对 `deepseek-flash` 生效，默认关闭。开启后请求 `tools` 会附带对应服务端工具，流式返回中的 `annotations` 引用链接会自动附加在回复末尾的 `Sources:` 段落。原生 `models.json` 也可通过 `compat.deepseekServerTools` 配置。
 - thinking 档位：minimal/low→low，medium/high/xhigh→high，max→max。off 经原生适配器关闭思考。
 - 上下文/输出预算及 cost 基于 pi 内置模板；cost 是既有估算，不代表最新峰谷人民币账单。实际费用以 DeepSeek 控制台为准。
 - 缺 key 时会明确报认证不可用；配置损坏或未知模型时明确拒绝，不静默切换 provider。`.mw/deepseek.json` 不支持 key 字段。

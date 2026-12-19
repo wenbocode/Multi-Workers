@@ -107,6 +107,9 @@ const OpenAICompletionsCompatSchema = Type.Object({
 		Type.Union([Type.Literal("openai"), Type.Literal("openai-nosession"), Type.Literal("openrouter")]),
 	),
 	supportsLongCacheRetention: Type.Optional(Type.Boolean()),
+	deepseekServerTools: Type.Optional(
+		Type.Array(Type.Union([Type.Literal("deepseek_web_search"), Type.Literal("deepseek_read_url")])),
+	),
 });
 
 const OpenAIResponsesCompatSchema = Type.Object({

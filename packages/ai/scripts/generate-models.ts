@@ -2799,6 +2799,32 @@ async function generateModels() {
 	};
 	const deepseekV4Models: Model<"openai-completions">[] = [
 		{
+			id: "deepseek-flash",
+			name: "DeepSeek Flash",
+			api: "openai-completions",
+			baseUrl: "https://api.deepseek.com",
+			provider: "deepseek",
+			reasoning: true,
+			input: ["text", "image"],
+			cost: {
+				input: 0.3,
+				output: 1.2,
+				cacheRead: 0.006,
+				cacheWrite: 0,
+			},
+			contextWindow: 1000000,
+			maxTokens: 384000,
+			compat: deepseekCompat,
+			thinkingLevelMap: {
+				minimal: "low",
+				low: "low",
+				medium: "high",
+				high: "high",
+				xhigh: "high",
+				max: "max",
+			},
+		},
+		{
 			id: "deepseek-v4-flash",
 			name: "DeepSeek V4 Flash",
 			api: "openai-completions",

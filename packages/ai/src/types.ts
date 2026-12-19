@@ -599,6 +599,8 @@ export interface OpenAICompletionsCompat {
 	sessionAffinityFormat?: SessionAffinityFormat;
 	/** Whether the provider supports long prompt cache retention (`prompt_cache_retention: "24h"` or Anthropic-style `cache_control.ttl: "1h"`, depending on format). Default: true. */
 	supportsLongCacheRetention?: boolean;
+	/** DeepSeek server-side built-in tools to append to Chat Completions `tools` (e.g., `["deepseek_web_search", "deepseek_read_url"]`). Only valid on models supporting them (such as `deepseek-flash`). */
+	deepseekServerTools?: ("deepseek_web_search" | "deepseek_read_url")[];
 }
 
 /** Compatibility settings for OpenAI Responses APIs. */

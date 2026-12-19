@@ -154,10 +154,11 @@ interface OpenAICompatCacheControl {
 
 type ResolvedOpenAICompletionsCompat = Omit<
 	Required<OpenAICompletionsCompat>,
-	"cacheControlFormat" | "deferredToolsMode"
+	"cacheControlFormat" | "deferredToolsMode" | "deepseekServerTools"
 > & {
 	cacheControlFormat?: OpenAICompletionsCompat["cacheControlFormat"];
 	deferredToolsMode?: OpenAICompletionsCompat["deferredToolsMode"];
+	deepseekServerTools?: OpenAICompletionsCompat["deepseekServerTools"];
 };
 
 type ResolvedChatTemplateKwargValue = string | number | boolean | null;
@@ -270,6 +271,7 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 			let textBlock: TextContent | null = null;
 			let thinkingBlock: ThinkingContent | null = null;
 			let hasFinishReason = false;
+			const collectedCitations = new Map<string, string | undefined>();
 			const toolCallBlocksByIndex = new Map<number, StreamingToolCallBlock>();
 			const toolCallBlocksById = new Map<string, StreamingToolCallBlock>();
 			const pendingReasoningDetailsByToolCallId = new Map<string, string>();
@@ -516,6 +518,9 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 
 					if (choice?.delta?.tool_calls) {
 						for (const toolCall of choice.delta.tool_calls as StreamingToolCallDelta[]) {
+							if (toolCall.type === "deepseek_web_search" || toolCall.type === "deepseek_read_url") {
+								continue;
+							}
 							const block = ensureToolCallBlock(toolCall);
 							if (!block.id && toolCall.id) {
 								block.id = toolCall.id;
@@ -558,6 +563,57 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 							}
 						}
 					}
+
+					const rawAnnotations =
+						(choice.delta as { annotations?: unknown }).annotations ??
+						(choice as { message?: { annotations?: unknown } }).message?.annotations;
+					if (Array.isArray(rawAnnotations)) {
+						for (const annotation of rawAnnotations) {
+							if (!annotation || typeof annotation !== "object") continue;
+							const record = annotation as Record<string, unknown>;
+							const urlCitation =
+								record.url_citation && typeof record.url_citation === "object"
+									? (record.url_citation as Record<string, unknown>)
+									: undefined;
+							const url =
+								typeof record.url === "string"
+									? record.url
+									: typeof urlCitation?.url === "string"
+										? urlCitation.url
+										: undefined;
+							if (!url) continue;
+							const title =
+								typeof record.title === "string"
+									? record.title
+									: typeof urlCitation?.title === "string"
+										? urlCitation.title
+										: undefined;
+							if (!collectedCitations.has(url) || (!collectedCitations.get(url) && title)) {
+								collectedCitations.set(url, title?.trim() || undefined);
+							}
+						}
+					}
+				}
+			}
+
+			if (collectedCitations.size > 0) {
+				const existingText = blocks.find(isTextContentBlock)?.text ?? "";
+				const unseenCitations = Array.from(collectedCitations.entries()).filter(
+					([url]) => !existingText.includes(url),
+				);
+				if (unseenCitations.length > 0) {
+					const citationLines = unseenCitations.map(([url, title]) =>
+						title ? `- [${title}](${url})` : `- ${url}`,
+					);
+					const suffix = `${existingText.length > 0 ? "\n\n" : ""}Sources:\n${citationLines.join("\n")}`;
+					const block = ensureTextBlock();
+					block.text += suffix;
+					stream.push({
+						type: "text_delta",
+						contentIndex: getContentIndex(block),
+						delta: suffix,
+						partial: output,
+					});
 				}
 			}
 
@@ -730,6 +786,22 @@ function buildParams(
 	} else if (hasToolHistory(context.messages)) {
 		// Anthropic (via LiteLLM/proxy) requires tools param when conversation has tool_calls/tool_results
 		params.tools = [];
+	}
+
+	if (compat.deepseekServerTools && compat.deepseekServerTools.length > 0) {
+		const existing = (params.tools ?? []) as unknown[];
+		const existingServerTypes = new Set(
+			existing
+				.map((tool) => (tool && typeof tool === "object" ? (tool as { type?: unknown }).type : undefined))
+				.filter((type): type is string => typeof type === "string"),
+		);
+		for (const serverTool of compat.deepseekServerTools) {
+			if (!existingServerTypes.has(serverTool)) {
+				existing.push({ type: serverTool });
+				existingServerTypes.add(serverTool);
+			}
+		}
+		params.tools = existing as OpenAI.Chat.Completions.ChatCompletionTool[];
 	}
 
 	if (cacheControl) {
@@ -1505,6 +1577,7 @@ function detectCompat(model: Model<"openai-completions">): ResolvedOpenAIComplet
 			isNvidia ||
 			isAntLing
 		),
+		deepseekServerTools: undefined,
 	};
 }
 
@@ -1543,5 +1616,6 @@ function getCompat(model: Model<"openai-completions">): ResolvedOpenAICompletion
 		deferredToolsMode: model.compat.deferredToolsMode ?? detected.deferredToolsMode,
 		sessionAffinityFormat: model.compat.sessionAffinityFormat ?? detected.sessionAffinityFormat,
 		supportsLongCacheRetention: model.compat.supportsLongCacheRetention ?? detected.supportsLongCacheRetention,
+		deepseekServerTools: model.compat.deepseekServerTools ?? detected.deepseekServerTools,
 	};
 }

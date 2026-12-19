@@ -37,12 +37,14 @@ export function configureDeepSeek(pi: ExtensionAPI, project?: string): boolean {
 		typeof config.baseUrl !== "string" ||
 		!Array.isArray(config.models) ||
 		!config.models.length ||
-		Object.keys(config).some((key) => !["version", "baseUrl", "models"].includes(key)) ||
+		(config.webSearch !== undefined && typeof config.webSearch !== "boolean") ||
+		(config.readUrl !== undefined && typeof config.readUrl !== "boolean") ||
+		Object.keys(config).some((key) => !["version", "baseUrl", "models", "webSearch", "readUrl"].includes(key)) ||
 		config.models.some((id: unknown) => id !== "deepseek-flash" && id !== "deepseek-v4-pro") ||
 		new Set(config.models).size !== config.models.length
 	)
 		throw new Error(
-			`Invalid ${file}: expected version=1, baseUrl and models [deepseek-flash, deepseek-v4-pro]; store keys via DEEPSEEK_API_KEY or pi /login`,
+			`Invalid ${file}: expected version=1, baseUrl, models [deepseek-flash, deepseek-v4-pro], and optional boolean webSearch/readUrl; store keys via DEEPSEEK_API_KEY or pi /login`,
 		);
 	let url: URL;
 	try {
@@ -53,9 +55,18 @@ export function configureDeepSeek(pi: ExtensionAPI, project?: string): boolean {
 	if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) {
 		throw new Error(`DeepSeek baseUrl in ${file} must be HTTPS without credentials, query or fragment`);
 	}
-	const models = [...deepseekProvider().getModels()];
+	const serverTools: ("deepseek_web_search" | "deepseek_read_url")[] = [];
+	if (config.webSearch === true) serverTools.push("deepseek_web_search");
+	if (config.readUrl === true) serverTools.push("deepseek_read_url");
+	const configuredIds = new Set(config.models as string[]);
+	const builtInModels = [...deepseekProvider().getModels()];
+	const models = builtInModels.filter(
+		(model) => (model.id !== "deepseek-flash" && model.id !== "deepseek-v4-pro") || configuredIds.has(model.id),
+	);
 	for (const id of config.models as string[]) {
-		const template = models.find((model) => model.id === (id === "deepseek-flash" ? "deepseek-v4-flash" : id));
+		const template =
+			builtInModels.find((model) => model.id === id) ??
+			(id === "deepseek-flash" ? builtInModels.find((model) => model.id === "deepseek-v4-flash") : undefined);
 		if (!template) throw new Error(`Missing built-in DeepSeek template for ${id}`);
 		const model: Model<"openai-completions"> = {
 			...template,
@@ -63,6 +74,9 @@ export function configureDeepSeek(pi: ExtensionAPI, project?: string): boolean {
 			name: id === "deepseek-flash" ? "DeepSeek Flash" : "DeepSeek V4 Pro",
 			input: id === "deepseek-flash" ? ["text", "image"] : ["text"],
 			thinkingLevelMap: { minimal: "low", low: "low", medium: "high", high: "high", xhigh: "high", max: "max" },
+			...(id === "deepseek-flash" && serverTools.length > 0
+				? { compat: { ...template.compat, deepseekServerTools: serverTools } }
+				: {}),
 		};
 		const index = models.findIndex((entry) => entry.id === id);
 		if (index < 0) models.push(model);

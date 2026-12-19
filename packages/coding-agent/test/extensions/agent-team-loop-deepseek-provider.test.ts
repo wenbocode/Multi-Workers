@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { type Context, InMemoryCredentialStore } from "@earendil-works/pi-ai";
+import { type Context, InMemoryCredentialStore, type Model } from "@earendil-works/pi-ai";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { ExtensionAPI, ProviderConfig } from "../../src/core/extensions/types.ts";
 import { ModelRegistry } from "../../src/core/model-registry.ts";
@@ -41,6 +41,8 @@ it("does not register without config and refuses corrupt, unknown, duplicate or 
 		{ version: 1, baseUrl: "https://api.deepseek.com", models: ["deepseek-flash", "deepseek-flash"] },
 		{ version: 1, baseUrl: "https://user:secret@api.deepseek.com", models: ["deepseek-flash"] },
 		{ version: 1, baseUrl: "https://api.deepseek.com", models: ["deepseek-flash"], apiKey: "secret" },
+		{ version: 1, baseUrl: "https://api.deepseek.com", models: ["deepseek-flash"], webSearch: "yes" },
+		{ version: 1, baseUrl: "https://api.deepseek.com", models: ["deepseek-flash"], readUrl: 1 },
 	]) {
 		writeConfig(value);
 		expect(() => configureDeepSeek(pi, root)).toThrow();
@@ -199,4 +201,69 @@ it("uses the complete project config over global defaults and refuses project er
 	fs.writeFileSync(globalFile, "broken");
 	expect(() => configureDeepSeek(pi)).toThrow(globalFile);
 	expect(registerProvider).toHaveBeenCalledTimes(1);
+});
+
+it("enables DeepSeek server-side webSearch and readUrl only on deepseek-flash", async () => {
+	writeConfig({
+		version: 1,
+		baseUrl: "https://api.deepseek.com",
+		models: ["deepseek-flash", "deepseek-v4-pro"],
+		webSearch: true,
+		readUrl: true,
+	});
+	const runtime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null });
+	const pi = {
+		registerProvider: (id: string, config: ProviderConfig) => runtime.registerProvider(id, config),
+	} as unknown as ExtensionAPI;
+	expect(configureDeepSeek(pi, root)).toBe(true);
+	const flash = runtime.getModel("deepseek", "deepseek-flash") as Model<"openai-completions"> | undefined;
+	const pro = runtime.getModel("deepseek", "deepseek-v4-pro") as Model<"openai-completions"> | undefined;
+	if (!flash) throw new Error("DeepSeek Flash missing");
+	if (!pro) throw new Error("DeepSeek V4 Pro missing");
+	expect(flash.compat?.deepseekServerTools).toEqual(["deepseek_web_search", "deepseek_read_url"]);
+	expect(pro.compat?.deepseekServerTools).toBeUndefined();
+	let capturedBody: Record<string, unknown> | undefined;
+	const fetcher = vi.fn<typeof fetch>(async (_url, init) => {
+		capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+		const chunks = [
+			{
+				choices: [
+					{
+						index: 0,
+						delta: {
+							role: "assistant",
+							content: "grounded answer",
+							annotations: [
+								{
+									type: "web_search_result_location",
+									url: "https://api-docs.deepseek.com/zh-cn/",
+									title: "DeepSeek Docs",
+								},
+							],
+						},
+						finish_reason: "stop",
+					},
+				],
+			},
+		];
+		return new Response(`${chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join("")}data: [DONE]\n\n`, {
+			headers: { "Content-Type": "text/event-stream" },
+		});
+	});
+	const result = await runtime.completeSimple(
+		flash,
+		{
+			messages: [{ role: "user", content: "search latest deepseek docs", timestamp: 1 }],
+			tools: [{ name: "lookup", description: "lookup", parameters: { type: "object", properties: {} } }],
+		},
+		{ reasoning: "low", fetch: fetcher },
+	);
+	expect(capturedBody?.tools).toEqual(
+		expect.arrayContaining([{ type: "deepseek_web_search" }, { type: "deepseek_read_url" }]),
+	);
+	const text = result.content
+		.filter((block) => block.type === "text")
+		.map((block) => block.text)
+		.join("");
+	expect(text).toContain("Sources:\n- [DeepSeek Docs](https://api-docs.deepseek.com/zh-cn/)");
 });
