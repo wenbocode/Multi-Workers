@@ -1089,6 +1089,52 @@ def card_text(record: dict, unit: dict) -> str:
             + f"首验 {unit['first_check']}\n预期 {unit['expected']}\n")
 
 
+def _require_str_param(req: dict, name: str, op: str, hint: str) -> str:
+    value = req.get(name)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{op}: missing required '{name}' ({hint})")
+    return value.strip()
+
+
+def _load_issue_record(project: Path, key_dir: Path, req: dict, op: str) -> tuple[Path, dict]:
+    raw_issue = req.get("issue")
+    if not isinstance(raw_issue, str) or not raw_issue.strip():
+        raise ValueError(
+            f"{op}: missing required 'issue'; call replan_tasks(operation='inspect', key='{key_dir.name}', "
+            "task='<task_key>') first to obtain issue and snapshot"
+        )
+    issue_id = identifier(raw_issue.strip())
+    target = local(key_dir / "evidence" / "replan" / (issue_id + ".json"))
+    if not target.is_file():
+        known_tasks = {row["task_key"] for row in worker_rows(project, key_dir.name)}
+        known_cards = {p.stem for p in (key_dir / "tasks").glob("*.md")} if (key_dir / "tasks").is_dir() else set()
+        if issue_id in known_tasks or issue_id in known_cards:
+            raise ValueError(
+                f"{op}: '{issue_id}' is a task/card name, not a replan issue ID; call "
+                f"replan_tasks(operation='inspect', key='{key_dir.name}', task='{issue_id}') first "
+                "to create/obtain its issue and snapshot"
+            )
+        raise ValueError(
+            f"{op}: unknown replan issue '{issue_id}'; call replan_tasks(operation='inspect', "
+            f"key='{key_dir.name}', task='<task_key>') first to obtain issue and snapshot"
+        )
+    raw_text = body(target)
+    if not raw_text.strip():
+        raise ValueError(
+            f"{op}: replan issue file {target.name} is empty; re-run replan_tasks(operation='inspect', "
+            f"key='{key_dir.name}', task='<task_key>')"
+        )
+    try:
+        record = json.loads(raw_text)
+    except ValueError as exc:
+        raise ValueError(
+            f"{op}: replan issue file {target.name} is invalid JSON ({exc}); inspect the source task again"
+        ) from exc
+    if not isinstance(record, dict) or not isinstance(record.get("source"), dict):
+        raise ValueError(f"{op}: replan issue file {target.name} is malformed; inspect the source task again")
+    return target, record
+
+
 def execute(project: Path, req: dict) -> dict:
     key = identifier(req["key"])
     key_dir = local(project / ".agenticdoc" / key)
@@ -1099,19 +1145,21 @@ def execute(project: Path, req: dict) -> dict:
                 or owners[0]["key"] != key or owners[0]["status"] != "active" or owners[0]["claim_id"] != req["claim"]):
             raise ValueError("current window does not own the active key")
         if op in {"inspect_deadline_recovery", "authorize_deadline_recovery"}:
-            card_ref = req["card"]
+            card_ref = _require_str_param(req, "card", op, "pass frozen tasks/<card>.md")
+            parent_run = _require_str_param(req, "parent", op, "pass exact timed-out parent worker run ID")
             pin = cards.card_digest(source_card(key_dir, card_ref))
-            approval = deadline_successor(project, key, None, card_ref, pin, req["parent"], review=True)
+            approval = deadline_successor(project, key, None, card_ref, pin, parent_run, review=True)
             historical = approval.get("historical_review")
             if not historical:
                 return {"state": "review-not-required", "approval": approval}
             snapshot = digest(approval)
             if op == "inspect_deadline_recovery":
                 return {"state": "review-required", "snapshot": snapshot, "approval": approval}
-            if req["snapshot"] != snapshot:
+            req_snapshot = _require_str_param(req, "snapshot", op, "pass snapshot from inspect_deadline_recovery")
+            if req_snapshot != snapshot:
                 raise ValueError("deadline recovery evidence changed; inspect again")
-            reason = req["recovery_reason"].strip()
-            if not reason or len(reason) > 4000:
+            reason = _require_str_param(req, "recovery_reason", op, "explain why historical recovery is valid")
+            if len(reason) > 4000:
                 raise ValueError("explain why the reviewed historical evidence authorizes recovery")
             target = local(key_dir / "evidence" / "deadline-recovery" / f"{snapshot}.json")
             if not target.exists():
@@ -1191,12 +1239,14 @@ def execute(project: Path, req: dict) -> dict:
                     "evidence_refs": {name: file.relative_to(project).as_posix()
                                       for name, file in references.items() if file.is_file() and file.resolve() == file}}
         if op == "authorize_in_card_retry":
-            target = local(key_dir / "evidence" / "replan" / (identifier(req["issue"]) + ".json"))
-            record = json.loads(body(target))
+            target, record = _load_issue_record(project, key_dir, req, op)
+            req_snapshot = _require_str_param(
+                req, "snapshot", op, f"pass snapshot from replan_tasks(operation='inspect', key='{key}', task='<task_key>')"
+            )
             if record["state"] != "open":
                 raise ValueError("source already handled; cannot authorize in-card retry")
             current = inspect(project, key_dir, record["source"]["task"])
-            if current["issue"] != record["id"] or current["snapshot"] != req["snapshot"]:
+            if current["issue"] != record["id"] or current["snapshot"] != req_snapshot:
                 raise ValueError("source changed; inspect again")
             source = current["facts"]
             if source["status"] not in {"failed", "needs-clarification", "lost", "done"}:
@@ -1256,9 +1306,16 @@ def execute(project: Path, req: dict) -> dict:
             }
         if op not in ("preview", "apply"):
             raise ValueError("unknown replan operation")
-        target = local(key_dir / "evidence" / "replan" / (identifier(req["issue"]) + ".json"))
-        record = json.loads(body(target))
-        if record["state"] == "applied" and op == "apply" and req["version"] == record["version"]:
+        target, record = _load_issue_record(project, key_dir, req, op)
+        req_snapshot = _require_str_param(
+            req, "snapshot", op, f"pass snapshot from replan_tasks(operation='inspect', key='{key}', task='<task_key>')"
+        )
+        req_version = (
+            _require_str_param(req, "version", op, "pass version returned by replan_tasks(operation='preview')")
+            if op == "apply"
+            else None
+        )
+        if record["state"] == "applied" and op == "apply" and req_version == record["version"]:
             if (record["plan"]["action"] != "schedule" and req.get("decision_id")
                     and req["decision_id"] != record.get("decision_id")):
                 raise ValueError("decision_id differs from the applied plan")
@@ -1266,11 +1323,18 @@ def execute(project: Path, req: dict) -> dict:
             return {"state": "applied", "version": record["version"], "decision_id": record.get("decision_id"),
                     "source": record.get("decision_source")}
         current = inspect(project, key_dir, record["source"]["task"])
-        if current["issue"] != record["id"] or current["snapshot"] != req["snapshot"]:
+        if current["issue"] != record["id"] or current["snapshot"] != req_snapshot:
             raise ValueError("source changed; inspect again")
         if record["state"] == "applied" and record["plan"]["action"] not in {"schedule", "escalate"}:
             raise ValueError("source already handled; select its remaining successor")
-        plan = req["plan"] if op == "preview" else record["plan"]
+        if op == "preview":
+            plan = req.get("plan")
+            if not isinstance(plan, dict) or "action" not in plan or "units" not in plan:
+                raise ValueError("preview: missing required 'plan' object with 'action' and 'units'")
+        else:
+            plan = record.get("plan")
+            if not isinstance(plan, dict):
+                raise ValueError("apply: issue has no previewed plan; call replan_tasks(operation='preview') first")
         amend_scope = scope_review.Scope(key_dir) if plan["action"] == "amend" else None
         verdict = preview(project, key_dir, current, plan, scope=amend_scope)
         scope_required = amend_scope is not None and amend_scope.reviews is not None
@@ -1299,7 +1363,7 @@ def execute(project: Path, req: dict) -> dict:
                 record.setdefault("history", []).append({field: record.get(field) for field in
                                                         ("plan", "version", "snapshot", "decision_id", "action_evidence",
                                                          "decision_source", "applied_claim")})
-            record.update(state="previewed", source=current["facts"], plan=plan, version=verdict["version"], snapshot=req["snapshot"])
+            record.update(state="previewed", source=current["facts"], plan=plan, version=verdict["version"], snapshot=req_snapshot)
             if plan["action"] == "amend":
                 record["amendment"] = amendment_evidence(
                     key_dir, record, current, plan["units"][0], verdict,
@@ -1307,7 +1371,7 @@ def execute(project: Path, req: dict) -> dict:
             save(target, record)
             return {**verdict, "snapshot": current["snapshot"], "issue": record["id"],
                     "live_workers": current["live_workers"]}
-        if req["version"] != record["version"] or req["version"] != verdict["version"]:
+        if req_version != record["version"] or req_version != verdict["version"]:
             raise ValueError("stale plan version")
         if plan["action"] != "schedule" and record["source"]["task"] in current["live_workers"]:
             raise ValueError("source worker is still in flight")

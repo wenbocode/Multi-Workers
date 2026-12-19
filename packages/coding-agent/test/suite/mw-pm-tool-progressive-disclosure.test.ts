@@ -158,3 +158,50 @@ it("auto-unlocks recovery on worker failure and gate on pending autopilot gate",
 	await harness.session.prompt("Inspect gate.");
 	expect(toolsAfterGate).toContain("pm_gate_followup");
 });
+
+it("auto-unlocks recovery when a running worker hits a mid/high convergence checkpoint", async () => {
+	const root = makeProject();
+	const docRoot = path.join(root, ".agenticdoc");
+	write(path.join(docRoot, "beta", "spec.md"), "# Spec\n");
+	const harness = await createHarness({
+		extensionFactories: [(pi) => pmActivate(pi, root, undefined, undefined, { progressiveDisclosure: true })],
+	});
+	harnesses.push(harness);
+	await harness.session.bindExtensions({});
+
+	harness.setResponses([
+		() => fauxAssistantMessage(fauxToolCall("switch_key", { key: "beta" }), { stopReason: "toolUse" }),
+		() => fauxAssistantMessage("Switched to beta."),
+	]);
+	await harness.session.prompt("Switch to beta.");
+
+	const taskDir = path.join(docRoot, "beta", "workers", "t-slow");
+	write(
+		path.join(taskDir, "trace.log"),
+		"[CHECKPOINT] 2026-12-19T08:00:00Z elapsed=2400s reads=40 writes=0 phases=- uniq_targets=0 repeat_top=6 risk=high\n",
+	);
+	const workers = new WorkerStore(docRoot);
+	const now = new Date().toISOString();
+	await workers.upsert({
+		taskKey: "t-slow",
+		status: "running",
+		cli: "pi",
+		provider: "mock",
+		taskPath: path.join(taskDir, "task.md"),
+		dispatchedAt: now,
+		updatedAt: now,
+		model: "mock",
+	});
+
+	let seenTools: string[] = [];
+	harness.setResponses([
+		(context) => {
+			seenTools = (context.tools ?? []).map((t) => t.name);
+			return fauxAssistantMessage("Saw high checkpoint.");
+		},
+	]);
+	await harness.session.prompt("Inspect running checkpoint.");
+	for (const name of PM_DISCLOSED_GROUPS.recovery) {
+		expect(seenTools).toContain(name);
+	}
+});

@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { Type } from "typebox";
 import type { ExtensionAPI } from "../../../core/extensions/types.ts";
 import { gatesDir, parseGateFile, readGateReminders } from "../autopilot/status-model.ts";
+import { readTaskProgress } from "../shared/heartbeat.ts";
 import { keyNameRefusal, normalizeKey } from "../shared/index-store.ts";
 import { type WorkerStore, workerOwnerKey } from "../shared/worker-store.ts";
 
@@ -42,6 +43,10 @@ function hasRecoverySignal(agenticdocRoot: string, key: string | undefined, work
 		for (const row of workerStore.readAll()) {
 			if (normalizeKey(workerOwnerKey(row) ?? "") !== target) continue;
 			if (RECOVERY_STATUSES.has(row.status)) return true;
+			if (row.status === "running") {
+				const risk = readTaskProgress(path.dirname(row.taskPath))?.checkpoint?.risk;
+				if (risk === "mid" || risk === "high") return true;
+			}
 		}
 	} catch {
 		// Ignore transient store read errors.

@@ -1785,3 +1785,26 @@ def test_split_rejects_horizontal_phase_slicing_and_accepts_invalidated_assumpti
     assert prepared["initial_batch"] == ["bypass"]
     saved = json.loads(rp.body(key / "evidence" / "replan" / (inspected["issue"] + ".json")))
     assert saved["plan"]["invalidated_assumption"] == vertical_plan["invalidated_assumption"]
+
+
+def test_missing_or_unknown_issue_and_params_return_actionable_errors(fixture):
+    project, key, _, _ = fixture
+
+    with pytest.raises(ValueError, match="missing required 'issue'.*operation='inspect'.*task='<task_key>'"):
+        tool(project, "preview")
+
+    with pytest.raises(ValueError, match="is a task/card name, not a replan issue ID.*task='old'"):
+        tool(project, "authorize_in_card_retry", issue="old", snapshot="snap", correction="fix")
+
+    with pytest.raises(ValueError, match="unknown replan issue 'no-such-issue'.*operation='inspect'"):
+        tool(project, "preview", issue="no-such-issue", snapshot="snap", plan={"action": "narrow", "units": []})
+
+    inspected = tool(project, "inspect", task="old")
+    with pytest.raises(ValueError, match="missing required 'snapshot'"):
+        tool(project, "preview", issue=inspected["issue"])
+
+    with pytest.raises(ValueError, match="missing required 'plan'"):
+        tool(project, "preview", issue=inspected["issue"], snapshot=inspected["snapshot"])
+
+    with pytest.raises(ValueError, match="missing required 'version'"):
+        tool(project, "apply", issue=inspected["issue"], snapshot=inspected["snapshot"])
