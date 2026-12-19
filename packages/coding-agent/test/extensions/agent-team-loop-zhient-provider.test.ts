@@ -4,28 +4,30 @@ import { ModelRegistry } from "../../src/core/model-registry.ts";
 import { ModelRuntime } from "../../src/core/model-runtime.ts";
 import { registerZhient } from "../../src/extensions/agent-team-loop/shared/zhient-provider.ts";
 
-it("registers the authenticated Zhient catalog and sends each model to its advertised endpoint", async () => {
+it("registers the authenticated Zhient catalog on Responses with session cache affinity", async () => {
 	const credentials = new InMemoryCredentialStore();
 	await credentials.modify("zhient", async () => ({ type: "api_key", key: "zhient-test" }));
 	const runtime = await ModelRuntime.create({ credentials, modelsPath: null });
 	const registry = new ModelRegistry(runtime);
 	registerZhient({ registerProvider: registry.registerProvider.bind(registry) });
 	await runtime.refresh({ allowNetwork: false });
-	const paths = new Map([
-		["gpt-6.3-astra", "chat/completions"],
-		["gpt-6.2-astra", "chat/completions"],
-		["gpt-6.2-sol", "chat/completions"],
-		["gpt-6.1-sol", "responses"],
-		["gpt-6-sol", "responses"],
-		["gpt-6.1-terra", "chat/completions"],
-		["gpt-6-astra", "chat/completions"],
-		["gpt-5.6-sol", "chat/completions"],
-		["gpt-5.6-terra", "chat/completions"],
-		["codex-auto-review", "chat/completions"],
-	]);
+	const expectedIds = [
+		"gpt-6.3-astra",
+		"gpt-6.2-astra",
+		"gpt-6.2-sol",
+		"gpt-6.1-sol",
+		"gpt-6-sol",
+		"gpt-6.1-terra",
+		"gpt-6-astra",
+		"gpt-5.6-sol",
+		"gpt-5.6-terra",
+		"codex-auto-review",
+	];
 	const models = await runtime.getAvailable("zhient");
-	expect(models.map((model) => model.id).sort()).toEqual([...paths.keys()].sort());
+	expect(models.map((model) => model.id).sort()).toEqual([...expectedIds].sort());
+	const sessionId = "zhient-session-cache-test";
 	for (const model of models) {
+		expect(model.api).toBe("openai-responses");
 		expect(model.input).toEqual(model.id === "codex-auto-review" ? ["text"] : ["text", "image"]);
 		let request: Request | undefined;
 		const result = await runtime.completeSimple(
@@ -34,6 +36,7 @@ it("registers the authenticated Zhient catalog and sends each model to its adver
 				messages: [{ role: "user", content: "ping", timestamp: 1 }],
 			},
 			{
+				sessionId,
 				fetch: async (input, init) => {
 					request = new Request(input, init);
 					return Response.json({ error: { message: "test endpoint" } }, { status: 400 });
@@ -42,14 +45,29 @@ it("registers the authenticated Zhient catalog and sends each model to its adver
 			},
 		);
 		expect(result.errorMessage).toContain("test endpoint");
-		expect(request?.url).toBe(`https://zhient.com/v1/${paths.get(model.id)}`);
+		expect(request?.url).toBe("https://zhient.com/v1/responses");
 		expect(request?.headers.get("authorization")).toBe("Bearer zhient-test");
-		expect(await request?.json()).toMatchObject({ model: model.id, stream: true });
+		expect(request?.headers.get("session_id")).toBe(sessionId);
+		expect(request?.headers.get("x-client-request-id")).toBe(sessionId);
+		const body = (await request?.json()) as Record<string, unknown>;
+		expect(body).toMatchObject({
+			model: model.id,
+			stream: true,
+			prompt_cache_key: sessionId,
+		});
+		if (
+			["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol"].includes(model.id)
+		) {
+			expect(body.reasoning).toBeUndefined();
+		} else if (["gpt-6.1-terra", "gpt-5.6-sol", "gpt-5.6-terra"].includes(model.id)) {
+			expect(body.reasoning).toEqual({ effort: "none" });
+		}
 	}
 	const byId = new Map(models.map((model) => [model.id, model]));
 	expect(byId.get("gpt-6.2-sol")).toMatchObject({
 		contextWindow: 1_050_000,
 		reasoning: true,
+		thinkingLevelMap: { off: null, minimal: null, xhigh: "xhigh", max: "max" },
 		cost: {
 			input: 2,
 			output: 10,
@@ -62,6 +80,7 @@ it("registers the authenticated Zhient catalog and sends each model to its adver
 		expect(byId.get(id)).toMatchObject({
 			contextWindow: 1_050_000,
 			reasoning: true,
+			thinkingLevelMap: { off: null, minimal: null, xhigh: "xhigh", max: "max" },
 			cost: {
 				input: 8,
 				output: 40,
@@ -69,6 +88,12 @@ it("registers the authenticated Zhient catalog and sends each model to its adver
 				cacheWrite: 10,
 				tiers: [{ inputTokensAbove: 272_000, input: 16, output: 60, cacheRead: 0.8, cacheWrite: 20 }],
 			},
+		});
+	}
+	for (const id of ["gpt-6.1-terra", "gpt-5.6-sol", "gpt-5.6-terra"]) {
+		expect(byId.get(id)).toMatchObject({
+			reasoning: true,
+			thinkingLevelMap: { minimal: null, xhigh: "xhigh", max: "max" },
 		});
 	}
 });
