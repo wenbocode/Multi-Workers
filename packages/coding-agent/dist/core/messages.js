@@ -45,12 +45,13 @@ export function createBranchSummaryMessage(summary, fromId, timestamp) {
         timestamp: new Date(timestamp).getTime(),
     };
 }
-export function createCompactionSummaryMessage(summary, tokensBefore, timestamp) {
+export function createCompactionSummaryMessage(summary, tokensBefore, timestamp, openaiCompaction) {
     return {
         role: "compactionSummary",
         summary: summary,
         tokensBefore,
         timestamp: new Date(timestamp).getTime(),
+        ...(openaiCompaction ? { openaiCompaction } : {}),
     };
 }
 /** Convert CustomMessageEntry to AgentMessage format */
@@ -107,6 +108,7 @@ export function convertToLlm(messages) {
                         { type: "text", text: COMPACTION_SUMMARY_PREFIX + m.summary + COMPACTION_SUMMARY_SUFFIX },
                     ],
                     timestamp: m.timestamp,
+                    ...(m.openaiCompaction ? { openaiCompaction: m.openaiCompaction } : {}),
                 };
             case "user":
             case "assistant":

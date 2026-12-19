@@ -47,6 +47,7 @@ export declare class Editor implements Component, Focusable {
     private autocompleteList?;
     private autocompleteState;
     private autocompletePrefix;
+    private autocompleteUserNavigated;
     private autocompleteMaxVisible;
     private autocompleteAbort?;
     private autocompleteDebounceTimer?;

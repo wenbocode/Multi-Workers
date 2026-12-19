@@ -1,5 +1,5 @@
 import OpenAI from "openai";
-import { clampThinkingLevel } from "../models.js";
+import { calculateCost, clampThinkingLevel } from "../models.js";
 import { splitDeferredTools } from "../utils/deferred-tools.js";
 import { formatProviderError, normalizeProviderError } from "../utils/error-body.js";
 import { AssistantMessageEventStream } from "../utils/event-stream.js";
@@ -150,9 +150,11 @@ export const streamSimple = (model, context, options) => {
     const base = buildBaseOptions(model, context, options, options?.apiKey);
     const clampedReasoning = options?.reasoning ? clampThinkingLevel(model, options.reasoning) : undefined;
     const reasoningEffort = clampedReasoning === "off" ? undefined : clampedReasoning;
+    const toolChoice = options?.toolChoice;
     return stream(model, context, {
         ...base,
         reasoningEffort,
+        toolChoice,
     });
 };
 function createClient(model, context, apiKey, optionsHeaders, fetch, sessionId) {
@@ -272,5 +274,49 @@ function applyServiceTierPricing(usage, serviceTier, model) {
     usage.cost.cacheRead *= multiplier;
     usage.cost.cacheWrite *= multiplier;
     usage.cost.total = usage.cost.input + usage.cost.output + usage.cost.cacheRead + usage.cost.cacheWrite;
+}
+/**
+ * Call OpenAI Responses native `/responses/compact` endpoint to obtain a server-compacted
+ * encrypted checkpoint item for same-endpoint replay.
+ */
+export async function compactOpenAIResponses(model, context, options) {
+    const apiKey = getClientApiKey(model.provider, options?.apiKey, options?.headers);
+    const client = createClient(model, context, apiKey, options?.headers, options?.fetch, options?.sessionId);
+    const input = convertResponsesMessages(model, context, OPENAI_TOOL_CALL_PROVIDERS, {
+        includeSystemPrompt: false,
+    });
+    const compacted = await client.responses.compact({
+        model: model.id,
+        input,
+        ...(context.systemPrompt ? { instructions: context.systemPrompt } : {}),
+    }, {
+        signal: options?.signal,
+        ...(options?.timeoutMs !== undefined ? { timeout: options.timeoutMs } : {}),
+    });
+    const compactionItem = compacted.output.find((item) => item.type === "compaction" && typeof item.encrypted_content === "string" && item.encrypted_content.length > 0);
+    if (!compactionItem) {
+        throw new Error("OpenAI Responses compact returned no compaction item");
+    }
+    const cachedTokens = compacted.usage?.input_tokens_details?.cached_tokens ?? 0;
+    const inputTokens = Math.max(0, (compacted.usage?.input_tokens ?? 0) - cachedTokens);
+    const outputTokens = compacted.usage?.output_tokens ?? 0;
+    const reasoningTokens = compacted.usage?.output_tokens_details?.reasoning_tokens;
+    const usage = {
+        input: inputTokens,
+        output: outputTokens,
+        cacheRead: cachedTokens,
+        cacheWrite: 0,
+        ...(typeof reasoningTokens === "number" ? { reasoning: reasoningTokens } : {}),
+        totalTokens: compacted.usage?.total_tokens ?? inputTokens + outputTokens + cachedTokens,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    };
+    calculateCost(model, usage);
+    return {
+        provider: model.provider,
+        baseUrl: model.baseUrl,
+        id: compactionItem.id,
+        encryptedContent: compactionItem.encrypted_content,
+        usage,
+    };
 }
 //# sourceMappingURL=openai-responses.js.map

@@ -48,6 +48,15 @@ export declare function retryAssistantCall(produce: () => Promise<AssistantMessa
  */
 export declare const PROVIDER_RETRY_BOUNDARY_DIAGNOSTIC = "provider_retry_boundary";
 /**
+ * Returns true when an OpenAI Responses endpoint rejects a replayed server-compacted
+ * `encrypted_content` checkpoint because the original upstream that created it is no
+ * longer available (typically HTTP 409 `compaction_context_unavailable`).
+ *
+ * Blindly retrying the same payload cannot succeed; callers must drop the stale
+ * compaction checkpoint and resend uncompressed history or rebuild a textual summary.
+ */
+export declare function isOpenAICompactionContextUnavailableError(message: AssistantMessage): boolean;
+/**
  * Classifies whether a failed assistant message looks like a transient provider
  * or transport error, so callers can decide if the last assistant turn should be
  * restarted.

@@ -284,10 +284,18 @@ export interface DeferredHandle {
     /** Provider conversion data required to reconstruct the final assistant message. */
     data?: JsonValue;
 }
+export interface OpenAIResponsesCompactionState {
+    provider: string;
+    baseUrl: string;
+    id?: string;
+    encryptedContent: string;
+}
 export interface UserMessage {
     role: "user";
     content: string | (TextContent | ImageContent)[];
     timestamp: number;
+    /** Opaque OpenAI Responses `/responses/compact` state for same-endpoint replay. */
+    openaiCompaction?: OpenAIResponsesCompactionState;
 }
 export interface AssistantMessage {
     role: "assistant";

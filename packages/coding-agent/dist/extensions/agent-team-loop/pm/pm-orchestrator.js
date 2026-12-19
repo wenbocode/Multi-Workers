@@ -42,6 +42,7 @@ import { parseHead, } from "./runtime-host-adapter.js";
 import { StateManager } from "./state-manager.js";
 import { dispatchTask } from "./task-dispatcher.js";
 import { canonicalStateJson } from "./triage-client.js";
+import { buildUeBuildPromptSection, createUeBuildNotifyState, formatUeBuildAlerts, takeNewUeBuildReceipts, UE_BUILD_PROMPT_MARKER, } from "./ue-build-notify.js";
 import { applyWatchWidget, claimState, claimSyncWarningText, deliverPmAlert, deliverWorkerResult, displaySummary, extractCardSections, makeScopedDocGateNotifier, ownerKeyOf, readOutputBody, readSpawnFailure, registerAdvancePhaseTool, registerMwCommands, registerMwTools, registerPmKeyCommands, registerPmSaveCommand, registerSwitchKeyTool, registerWatchCommand, registerWorkerCommands, registerWorkerTools, renderWatchLines, setWatchWidget, takeOverKey, WATCH_ENTRY_TYPE, windowClaimId, } from "./ui-bridge.js";
 import { takeDeadlineReview } from "./worker-deadline-tool.js";
 /**
@@ -1633,6 +1634,8 @@ export function startWorkerPollLoop(pi, workerStore, ackStore, indexStore, agent
                 reminderWatermark = r.seq;
     }
     let reminderHistoryRead = false;
+    const ueBuildState = createUeBuildNotifyState();
+    const ueBuildControlRoot = path.dirname(agenticdocRoot);
     // dp2 is PM-initiated only (T03 / design D-003): this loop has no decision
     // hook and no project-dir seam for one.
     return setInterval(() => {
@@ -1778,7 +1781,9 @@ export function startWorkerPollLoop(pi, workerStore, ackStore, indexStore, agent
                 const parentHint = run?.task_key === entry.taskKey && run.owner_key === watch.key && run.run_id
                     ? run.stop_kind === "worker-deadline"
                         ? `\nworker-deadline: ${run.run_id}。用 read_worker_progress 按 run ID 查看最后进度和活动，用 replan_tasks inspect 核对验收与产物。`
-                        : `\n延续本 run 的任务卡在头部使用 parent_worker_run: ${run.run_id}。`
+                        : entry.status === "done"
+                            ? "\n下游依赖卡可直接 L0 派发（宿主自动绑定上游 run_id）；如需附新证据路径请使用 dispatch_worker 的 context_refs，不要手改冻结卡。"
+                            : `\n若走 L1 amend 或续跑失败卡，在后继卡头部使用 parent_worker_run: ${run.run_id}。`
                     : "";
                 const goalAnchor = formatKeyGoalReanchor(agenticdocRoot, watch.key);
                 const continuation = (entry.status === "done"
@@ -1864,6 +1869,11 @@ export function startWorkerPollLoop(pi, workerStore, ackStore, indexStore, agent
                     `（判定由 conductor 完成；用 /autopilot gates 查看，/autopilot gate ${reminder.gateId} approve|reject 应答。）` +
                     (reminder.detail ? ` ${reminder.detail}` : ""));
             }
+            // Dual-mode UE coalescing build queue receipts (mw-dual-ue-build-queue).
+            const ueReceipts = takeNewUeBuildReceipts(ueBuildControlRoot, watch.key, ueBuildState);
+            if (ueReceipts.length > 0) {
+                deliverPmAlert(pi, formatUeBuildAlerts(ueReceipts));
+            }
         }
         catch (err) {
             // Transient I/O error (e.g. EACCES during concurrent rename) — skip this
@@ -1931,7 +1941,14 @@ export function buildPmRolePrompt(base, agenticdocRoot, key, nowMs) {
     else if (!base.includes(PARALLEL_PLAN_PROTOCOL_MARKER)) {
         withRole = base ? `${base}\n\n${PARALLEL_PLAN_PROTOCOL}` : PARALLEL_PLAN_PROTOCOL;
     }
-    return appendKeyGoal(withRole, agenticdocRoot, key);
+    const withGoal = appendKeyGoal(withRole, agenticdocRoot, key);
+    if (!withGoal.includes(UE_BUILD_PROMPT_MARKER)) {
+        const ueBuildBlock = buildUeBuildPromptSection(path.dirname(agenticdocRoot));
+        if (ueBuildBlock) {
+            return withGoal ? `${withGoal}\n\n${ueBuildBlock}` : ueBuildBlock;
+        }
+    }
+    return withGoal;
 }
 const STEER_NEXT = {
     narrow: "Continue the original deliverables within the prepared main-line scope.",

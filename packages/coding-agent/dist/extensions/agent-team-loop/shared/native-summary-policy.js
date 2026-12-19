@@ -1,25 +1,46 @@
+import { projectSummaryFailure } from "./context-summary-diagnostics.js";
 export const NATIVE_SUMMARY_POLICY = {
     minimumOutputTokens: 16384,
     maxAttempts: 2,
     thinking: "off",
     outputGrowth: 2,
 };
+function fallbackSummaryReasoning(model, requested) {
+    const candidates = ["low", "medium", requested, "high"];
+    for (const level of candidates) {
+        if (level && model.thinkingLevelMap?.[level] !== null)
+            return level;
+    }
+    return "low";
+}
 /** Retry only summary generation, before native core can persist or replace context. */
 export async function runNativeSummaryPolicy(model, context, options, produce) {
     const attempts = [];
     const initialMaxTokens = Math.min(model.maxTokens, Math.max(options?.maxTokens ?? 0, NATIVE_SUMMARY_POLICY.minimumOutputTokens));
     let accumulated;
+    let retryReason;
     for (let index = 0; index < NATIVE_SUMMARY_POLICY.maxAttempts; index++) {
         options?.signal?.throwIfAborted();
+        const attemptReasoning = retryReason === "reasoning_unsupported" ? fallbackSummaryReasoning(model, options?.reasoning) : "off";
+        const maxTokens = retryReason === "reasoning_unsupported"
+            ? initialMaxTokens
+            : Math.min(model.maxTokens, initialMaxTokens * NATIVE_SUMMARY_POLICY.outputGrowth ** index);
         const requestOptions = {
             ...options,
-            maxTokens: Math.min(model.maxTokens, initialMaxTokens * NATIVE_SUMMARY_POLICY.outputGrowth ** index),
+            maxTokens,
         };
-        delete requestOptions.reasoning;
-        delete requestOptions.thinkingBudgets;
-        // Raw stream callers can carry provider-specific options outside SimpleStreamOptions.
-        Reflect.deleteProperty(requestOptions, "reasoningEffort");
-        const request = index === 0
+        if (attemptReasoning === "off") {
+            delete requestOptions.reasoning;
+            delete requestOptions.thinkingBudgets;
+            // Raw stream callers can carry provider-specific options outside SimpleStreamOptions.
+            Reflect.deleteProperty(requestOptions, "reasoningEffort");
+        }
+        else {
+            requestOptions.reasoning = attemptReasoning;
+            delete requestOptions.thinkingBudgets;
+            Reflect.deleteProperty(requestOptions, "reasoningEffort");
+        }
+        const request = index === 0 || retryReason === "reasoning_unsupported"
             ? context
             : {
                 ...context,
@@ -43,8 +64,8 @@ export async function runNativeSummaryPolicy(model, context, options, produce) {
         const known = values.every((value) => Number.isFinite(value) && value >= 0) && values.some((value) => value > 0);
         attempts.push({
             attempt: index + 1,
-            maxTokens: requestOptions.maxTokens,
-            reasoning: "off",
+            maxTokens: requestOptions.maxTokens ?? maxTokens,
+            reasoning: attemptReasoning,
             status: response.stopReason,
             usage: known ? { input: values[0], output: values[1], cacheRead: values[2], cacheWrite: values[3] } : null,
             reasoningTokens: typeof response.usage.reasoning === "number" &&
@@ -80,10 +101,23 @@ export async function runNativeSummaryPolicy(model, context, options, produce) {
                 },
             }
             : usage;
-        if (index + 1 < NATIVE_SUMMARY_POLICY.maxAttempts &&
-            (response.stopReason === "length" || invalid) &&
-            !response.diagnostics?.some((diagnostic) => diagnostic.type === "mw_context_policy"))
-            continue;
+        const hasPolicyDiagnostic = response.diagnostics?.some((diagnostic) => diagnostic.type === "mw_context_policy");
+        if (index + 1 < NATIVE_SUMMARY_POLICY.maxAttempts && !hasPolicyDiagnostic) {
+            if (response.stopReason === "length" || invalid) {
+                retryReason = "truncation";
+                continue;
+            }
+            if (attemptReasoning === "off" &&
+                model.reasoning &&
+                model.thinkingLevelMap?.off !== null &&
+                response.stopReason === "error") {
+                const projected = projectSummaryFailure(response);
+                if (projected.category === "parameter" && projected.httpStatus === 400) {
+                    retryReason = "reasoning_unsupported";
+                    continue;
+                }
+            }
+        }
         return {
             response: {
                 ...response,

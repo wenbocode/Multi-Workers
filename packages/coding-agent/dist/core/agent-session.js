@@ -15,7 +15,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import { contentText } from "@earendil-works/pi-ai";
-import { clampThinkingLevel, cleanupSessionResources, getSupportedThinkingLevels, isContextOverflow, isRecoverableLength, isRetryableAssistantError, modelsAreEqual, resetApiProviders, streamSimple, } from "@earendil-works/pi-ai/compat";
+import { clampThinkingLevel, cleanupSessionResources, getSupportedThinkingLevels, isContextOverflow, isOpenAICompactionContextUnavailableError, isRecoverableLength, isRetryableAssistantError, modelsAreEqual, resetApiProviders, streamSimple, } from "@earendil-works/pi-ai/compat";
 import { getThemeByName, theme } from "../modes/interactive/theme/theme.js";
 import { stripFrontmatter } from "../utils/frontmatter.js";
 import { resolvePath } from "../utils/paths.js";
@@ -23,15 +23,16 @@ import { sleep } from "../utils/sleep.js";
 import { normalizeToolResultImages } from "../utils/tool-result-images.js";
 import { formatNoApiKeyFoundMessage, formatNoModelSelectedMessage } from "./auth-guidance.js";
 import { executeBashWithOperations } from "./bash-executor.js";
-import { calculateContextTokens, collectEntriesForBranchSummary, compact, estimateContextTokens, estimateTokens, generateBranchSummary, prepareCompaction, shouldCompact, } from "./compaction/index.js";
+import { calculateContextTokens, collectEntriesForBranchSummary, compact, estimateContextTokens, estimateTokens, generateBranchSummary, hasOpenAICompactionEntry, prepareCompaction, shouldCompact, stripOpenAICompactionEntries, } from "./compaction/index.js";
 import { DEFAULT_THINKING_LEVEL } from "./defaults.js";
 import { exportSessionToHtml } from "./export-html/index.js";
 import { createToolHtmlRenderer } from "./export-html/tool-renderer.js";
 import { ExtensionRunner, wrapRegisteredTools, } from "./extensions/index.js";
 import { emitSessionShutdownEvent } from "./extensions/runner.js";
+import { convertToLlm } from "./messages.js";
 import { ModelRegistry } from "./model-registry.js";
 import { expandPromptTemplate } from "./prompt-templates.js";
-import { CURRENT_SESSION_VERSION, getLatestCompactionEntry } from "./session-manager.js";
+import { buildSessionContext, CURRENT_SESSION_VERSION, getLatestCompactionEntry, } from "./session-manager.js";
 import { createSyntheticSourceInfo } from "./source-info.js";
 import { buildSystemPrompt } from "./system-prompt.js";
 import { createLocalBashOperations } from "./tools/bash.js";
@@ -98,6 +99,7 @@ export class AgentSession {
     _compactionAbortController = undefined;
     _autoCompactionAbortController = undefined;
     _overflowRecoveryAttempted = false;
+    _compactionUnavailableRecoveryAttempted = false;
     _pendingCompactionRequests = [];
     _requestedCompactionAbortController;
     _promptPreparationAbortController;
@@ -369,6 +371,7 @@ export class AgentSession {
         // This ensures the UI sees the updated queue state
         if (event.type === "message_start" && event.message.role === "user") {
             this._overflowRecoveryAttempted = false;
+            this._compactionUnavailableRecoveryAttempted = false;
             const messageText = contentText(event.message.content, "");
             if (messageText) {
                 // Check steering queue first
@@ -411,6 +414,7 @@ export class AgentSession {
                 const assistantMsg = event.message;
                 if (assistantMsg.stopReason !== "error" && assistantMsg.stopReason !== "length") {
                     this._overflowRecoveryAttempted = false;
+                    this._compactionUnavailableRecoveryAttempted = false;
                 }
                 // Reset retry counter immediately on successful assistant response
                 // This prevents accumulation across multiple LLM calls within a turn
@@ -810,6 +814,9 @@ export class AgentSession {
                 finalError: msg.errorMessage,
             });
             this._retryAttempt = 0;
+        }
+        if (await this._recoverFromUnavailableOpenAICompaction(msg)) {
+            return true;
         }
         if (await this._checkCompaction(msg)) {
             return true;
@@ -1465,6 +1472,27 @@ export class AgentSession {
             this._requestedCompactionAbortController = undefined;
         }
     }
+    async _buildCompactionContextPrefix(reason, heterogeneousCompactModel) {
+        const transformedMessages = this._extensionRunner.hasHandlers("context")
+            ? await this._extensionRunner.emitContext(this.agent.state.messages)
+            : this.agent.state.messages;
+        const httpIdleTimeoutMs = this.settingsManager.getHttpIdleTimeoutMs();
+        const effectiveTimeoutMs = httpIdleTimeoutMs === 0 ? 2147483647 : httpIdleTimeoutMs;
+        const timeoutMs = this.settingsManager.getProviderRetrySettings().timeoutMs ?? effectiveTimeoutMs;
+        return {
+            systemPrompt: this.systemPrompt,
+            tools: this.agent.state.tools.map(({ name, description, parameters }) => ({
+                name,
+                description,
+                parameters,
+            })),
+            messages: convertToLlm(transformedMessages),
+            sessionId: this.sessionManager.getSessionId(),
+            reason,
+            heterogeneousCompactModel,
+            timeoutMs,
+        };
+    }
     /** Shared native implementation; callers establish a safe boundary before entering. */
     async _compactNow(customInstructions, parentSignal) {
         if (this._compactionAbortController || this._autoCompactionAbortController) {
@@ -1530,7 +1558,7 @@ export class AgentSession {
             }
             else {
                 // Generate compaction result
-                const result = await compact(preparation, requestModel, apiKey, headers, customInstructions, this._compactionAbortController.signal, this.thinkingLevel, this.agent.streamFunction, env, this.settingsManager.getRetrySettings(), this._summarizationRetryCallbacks({ source: "compaction", reason: "manual" }));
+                const result = await compact(preparation, requestModel, apiKey, headers, customInstructions, this._compactionAbortController.signal, this.thinkingLevel, this.agent.streamFunction, env, this.settingsManager.getRetrySettings(), this._summarizationRetryCallbacks({ source: "compaction", reason: "manual" }), await this._buildCompactionContextPrefix("manual", preparation.heterogeneousCompactModel));
                 summary = result.summary;
                 firstKeptEntryId = result.firstKeptEntryId;
                 tokensBefore = result.tokensBefore;
@@ -1762,7 +1790,7 @@ export class AgentSession {
             }
             else {
                 // Generate compaction result
-                const compactResult = await compact(preparation, requestModel, apiKey, headers, undefined, this._autoCompactionAbortController.signal, this.thinkingLevel, this.agent.streamFunction, env, this.settingsManager.getRetrySettings(), this._summarizationRetryCallbacks({ source: "compaction", reason }));
+                const compactResult = await compact(preparation, requestModel, apiKey, headers, undefined, this._autoCompactionAbortController.signal, this.thinkingLevel, this.agent.streamFunction, env, this.settingsManager.getRetrySettings(), this._summarizationRetryCallbacks({ source: "compaction", reason }), await this._buildCompactionContextPrefix(reason, preparation.heterogeneousCompactModel));
                 summary = compactResult.summary;
                 firstKeptEntryId = compactResult.firstKeptEntryId;
                 tokensBefore = compactResult.tokensBefore;
@@ -1832,6 +1860,138 @@ export class AgentSession {
                     errorMessage: reason === "overflow"
                         ? `Context overflow recovery failed: ${errorMessage}`
                         : `Auto-compaction failed: ${errorMessage}`,
+                });
+            }
+            return false;
+        }
+        finally {
+            this._autoCompactionAbortController = undefined;
+        }
+    }
+    /**
+     * Recover when an OpenAI Responses endpoint rejects a replayed `/responses/compact`
+     * opaque checkpoint (`409 compaction_context_unavailable`).
+     *
+     * Strips opaque `openaiCompaction` entries from the active branch, rebuilds a portable
+     * textual compaction checkpoint (with B2 disabled) or restores the uncompressed history
+     * when below the keep-recent threshold, and signals the agent loop to continue.
+     */
+    async _recoverFromUnavailableOpenAICompaction(assistantMessage) {
+        if (!isOpenAICompactionContextUnavailableError(assistantMessage)) {
+            return false;
+        }
+        if (!this.model) {
+            return false;
+        }
+        const pathEntries = this.sessionManager.getBranch();
+        if (!hasOpenAICompactionEntry(pathEntries)) {
+            return false;
+        }
+        if (this._compactionUnavailableRecoveryAttempted) {
+            this._emit({
+                type: "compaction_end",
+                reason: "overflow",
+                result: undefined,
+                aborted: false,
+                willRetry: false,
+                errorMessage: "OpenAI compaction recovery failed after one attempt. The original upstream for the compacted checkpoint is unavailable.",
+            });
+            return false;
+        }
+        this._compactionUnavailableRecoveryAttempted = true;
+        const currentMessages = this.agent.state.messages;
+        if (currentMessages.length > 0 && currentMessages[currentMessages.length - 1].role === "assistant") {
+            this.agent.state.messages = currentMessages.slice(0, -1);
+        }
+        let recoveryEntries = stripOpenAICompactionEntries(pathEntries);
+        const trailingEntry = recoveryEntries[recoveryEntries.length - 1];
+        if (trailingEntry?.type === "message" &&
+            trailingEntry.message.role === "assistant" &&
+            trailingEntry.message.stopReason === "error") {
+            recoveryEntries = recoveryEntries.slice(0, -1);
+        }
+        const uncompressedMessages = buildSessionContext(recoveryEntries).messages;
+        const settings = this.settingsManager.getCompactionSettings();
+        const preparation = prepareCompaction(recoveryEntries, settings);
+        if (!preparation) {
+            // Uncompressed history already fits within keepRecentTokens; resend it directly.
+            this.agent.state.messages = uncompressedMessages;
+            return true;
+        }
+        let started = false;
+        try {
+            const { model: requestModel, apiKey, headers, env } = await this._getSummarizationRequestAuth(this.model);
+            this._emit({ type: "compaction_start", reason: "overflow" });
+            this._autoCompactionAbortController = new AbortController();
+            started = true;
+            const httpIdleTimeoutMs = this.settingsManager.getHttpIdleTimeoutMs();
+            const effectiveTimeoutMs = httpIdleTimeoutMs === 0 ? 2147483647 : httpIdleTimeoutMs;
+            const timeoutMs = this.settingsManager.getProviderRetrySettings().timeoutMs ?? effectiveTimeoutMs;
+            const compactResult = await compact(preparation, requestModel, apiKey, headers, undefined, this._autoCompactionAbortController.signal, this.thinkingLevel, this.agent.streamFunction, env, this.settingsManager.getRetrySettings(), this._summarizationRetryCallbacks({ source: "compaction", reason: "overflow" }), {
+                systemPrompt: this.systemPrompt,
+                tools: this.agent.state.tools.map(({ name, description, parameters }) => ({
+                    name,
+                    description,
+                    parameters,
+                })),
+                messages: convertToLlm(uncompressedMessages),
+                sessionId: this.sessionManager.getSessionId(),
+                reason: "overflow",
+                heterogeneousCompactModel: preparation.heterogeneousCompactModel,
+                timeoutMs,
+                disableOpenAIResponsesCompact: true,
+            });
+            if (this._autoCompactionAbortController.signal.aborted) {
+                this._emit({
+                    type: "compaction_end",
+                    reason: "overflow",
+                    result: undefined,
+                    aborted: true,
+                    willRetry: false,
+                });
+                return false;
+            }
+            this.sessionManager.appendCompaction(compactResult.summary, compactResult.firstKeptEntryId, compactResult.tokensBefore, compactResult.details, false, compactResult.usage);
+            const newEntries = this.sessionManager.getEntries();
+            const sessionContext = this.sessionManager.buildSessionContext();
+            this.agent.state.messages = sessionContext.messages;
+            const estimatedTokensAfter = estimateMessagesTokens(sessionContext.messages);
+            const savedCompactionEntry = newEntries.find((e) => e.type === "compaction" && e.summary === compactResult.summary);
+            if (this._extensionRunner && savedCompactionEntry) {
+                await this._extensionRunner.emit({
+                    type: "session_compact",
+                    compactionEntry: savedCompactionEntry,
+                    fromExtension: false,
+                    reason: "overflow",
+                    willRetry: true,
+                });
+            }
+            const result = {
+                summary: compactResult.summary,
+                firstKeptEntryId: compactResult.firstKeptEntryId,
+                tokensBefore: compactResult.tokensBefore,
+                estimatedTokensAfter,
+                usage: compactResult.usage,
+                details: compactResult.details,
+            };
+            this._emit({ type: "compaction_end", reason: "overflow", result, aborted: false, willRetry: true });
+            const messages = this.agent.state.messages;
+            const lastMsg = messages[messages.length - 1];
+            if (lastMsg?.role === "assistant" && (lastMsg.stopReason === "error" || lastMsg.stopReason === "length")) {
+                this.agent.state.messages = messages.slice(0, -1);
+            }
+            return true;
+        }
+        catch (error) {
+            const errorMessage = error instanceof Error ? error.message : "compaction recovery failed";
+            if (started) {
+                this._emit({
+                    type: "compaction_end",
+                    reason: "overflow",
+                    result: undefined,
+                    aborted: false,
+                    willRetry: false,
+                    errorMessage: `OpenAI compaction recovery failed: ${errorMessage}`,
                 });
             }
             return false;

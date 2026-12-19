@@ -27,17 +27,31 @@ const LEVELS = new Set(THINKING_LEVELS);
  * metacharacters, uppercase or digits is rejected before any subprocess runs —
  * so an unpaired quote or an injected `;`/`&&` never reaches spawnSync. */
 const TOKEN_RE = /^[a-z_]+$/;
-export const THINKING_USAGE = "Usage: /mw thinking [show] | set <default|coding|review|research|vision|decide_prepare> " +
-    "<off|minimal|low|medium|high|xhigh|max> | clear <default|coding|review|research|vision|decide_prepare|all>";
-/** Split into closed-set tokens. Returns null when any token is not a bare
- * lowercase word (unpaired/mismatched quotes, shell metacharacters, extra
- * paths, flags…), so the caller rejects with zero subprocess side effects. */
+export const THINKING_USAGE = "Usage: /mw thinking [show] [--global] | set <default|coding|review|research|vision|decide_prepare> " +
+    "<off|minimal|low|medium|high|xhigh|max> [--global] | clear <default|coding|review|research|vision|decide_prepare|all> [--global]";
+/** Split into closed-set tokens (bare lowercase words or the exact `--global`
+ * scope flag). Returns null when any token is outside that set (unpaired/
+ * mismatched quotes, shell metacharacters, extra paths, other flags…), so the
+ * caller rejects with zero subprocess side effects. */
 function tokenize(argsText) {
     const trimmed = argsText.trim();
     if (trimmed === "")
-        return [];
-    const parts = trimmed.split(/\s+/);
-    return parts.every((part) => TOKEN_RE.test(part)) ? parts : null;
+        return { parts: [], isGlobal: false };
+    const raw = trimmed.split(/\s+/);
+    let isGlobal = false;
+    const parts = [];
+    for (const token of raw) {
+        if (token === "--global") {
+            if (isGlobal)
+                return null;
+            isGlobal = true;
+            continue;
+        }
+        if (!TOKEN_RE.test(token))
+            return null;
+        parts.push(token);
+    }
+    return { parts, isGlobal };
 }
 /** Notify a runner result on the correct channel. A successful mutate appends
  * the next-spawn reminder (the launcher resolves thinking per spawn, so the
@@ -54,11 +68,13 @@ function report(ctx, action, result, mutate) {
         : notice, "info");
 }
 export async function runMwThinkingCommand(ctx, projectDir, argsText, runner = thinkingMw) {
-    const parts = tokenize(argsText);
-    if (parts === null) {
+    const parsed = tokenize(argsText);
+    if (parsed === null) {
         ctx.ui.notify(THINKING_USAGE, "warning");
         return;
     }
+    const { parts, isGlobal } = parsed;
+    const scopeArgs = isGlobal ? ["--global"] : [];
     // Bare `thinking` (parts === []) defaults to `show`.
     const action = parts.length === 0 ? "show" : parts[0];
     let args;
@@ -70,7 +86,7 @@ export async function runMwThinkingCommand(ctx, projectDir, argsText, runner = t
             ctx.ui.notify(`/mw thinking show takes no arguments. ${THINKING_USAGE}`, "warning");
             return;
         }
-        args = ["show"];
+        args = ["show", ...scopeArgs];
         mutate = false;
     }
     else if (action === "set") {
@@ -81,7 +97,7 @@ export async function runMwThinkingCommand(ctx, projectDir, argsText, runner = t
             ctx.ui.notify(`/mw thinking set needs <default|role> <level>. ${THINKING_USAGE}`, "warning");
             return;
         }
-        args = ["set", target, level];
+        args = ["set", target, level, ...scopeArgs];
         mutate = true;
     }
     else if (action === "clear") {
@@ -91,7 +107,7 @@ export async function runMwThinkingCommand(ctx, projectDir, argsText, runner = t
             ctx.ui.notify(`/mw thinking clear needs <default|role|all>. ${THINKING_USAGE}`, "warning");
             return;
         }
-        args = ["clear", target];
+        args = ["clear", target, ...scopeArgs];
         mutate = true;
     }
     else {

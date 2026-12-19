@@ -6,5 +6,5 @@ export declare const ALLOW_LEGACY_CODEX_LITE = true;
 export declare function isLegacyCodexLiteEnabled(): boolean;
 /** Only the MW Lite / legacy Codex PM bridge installs this adapter. A task
  * parameter or a document marker alone never changes the ordinary MW dispatch checks. */
-export declare function createCodexDispatchAdapter(agenticdocRoot: string, indexStore: IndexStore, expectedKey: string, expectedClaimId: string, cardType: "coding" | "review"): WorkerDispatchAdapter;
+export declare function createCodexDispatchAdapter(agenticdocRoot: string, indexStore: IndexStore, expectedKey: string, expectedClaimId: string, cardType: "coding" | "review" | "vision"): WorkerDispatchAdapter;
 //# sourceMappingURL=codex-pm-workflow.d.ts.map

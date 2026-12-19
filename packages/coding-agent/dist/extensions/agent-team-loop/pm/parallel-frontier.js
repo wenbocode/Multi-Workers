@@ -136,8 +136,40 @@ function parseInflightWriteFace(taskPath, opts) {
         return null;
     }
 }
+function readSupersededCardStems(agenticdocRoot, ownerKey) {
+    const superseded = new Set();
+    const replanDir = path.join(agenticdocRoot, ownerKey, "evidence", "replan");
+    let entries;
+    try {
+        entries = fs.readdirSync(replanDir, { withFileTypes: true });
+    }
+    catch {
+        return superseded;
+    }
+    for (const entry of entries) {
+        if (!entry.isFile() || !entry.name.toLowerCase().endsWith(".json"))
+            continue;
+        try {
+            const raw = JSON.parse(fs.readFileSync(path.join(replanDir, entry.name), "utf8"));
+            if (typeof raw !== "object" || raw === null)
+                continue;
+            const record = raw;
+            if ((record.state === "applied" || record.state === "publishing") &&
+                record.plan?.action !== "schedule" &&
+                typeof record.source?.card === "string" &&
+                record.source.card.trim()) {
+                superseded.add(normalizeStem(record.source.card));
+            }
+        }
+        catch {
+            // Ignore malformed/unrelated json files.
+        }
+    }
+    return superseded;
+}
 /** Return undispatched task-card stems under `<ownerKey>/tasks/` that are
  * immediately dispatchable in parallel right now (upfront mode only):
+ * - not superseded by a publishing/applied non-schedule replan
  * - all `depends_on` entries are already done
  * - no `write_face` overlap with any currently in-flight worker of `ownerKey`
  * - non-writeless cards without a declared `write_face` are treated as
@@ -163,6 +195,7 @@ export function computeReadyParallelCards(input) {
     if (cardFiles.length === 0)
         return [];
     const opts = resolveParseOptions(projectDir);
+    const supersededStems = readSupersededCardStems(agenticdocRoot, ownerKey);
     const dispatchedStems = new Set();
     const doneIds = new Set();
     const inFlightFaces = [];
@@ -216,6 +249,8 @@ export function computeReadyParallelCards(input) {
     }
     const ready = [];
     for (const card of cards) {
+        if (supersededStems.has(card.stem.toLowerCase()))
+            continue;
         if (dispatchedStems.has(card.stem.toLowerCase()))
             continue;
         const deps = parseCardDependsOn(card.text);

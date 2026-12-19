@@ -98,6 +98,17 @@ export function convertResponsesMessages(model, context, allowedToolCallProvider
     let msgIndex = 0;
     for (const msg of transformedMessages) {
         if (msg.role === "user") {
+            if (msg.openaiCompaction &&
+                msg.openaiCompaction.provider === model.provider &&
+                msg.openaiCompaction.baseUrl === model.baseUrl &&
+                msg.openaiCompaction.encryptedContent) {
+                messages.push({
+                    type: "compaction",
+                    encrypted_content: msg.openaiCompaction.encryptedContent,
+                    ...(msg.openaiCompaction.id ? { id: msg.openaiCompaction.id } : {}),
+                });
+                continue;
+            }
             if (typeof msg.content === "string") {
                 messages.push({
                     role: "user",

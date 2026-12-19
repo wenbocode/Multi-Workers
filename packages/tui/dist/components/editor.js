@@ -213,6 +213,7 @@ export class Editor {
     autocompleteList;
     autocompleteState = null;
     autocompletePrefix = "";
+    autocompleteUserNavigated = false;
     autocompleteMaxVisible = 5;
     autocompleteAbort;
     autocompleteDebounceTimer;
@@ -534,6 +535,7 @@ export class Editor {
                 return;
             }
             if (kb.matches(data, "tui.select.up") || kb.matches(data, "tui.select.down")) {
+                this.autocompleteUserNavigated = true;
                 this.autocompleteList.handleInput(data);
                 return;
             }
@@ -555,21 +557,33 @@ export class Editor {
             if (kb.matches(data, "tui.select.confirm")) {
                 const selected = this.autocompleteList.getSelectedItem();
                 if (selected && this.autocompleteProvider) {
-                    this.pushUndoSnapshot();
-                    this.lastAction = null;
-                    const result = this.autocompleteProvider.applyCompletion(this.state.lines, this.state.cursorLine, this.state.cursorCol, selected, this.autocompletePrefix);
-                    this.state.lines = result.lines;
-                    this.state.cursorLine = result.cursorLine;
-                    this.setCursorCol(result.cursorCol);
-                    if (this.autocompletePrefix.startsWith("/")) {
+                    const isSlashCommandName = this.autocompletePrefix.startsWith("/") && !this.autocompletePrefix.slice(1).includes("/");
+                    const typedCommand = isSlashCommandName ? this.autocompletePrefix.slice(1).toLowerCase() : "";
+                    const isUnselectedNonPrefixFuzzySlash = isSlashCommandName &&
+                        !this.autocompleteUserNavigated &&
+                        typedCommand.length > 0 &&
+                        !selected.value.toLowerCase().startsWith(typedCommand);
+                    if (isUnselectedNonPrefixFuzzySlash) {
                         this.cancelAutocomplete();
-                        // Fall through to submit
+                        // Fall through to submit the user's literal input without hijacking it
                     }
                     else {
-                        this.cancelAutocomplete();
-                        if (this.onChange)
-                            this.onChange(this.getText());
-                        return;
+                        this.pushUndoSnapshot();
+                        this.lastAction = null;
+                        const result = this.autocompleteProvider.applyCompletion(this.state.lines, this.state.cursorLine, this.state.cursorCol, selected, this.autocompletePrefix);
+                        this.state.lines = result.lines;
+                        this.state.cursorLine = result.cursorLine;
+                        this.setCursorCol(result.cursorCol);
+                        if (this.autocompletePrefix.startsWith("/")) {
+                            this.cancelAutocomplete();
+                            // Fall through to submit
+                        }
+                        else {
+                            this.cancelAutocomplete();
+                            if (this.onChange)
+                                this.onChange(this.getText());
+                            return;
+                        }
                     }
                 }
             }
@@ -1777,15 +1791,16 @@ export class Editor {
      * Matching is case-sensitive and checks item.value only.
      */
     getBestAutocompleteMatchIndex(items, prefix) {
-        if (!prefix)
+        const target = prefix.startsWith("/") && !prefix.slice(1).includes("/") ? prefix.slice(1) : prefix;
+        if (!target)
             return -1;
         let firstPrefixIndex = -1;
         for (let i = 0; i < items.length; i++) {
             const value = items[i].value;
-            if (value === prefix) {
+            if (value === target) {
                 return i; // Exact match always wins
             }
-            if (firstPrefixIndex === -1 && value.startsWith(prefix)) {
+            if (firstPrefixIndex === -1 && value.startsWith(target)) {
                 firstPrefixIndex = i;
             }
         }
@@ -1913,6 +1928,7 @@ export class Editor {
     }
     applyAutocompleteSuggestions(suggestions, state) {
         this.autocompletePrefix = suggestions.prefix;
+        this.autocompleteUserNavigated = false;
         this.autocompleteList = this.createAutocompleteList(suggestions.prefix, suggestions.items);
         const bestMatchIndex = this.getBestAutocompleteMatchIndex(suggestions.items, suggestions.prefix);
         if (bestMatchIndex >= 0) {
@@ -1933,6 +1949,7 @@ export class Editor {
         this.autocompleteState = null;
         this.autocompleteList = undefined;
         this.autocompletePrefix = "";
+        this.autocompleteUserNavigated = false;
     }
     cancelAutocomplete() {
         this.cancelAutocompleteRequest();

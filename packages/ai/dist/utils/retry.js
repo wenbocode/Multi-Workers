@@ -160,6 +160,23 @@ export async function retryAssistantCall(produce, policy, signal, callbacks) {
  * turn.
  */
 export const PROVIDER_RETRY_BOUNDARY_DIAGNOSTIC = "provider_retry_boundary";
+const OPENAI_COMPACTION_CONTEXT_UNAVAILABLE_PATTERN = buildProviderErrorPattern([
+    "compaction_context_unavailable",
+    "original upstream for this compacted conversation is unavailable",
+]);
+/**
+ * Returns true when an OpenAI Responses endpoint rejects a replayed server-compacted
+ * `encrypted_content` checkpoint because the original upstream that created it is no
+ * longer available (typically HTTP 409 `compaction_context_unavailable`).
+ *
+ * Blindly retrying the same payload cannot succeed; callers must drop the stale
+ * compaction checkpoint and resend uncompressed history or rebuild a textual summary.
+ */
+export function isOpenAICompactionContextUnavailableError(message) {
+    return (message.stopReason === "error" &&
+        typeof message.errorMessage === "string" &&
+        OPENAI_COMPACTION_CONTEXT_UNAVAILABLE_PATTERN.test(message.errorMessage));
+}
 /**
  * Classifies whether a failed assistant message looks like a transient provider
  * or transport error, so callers can decide if the last assistant turn should be
@@ -171,6 +188,8 @@ export const PROVIDER_RETRY_BOUNDARY_DIAGNOSTIC = "provider_retry_boundary";
  */
 export function isRetryableAssistantError(message) {
     if (message.stopReason !== "error" || !message.errorMessage)
+        return false;
+    if (isOpenAICompactionContextUnavailableError(message))
         return false;
     const boundary = message.diagnostics?.find((d) => d.type === PROVIDER_RETRY_BOUNDARY_DIAGNOSTIC && d.details?.outerRetryEligible === false);
     if (boundary)

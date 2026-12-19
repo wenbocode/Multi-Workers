@@ -9,6 +9,7 @@ export interface ParallelFrontierInput {
 }
 /** Return undispatched task-card stems under `<ownerKey>/tasks/` that are
  * immediately dispatchable in parallel right now (upfront mode only):
+ * - not superseded by a publishing/applied non-schedule replan
  * - all `depends_on` entries are already done
  * - no `write_face` overlap with any currently in-flight worker of `ownerKey`
  * - non-writeless cards without a declared `write_face` are treated as

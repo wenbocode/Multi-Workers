@@ -64,12 +64,22 @@ export const DISPATCH_ROLE_BY_TYPE = {
     // mw-decision-substitution W8, renamed W10: the type value is
     // `decide_prepare` (was `decision`; no alias kept).
     decide_prepare: "decide_prepare",
+    // mw-dual-ue-verify: dual-only UE verification runner.
+    "ue-verify": "review",
 };
 /** The role-level types the PM dispatch surface accepts (`type:` in task.md).
  * Every entry has a tool allowlist entry in worker-mode.ts. `rag-research` is
  * PM-dispatched here; the conductor refuses it on the Python side
  * (`conductor_dispatchable=False` in autopilot/dispatch.py). */
-export const DISPATCHABLE_TYPES = ["coding", "review", "research", "rag-research", "vision", "decide_prepare"];
+export const DISPATCHABLE_TYPES = [
+    "coding",
+    "review",
+    "research",
+    "rag-research",
+    "vision",
+    "decide_prepare",
+    "ue-verify",
+];
 /** Role for a declared task type (unknown -> coding, same as the Python chain). */
 export function roleForTaskType(taskType) {
     return DISPATCH_ROLE_BY_TYPE[taskType] ?? "coding";
@@ -87,8 +97,26 @@ export function modelValueCompatible(cli, value) {
         return workerCli === "pi";
     return CLI_EXECUTOR_PREFIXES.includes(prefix) && prefix === `${workerCli}_cli`;
 }
+export const GLOBAL_DISPATCH_ENV = "MW_GLOBAL_DISPATCH_YML";
+/** Built-in fallback dispatch defaults (mirror of packages/multi-workers/templates/dispatch.example.yml).
+ * Kept in sync with Python via automated parity tests. */
+export const BUILTIN_DISPATCH_MODELS = {
+    main: "toa/hy4-flash",
+    coding: "toa/hy4-flash",
+    research: "toa/hy4-flash",
+    review: "zhient/codex-auto-review",
+    vision: "toa/hy4",
+    decide_prepare: "toa/hy4-flash",
+};
+export const BUILTIN_DISPATCH_STRICT = false;
 function dispatchYmlPath(cwd) {
     return path.join(cwd, ".mw", "dispatch.yml");
+}
+export function globalDispatchYmlPath(homeDir) {
+    const override = process.env[GLOBAL_DISPATCH_ENV]?.trim();
+    if (override)
+        return override;
+    return path.join(homeDir ?? os.homedir(), ".mw", "dispatch.yml");
 }
 function isFrameworkProject(cwd) {
     // Gate on the mw init marker: the extension is globally installed, so a
@@ -114,28 +142,51 @@ export function recordWindowModel(cwd, model) {
         // to the per-cli default.
     }
 }
-/** Read the same worker model settings and role values as the launcher. */
-export function readDispatchModelConfig(cwd) {
-    const empty = { models: {}, strict: false };
+/** Parse one dispatch.yml file (fail-soft: missing or broken -> valid=false). */
+export function readDispatchModelConfigFile(filePath) {
+    const invalid = { models: {}, valid: false };
+    if (!fs.existsSync(filePath))
+        return invalid;
     try {
-        const config = parse(fs.readFileSync(dispatchYmlPath(cwd), "utf8"), { version: "1.1" });
-        if (!config || typeof config !== "object" || Array.isArray(config))
-            return empty;
+        const raw = fs.readFileSync(filePath, "utf8").replace(/^\uFEFF/, "");
+        const config = parse(raw, { version: "1.1" });
+        if (config === null || config === undefined)
+            return { models: {}, valid: true };
+        if (typeof config !== "object" || Array.isArray(config))
+            return invalid;
         const { models = {}, strict } = config;
         if (!models || typeof models !== "object" || Array.isArray(models))
-            return empty;
+            return invalid;
         const roles = new Set(["main", ...Object.values(DISPATCH_ROLE_BY_TYPE)]);
         const cleaned = {};
         for (const [role, value] of Object.entries(models)) {
             if (!roles.has(role) || typeof value !== "string" || !value.trim())
-                return empty;
+                return invalid;
             cleaned[role] = value.trim();
         }
-        return { models: cleaned, strict: strict === true };
+        return {
+            models: cleaned,
+            strict: typeof strict === "boolean" ? strict : undefined,
+            valid: true,
+        };
     }
     catch {
-        return empty;
+        return invalid;
     }
+}
+/** Read effective worker model settings across project > global (~/.mw/dispatch.yml) > builtin. */
+export function readDispatchModelConfig(cwd) {
+    const models = { ...BUILTIN_DISPATCH_MODELS };
+    let strict = BUILTIN_DISPATCH_STRICT;
+    for (const layerPath of [globalDispatchYmlPath(), dispatchYmlPath(cwd)]) {
+        const layer = readDispatchModelConfigFile(layerPath);
+        if (!layer.valid)
+            continue;
+        Object.assign(models, layer.models);
+        if (typeof layer.strict === "boolean")
+            strict = layer.strict;
+    }
+    return { models, strict };
 }
 /** One configured role's model, or null when unset. */
 export function readRoleModel(cwd, role) {

@@ -1,6 +1,7 @@
 import type { ModelRegistry } from "../../../core/model-registry.ts";
 import { type WorkerEntry, type WorkerStore } from "../shared/worker-store.ts";
 import { type WriteFaceRejectCode } from "../shared/write-face.ts";
+import { type ReplanEnvelopeLineage } from "./replan.ts";
 import { type ProductionRuntimeHost } from "./runtime-host-adapter.ts";
 export type ImageCapability = "yes" | "no" | "unknown";
 export interface ImageCapabilityFacts {
@@ -24,7 +25,7 @@ export interface DispatchTaskOptions {
             parentWorkerRun?: string;
         };
     };
-    publishCard?: () => void;
+    publishCard?: (lineage?: ReplanEnvelopeLineage) => void;
     signal?: AbortSignal;
     imageCapability?: ImageCapabilityLookup;
     /** Runtime catalog supplied by the PM window. UI wiring is owned by T30. */

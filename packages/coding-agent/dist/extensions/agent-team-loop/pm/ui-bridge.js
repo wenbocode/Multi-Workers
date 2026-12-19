@@ -20,7 +20,7 @@ import { formatHeartbeatAge, HEARTBEAT_STALE_MS, readTaskProgress } from "../sha
 import { isScratchKey, keyNameRefusal, normalizeKey, parseSyntheticClaim, RESERVED_INDEX_NAMES, syntheticClaimLive, } from "../shared/index-store.js";
 import { formatKeyGoalReanchor } from "../shared/key-goal.js";
 import { runConcurrencyCommand } from "../shared/model-concurrency-extension.js";
-import { buildMw, decideMw, doctorMw, findMwPy, getMwStatus, initMw, modelMw, PYTHON_EXE, partitionMw, pmStateMw, RAG_SUBCOMMANDS, ragMw, restartMw, serveStaleness, startMw, statsMw, stopMw, targetMw, ueDeployMw, updateEnvMw, } from "../shared/mw-runner.js";
+import { buildMw, decideMw, doctorMw, findMwPy, getMwStatus, initMw, launchSettingsMw, modelMw, PYTHON_EXE, partitionMw, pmStateMw, RAG_SUBCOMMANDS, ragMw, restartMw, serveStaleness, startMw, statsMw, stopMw, targetMw, ueDeployMw, updateEnvMw, } from "../shared/mw-runner.js";
 import { readLastProductSectionBody } from "../shared/output-sections.js";
 import { SCRATCH_WORKERS_KEY, workerTaskDir } from "../shared/paths.js";
 import { DOC_GATE_HINT, dispatchDocGaps, formatDocsBadge, readPhaseDocs } from "../shared/phase-docs.js";
@@ -36,7 +36,7 @@ import { classifyWriteTargetShape, judgeWriteTarget as judgeSharedWriteTarget, W
 import { RECOVERY_CONTRACT_HEADING, recoveryContractSection } from "../worker/output-sections.js";
 import { isSameOrUnder } from "../worker/read-scope.js";
 import { runPlanModeCommand } from "./plan-mode-command.js";
-import { registerReplanTool } from "./replan.js";
+import { registerReplanTool, validateContextRefsViaPython } from "./replan.js";
 import { registerTrim } from "./trim.js";
 // W1 (mw-worker-output-contract): shape classification and the basename
 // whitelist moved to the write-surface single source; these re-exports keep the
@@ -2528,6 +2528,33 @@ export function renderWriteFaceLine(entries) {
  * `dispatch.py::render_write_face_line` (a declared-but-empty section renders
  * the `-` undeclared marker; the block-list carrier is used when an entry
  * contains `,`). A card without the section keeps the pre-W-08 bytes. */
+export function validateContextRefs(agenticdocRoot, ownerKey, refs) {
+    return validateContextRefsViaPython(path.dirname(agenticdocRoot), ownerKey, refs);
+}
+function renderContextRefsSection(refs) {
+    if (!refs || refs.length === 0)
+        return "";
+    const bullets = refs.map((ref) => `- \`${ref}\``).join("\n");
+    return ("## 上游只读证据引用\n" +
+        "以下路径由宿主在 L0 派发时附加，仅作上游事实参考；与冻结任务卡冲突时一律以冻结任务卡为准，" +
+        `不得跳过 AC/FLOW/VC 或突破 \`write_face\`：\n${bullets}`);
+}
+function mergeRuntimeLineageHeader(frontmatter, lineage) {
+    if (!lineage)
+        return frontmatter;
+    const extra = [];
+    const upstream = lineage.upstreamRuns
+        .filter((item) => item.card && item.run_id)
+        .map((item) => `${item.card}=${item.run_id}`)
+        .join(", ");
+    if (upstream)
+        extra.push(`upstream_runs: ${upstream}`);
+    if (lineage.replanSourceRun)
+        extra.push(`replan_source_run: ${lineage.replanSourceRun}`);
+    if (extra.length === 0)
+        return frontmatter;
+    return `${frontmatter.replace(/\r?\n$/, "")}\n${extra.join("\n")}\n`;
+}
 function mergeCardHeader(frontmatter, cardPath, cardSha256, sections) {
     const header = frontmatter.replace(/\r?\n$/, "");
     const writeFaceEntries = cardWriteFaceEntries(sections);
@@ -2837,13 +2864,16 @@ export function writeDispatchTaskMd(deps, input) {
     if (input.card) {
         frontmatter = mergeCardHeader(frontmatter, input.card.headerPath, input.card.sha256, input.card.sections);
     }
+    frontmatter = mergeRuntimeLineageHeader(frontmatter, input.lineage);
     // T-08: merge chain end — the decision id is the last head line, so the
     // existing `card_path:` / `write_face:` positions other suites pin stay fixed.
     frontmatter = mergeDecisionHeader(frontmatter, input.decision);
     const taskDir = workerTaskDir(deps.agenticdocRoot, deps.ownerKey, input.taskKey);
     fs.mkdirSync(taskDir, { recursive: true });
     const taskMdPath = path.join(taskDir, "task.md");
-    const body = input.card ? applyCardSeedSections(input.body, input.card.sections) : input.body;
+    const seedBody = input.card ? applyCardSeedSections(input.body, input.card.sections) : input.body;
+    const refsSection = renderContextRefsSection(input.contextRefs);
+    const body = refsSection ? `${seedBody.trimEnd()}\n\n${refsSection}` : seedBody;
     const plain = `${frontmatter}\n${body}\n`;
     const content = input.injectWriteSurface ? applyWriteSurfaceContract(plain, input.type, input.writeScope) : plain;
     fs.writeFileSync(taskMdPath, content, "utf8");
@@ -2889,8 +2919,11 @@ lifecycleRun, dispatchAdapter, budgetHost) {
             decision_preparation: ASK_DECISION_PARAMETERS.properties.preparation,
             card_path: Type.String({
                 description: "REQUIRED. Path to the dispatch card (task book) this worker is generated from — relative to the repo root or absolute, e.g. '.agenticdoc/<key>/tasks/T-02-slug.md'. The card must carry the dispatch envelope (type + 上下文 / 要求 / 交付格式), the per-type extras (coding: 写入允许面/写入禁止面/验收命令/改动历史; research: 唯一证据文件; review: 审计目标/未覆盖面声明), and the seed minimum (a goal.md reference plus at least one path:line reference); an incomplete or missing card refuses the dispatch with zero side effects. The card's envelope, extras and context are injected as the seed (not an upper bound on what the worker may read) and recorded via card_path/card_sha256 in task.md for traceability. " +
-                    "For a worker successor, set parent_worker_run in the card header to the exact run_id from the PM terminal readback.",
+                    "For worker-deadline recovery or L1 amend cards, set parent_worker_run in the card header to the exact failed/timed-out run_id; ordinary depends_on successors do not set or hand-edit parent_worker_run (the host resolves upstream_runs automatically at dispatch).",
             }),
+            context_refs: Type.Optional(Type.Array(Type.String(), {
+                description: "Optional read-only evidence file paths under .agenticdoc/<key>/evidence/ (at most 5) to attach to the runtime envelope on L0 dispatch without editing frozen cards. Paths only — never overrides frozen card write_face, acceptance commands, or AC/FLOW/VC.",
+            })),
             description: Type.String({
                 description: "Full task description and instructions for the worker agent.",
             }),
@@ -2898,10 +2931,10 @@ lifecycleRun, dispatchAdapter, budgetHost) {
                 description: "Worker CLI: 'pi' (default for all task types incl. review/research), 'claude' (explicit override — requires claude credentials, fails per-task when missing), 'codex' (codex tasks).",
             })),
             model: Type.Optional(Type.String({
-                description: "Optional model override for this worker (e.g. 'timi/gpt-5.6-sol', or 'main' to escalate via .mw/window-model -> dispatch.yml models.main fallback). Use 'main' with model_reason for complex tasks (cross-system alignment, architecture judgment, synthesis, semantic repair, or high-coupling refactors); 'main' is allowed to escalate even in strict mode. For other overrides, a compatible configured role model takes priority in strict mode; otherwise a deviation from the configured role default requires model_reason. An equal value inherits the config.",
+                description: "Optional model override for this worker (e.g. 'timi/gpt-5.6-sol', or 'main' to escalate via .mw/window-model -> dispatch.yml models.main fallback). Default: OMIT to use the .mw/dispatch.yml role model. Escalate with 'main' + model_reason ONLY as a single-task escalation after the same target has already failed on the default role model due to model capability limits (not environment/resource blocks, retries, or routine reviews); subsequent tasks must fall back to the role default instead of staying on 'main'. 'main' is allowed to escalate even in strict mode. For other overrides, a compatible configured role model takes priority in strict mode; otherwise a deviation from the configured role default requires model_reason. An equal value inherits the config.",
             })),
             model_reason: Type.Optional(Type.String({
-                description: "Why this task deviates from the .mw/dispatch.yml role default. Required when model is set and the role has a configured default with a different value; recorded in task.md as model-reason.",
+                description: "Why this task deviates from the .mw/dispatch.yml role default. Required when model is set and the role has a configured default with a different value; for 'main', cite the prior default-model failure and specific capability gap. Recorded in task.md as model-reason.",
             })),
             type: Type.Optional(Type.String({
                 description: "Task type: 'coding' | 'review' | 'research' | 'rag-research' | 'vision' | 'decide_prepare'. Selects the dispatch.yml role (and the worker tool allowlist). Use 'vision' for tasks that must read image files (screenshots/mockups). Default: the task card's type, then the CLI default if undeclared.",
@@ -2917,7 +2950,7 @@ lifecycleRun, dispatchAdapter, budgetHost) {
             })),
         }),
         execute: async (_toolCallId, params, _signal, _onUpdate, _context) => {
-            const { task_key, decision_preparation, card_path, description, cli = "pi", model, model_reason, type, images, key, allow_foreign_write, } = params;
+            const { task_key, decision_preparation, card_path, context_refs, description, cli = "pi", model, model_reason, type, images, key, allow_foreign_write, } = params;
             // RAG dispatcher gate (VC-003): an unusable rag config (e.g. `enabled`
             // naming an undefined server) must refuse BEFORE any task.md is created
             // and before the queue row lands.
@@ -2937,6 +2970,10 @@ lifecycleRun, dispatchAdapter, budgetHost) {
             const refusal = adapted?.ok ? null : foreignLiveClaimRefusal(indexStore, ownerKey);
             if (refusal)
                 return { content: [{ type: "text", text: refusal }], details: undefined };
+            const contextRefsCheck = validateContextRefs(agenticdocRoot, ownerKey, context_refs);
+            if (!contextRefsCheck.ok) {
+                return { content: [{ type: "text", text: contextRefsCheck.reason }], details: undefined };
+            }
             const validCli = ["pi", "claude", "codex"];
             if (!validCli.includes(cli)) {
                 return {
@@ -3101,7 +3138,7 @@ lifecycleRun, dispatchAdapter, budgetHost) {
                 return { content: [{ type: "text", text: currentWorkflow.reason }], details: undefined };
             }
             let published = false;
-            const publish = () => {
+            const publish = (lineage) => {
                 writeDispatchTaskMd({ agenticdocRoot, ownerKey }, {
                     taskKey: task_key,
                     type: typeField,
@@ -3116,6 +3153,8 @@ lifecycleRun, dispatchAdapter, budgetHost) {
                     injectWriteSurface: writelessRole,
                     allowForeignWrite,
                     card: { headerPath: cardGate.headerPath, sha256: cardGate.sha256, sections: cardGate.sections },
+                    lineage,
+                    contextRefs: contextRefsCheck.refs,
                     // T-08/T-04c: the decision this dispatch ADOPTED (D-041). `suggest` and
                     // unavailable advice carry no decision, so the bytes stay pre-T-08.
                     decision: modelPlan.triage?.decision,
@@ -3518,9 +3557,19 @@ lifecycleRun) {
             let typeArg = "";
             let keyArg = "";
             let cardArg = "";
+            const contextRefsArg = [];
             let imagesArg;
             let allowForeignWriteArg = false;
-            while (["--card", "--model", "--type", "--reason", "--key", "--images", "--allow-foreign-write"].includes(parts[idx] ?? "")) {
+            while ([
+                "--card",
+                "--context-ref",
+                "--model",
+                "--type",
+                "--reason",
+                "--key",
+                "--images",
+                "--allow-foreign-write",
+            ].includes(parts[idx] ?? "")) {
                 const flag = parts[idx];
                 if (flag === "--allow-foreign-write") {
                     allowForeignWriteArg = true;
@@ -3535,6 +3584,8 @@ lifecycleRun) {
                 }
                 if (flag === "--card")
                     cardArg = value;
+                else if (flag === "--context-ref")
+                    contextRefsArg.push(value);
                 else if (flag === "--model")
                     model = value;
                 else if (flag === "--type")
@@ -3582,6 +3633,11 @@ lifecycleRun) {
             const crossKeyRefusal = foreignLiveClaimRefusal(indexStore, ownerKey);
             if (crossKeyRefusal) {
                 ctx.ui.notify(crossKeyRefusal, "warning");
+                return;
+            }
+            const contextRefsCheck = validateContextRefs(agenticdocRoot, ownerKey, contextRefsArg);
+            if (!contextRefsCheck.ok) {
+                ctx.ui.notify(contextRefsCheck.reason, "warning");
                 return;
             }
             const cardInput = { cardPath: cardArg, ownerKey, agenticdocRoot, projectDir };
@@ -3680,7 +3736,7 @@ lifecycleRun) {
             // DP-1 ledger + (on disagreement) the one PM wake for this dispatch.
             emitDispatchTriage(pi, agenticdocRoot, modelPlan.triage);
             let published = false;
-            const publish = () => {
+            const publish = (lineage) => {
                 writeDispatchTaskMd({ agenticdocRoot, ownerKey }, {
                     taskKey,
                     type: typeField,
@@ -3694,6 +3750,8 @@ lifecycleRun) {
                     injectWriteSurface: writelessRole,
                     allowForeignWrite: allowForeignWriteArg,
                     card: { headerPath: cardGate.headerPath, sha256: cardGate.sha256, sections: cardGate.sections },
+                    lineage,
+                    contextRefs: contextRefsCheck.refs,
                     // T-08/T-04c: the decision this dispatch ADOPTED (D-041). `suggest` and
                     // unavailable advice carry no decision, so the bytes stay pre-T-08.
                     decision: modelPlan.triage?.decision,
@@ -3921,9 +3979,24 @@ export function parseTargetSetFlags(parts) {
 export async function runMwTargetCommand(ctx, projectDir, argsText, runner = targetMw) {
     const parts = splitCommandLine(argsText);
     const action = parts[0] ?? "";
-    if (action === "show" || action === "clear" || action === "on" || action === "off") {
+    if (action === "show" || action === "clear" || action === "on" || action === "off" || action === "skills-sync") {
         const r = runner(projectDir, [action]);
         ctx.ui.notify(r.ok ? r.output || `mw target ${action}: ok` : `mw target ${action} failed: ${r.error}`, r.ok ? "info" : "error");
+        return;
+    }
+    if (action === "vcs") {
+        const rest = parts.slice(1);
+        if (rest.length === 0) {
+            const r = runner(projectDir, ["vcs"]);
+            ctx.ui.notify(r.ok ? r.output || "mw target vcs: ok" : `mw target vcs failed: ${r.error}`, r.ok ? "info" : "error");
+            return;
+        }
+        if (rest.length === 1 && ["p4", "git", "none", "local"].includes(rest[0] ?? "")) {
+            const r = runner(projectDir, ["vcs", rest[0]]);
+            ctx.ui.notify(r.ok ? r.output || `mw target vcs ${rest[0]}: ok` : `mw target vcs failed: ${r.error}`, r.ok ? "info" : "error");
+            return;
+        }
+        ctx.ui.notify("Usage: /mw target vcs [p4|git|none|local]", "warning");
         return;
     }
     if (action === "set") {
@@ -3945,11 +4018,11 @@ export async function runMwTargetCommand(ctx, projectDir, argsText, runner = tar
             : `mw target set failed: ${r.error}`, r.ok ? "info" : "error");
         return;
     }
-    ctx.ui.notify("Usage: /mw target show | set --game <dir> [--engine <dir>] [--vcs git|p4|none] [--uproject <file>] | clear | on | off", "warning");
+    ctx.ui.notify("Usage: /mw target show | vcs [p4|git|none|local] | set --game <dir> [--engine <dir>] [--vcs git|p4|none] [--uproject <file>] | clear | on | off | skills-sync", "warning");
 }
 /** /mw ue-deploy — closed argv forwarding; only execute needs explicit consent. */
 export async function runMwUeDeployCommand(ctx, projectDir, argsText, runner = ueDeployMw) {
-    const usage = "Usage: /mw ue-deploy diff|plan|history|execute [--cl <CL>] [--toolchain <name>] [--plan <id>] [--reconcile-from <history-id>] [--limit <N>] [--json] — execute requires --plan <id>";
+    const usage = "Usage: /mw ue-deploy diff|plan|history|execute [--cl <CL>] [--cl-desc <text>] [--branch <name>] [--stage] [--toolchain <name>] [--plan <id>] [--reconcile-from <history-id>] [--limit <N>] [--json] — execute requires --plan <id>";
     const args = splitCommandLine(argsText);
     const action = args[0] ?? "";
     if (!["diff", "plan", "history", "execute"].includes(action)) {
@@ -3959,9 +4032,9 @@ export async function runMwUeDeployCommand(ctx, projectDir, argsText, runner = u
     let plan;
     for (let i = 1; i < args.length; i++) {
         const flag = args[i] ?? "";
-        if (flag === "--json")
+        if (flag === "--json" || flag === "--stage")
             continue;
-        if (!["--cl", "--toolchain", "--plan", "--reconcile-from", "--limit"].includes(flag)) {
+        if (!["--cl", "--cl-desc", "--branch", "--toolchain", "--plan", "--reconcile-from", "--limit"].includes(flag)) {
             ctx.ui.notify(`${usage}\nUnexpected argument: ${flag}`, "warning");
             return;
         }
@@ -3985,7 +4058,7 @@ export async function runMwUeDeployCommand(ctx, projectDir, argsText, runner = u
         }
         let confirmed;
         try {
-            confirmed = await ctx.ui.confirm("/mw ue-deploy execute", `确认执行部署？\nControl root: ${projectDir}\nPlan id: ${plan}\n会部署到游戏根、验证、加入 CL、不提交；需要你本人明确确认。`, { timeout: 60_000 });
+            confirmed = await ctx.ui.confirm("/mw ue-deploy execute", `确认执行部署？\nControl root: ${projectDir}\nPlan id: ${plan}\n会部署到游戏根、执行工具链验证并按配置的 VCS 模式（p4/git/none）处理变更，绝不自动提交；需要你本人明确确认。`, { timeout: 60_000 });
         }
         catch (error) {
             ctx.ui.notify(`mw ue-deploy execute: 确认对话框异常: ${error instanceof Error ? error.message : String(error)}；未执行部署`, "error");
@@ -4073,10 +4146,13 @@ export async function runMwPartitionCommand(ctx, projectDir, argsText, runner = 
  * chain (mw-model-fallback-cli); the window face takes effect on the next
  * worker spawn too, since the launcher reads the chain per spawn. */
 export async function runMwModelCommand(ctx, projectDir, argsText, runner = modelMw) {
-    const parts = splitCommandLine(argsText);
+    const rawParts = splitCommandLine(argsText);
+    const isGlobal = rawParts.includes("--global");
+    const parts = rawParts.filter((p) => p !== "--global");
+    const scopeArgs = isGlobal ? ["--global"] : [];
     const action = parts[0] ?? "show";
     if (action === "show") {
-        const r = runner(projectDir, ["show"]);
+        const r = runner(projectDir, ["show", ...scopeArgs]);
         ctx.ui.notify(r.ok ? r.output || "mw model show: ok" : `mw model show failed: ${r.error}`, r.ok ? "info" : "error");
         return;
     }
@@ -4084,7 +4160,7 @@ export async function runMwModelCommand(ctx, projectDir, argsText, runner = mode
         const role = parts[1];
         const value = parts[2];
         if (!role || !value || parts.length > 3) {
-            ctx.ui.notify("Usage: /mw model set <role> <prefix/model> — roles: main, coding, review, research, vision, decide_prepare (e.g. /mw model set review timi/gpt-5.6-sol)", "warning");
+            ctx.ui.notify("Usage: /mw model set <role> <prefix/model> [--global] — roles: main, coding, review, research, vision, decide_prepare (e.g. /mw model set review timi/gpt-5.6-sol)", "warning");
             return;
         }
         // Earliest catch for a bad id (design D-010): a prefixed value names its
@@ -4096,7 +4172,7 @@ export async function runMwModelCommand(ctx, projectDir, argsText, runner = mode
             ctx.ui.notify(validation.message, "error");
             return;
         }
-        const r = runner(projectDir, ["set", role, value]);
+        const r = runner(projectDir, ["set", role, value, ...scopeArgs]);
         ctx.ui.notify(r.ok
             ? `${r.output}\nWorker roles apply on the next spawn (no serve restart); main applies at the next window start.`
             : `mw model set failed: ${r.error}`, r.ok ? "info" : "error");
@@ -4105,20 +4181,20 @@ export async function runMwModelCommand(ctx, projectDir, argsText, runner = mode
     if (action === "clear") {
         const role = parts[1];
         if (!role || parts.length > 2) {
-            ctx.ui.notify("Usage: /mw model clear <role|all>", "warning");
+            ctx.ui.notify("Usage: /mw model clear <role|all> [--global]", "warning");
             return;
         }
-        const r = runner(projectDir, ["clear", role]);
+        const r = runner(projectDir, ["clear", role, ...scopeArgs]);
         ctx.ui.notify(r.ok ? r.output || "mw model clear: ok" : `mw model clear failed: ${r.error}`, r.ok ? "info" : "error");
         return;
     }
     if (action === "strict") {
         const mode = parts[1];
         if ((mode !== "on" && mode !== "off") || parts.length !== 2) {
-            ctx.ui.notify("Usage: /mw model strict <on|off>", "warning");
+            ctx.ui.notify("Usage: /mw model strict <on|off> [--global]", "warning");
             return;
         }
-        const r = runner(projectDir, [action, mode]);
+        const r = runner(projectDir, [action, mode, ...scopeArgs]);
         ctx.ui.notify(r.ok ? r.output || `mw model strict: ${mode}` : `mw model strict failed: ${r.error}`, r.ok ? "info" : "error");
         return;
     }
@@ -4128,21 +4204,50 @@ export async function runMwModelCommand(ctx, projectDir, argsText, runner = mode
         const chain = parts[2];
         if (!taskType || (expectsChain && (!chain || parts.length > 3)) || (!expectsChain && parts.length > 2)) {
             ctx.ui.notify(expectsChain
-                ? "Usage: /mw model set-fallback <task-type> <prefix/model[,prefix/model...]> - 1..4 models, tried in order (e.g. /mw model set-fallback review timi/deepseek-v4.1-flash,zai/glm-5.3)"
-                : "Usage: /mw model clear-fallback <task-type>", "warning");
+                ? "Usage: /mw model set-fallback <task-type> <prefix/model[,prefix/model...]> [--global] - 1..4 models, tried in order (e.g. /mw model set-fallback review timi/deepseek-v4.1-flash,zai/glm-5.3)"
+                : "Usage: /mw model clear-fallback <task-type> [--global]", "warning");
             return;
         }
         // Thin wrapper: Python owns role/schema validation (same as set/clear).
-        const args = expectsChain ? [action, taskType, chain] : [action, taskType];
+        const args = expectsChain ? [action, taskType, chain, ...scopeArgs] : [action, taskType, ...scopeArgs];
         const r = runner(projectDir, args);
         ctx.ui.notify(r.ok ? r.output || `mw model ${action}: ok` : `mw model ${action} failed: ${r.error}`, r.ok ? "info" : "error");
         return;
     }
-    ctx.ui.notify("Usage: /mw model show | set <role> <prefix/model> | clear <role|all> | strict <on|off> | set-fallback <task-type> <chain> | clear-fallback <task-type>", "warning");
+    ctx.ui.notify("Usage: /mw model show [--global] | set <role> <prefix/model> [--global] | clear <role|all> [--global] | strict <on|off> [--global] | set-fallback <task-type> <chain> [--global] | clear-fallback <task-type> [--global]", "warning");
+}
+/** /mw settings — open local Web UI for editing global (~/.mw/dispatch.yml) and project settings. */
+export async function runMwSettingsCommand(ctx, projectDir, argsText, runner = launchSettingsMw) {
+    const parts = splitCommandLine(argsText);
+    const forwarded = [];
+    for (let i = 0; i < parts.length; i++) {
+        const token = parts[i];
+        if (token === "--global") {
+            forwarded.push("--scope", "global");
+            continue;
+        }
+        if (token === "--project") {
+            forwarded.push("--scope", "project");
+            continue;
+        }
+        if (token === "--no-open") {
+            forwarded.push("--no-open");
+            continue;
+        }
+        if (token === "--port" && parts[i + 1] && /^\d+$/.test(parts[i + 1])) {
+            forwarded.push("--port", parts[i + 1]);
+            i++;
+            continue;
+        }
+        ctx.ui.notify("Usage: /mw settings [--global|--project] [--port <port>] [--no-open]", "warning");
+        return;
+    }
+    const r = runner(projectDir, forwarded);
+    ctx.ui.notify(r.ok ? r.output || "MW Settings Web UI started." : `mw settings failed: ${r.error}`, r.ok ? "info" : "error");
 }
 /** /mw command description (exported so the registration test can assert the
  * RAG branch stays documented — VC-311). */
-export const MW_COMMAND_DESCRIPTION = "Control mw: context / concurrency / proxy / build / init / start / stop / restart / status / version / runtime / doctor / update / target / ue-deploy / partition / ue-continue-develop-frame install / model / thinking / plan / decide / rag / stats / pm-state compact / run-detached / ack / trim [task] / replan [task] / issue (report|retry|status|update|reply|bind), dev inbox [id]";
+export const MW_COMMAND_DESCRIPTION = "Control mw: settings / context / concurrency / proxy / build / init / start / stop / restart / status / version / runtime / doctor / update / target / ue-deploy / partition / ue-continue-develop-frame install / model / thinking / plan / decide / rag / stats / pm-state compact / run-detached / ack / trim [task] / replan [task] / issue (report|retry|status|update|reply|bind), dev inbox [id]";
 const loadedExtension = (() => {
     try {
         const file = fileURLToPath(import.meta.url);
@@ -5503,6 +5608,10 @@ export function registerMwCommands(pi, projectDir, workerStore, ackStore, watch,
                 // Partition-workspace config (mw.py partition set/show/clear/on/off) —
                 // thin wrapper, Python stays the single source of parsing and validation.
                 await runMwPartitionCommand(ctx, projectDir, trimmed.slice(sub.length).trim());
+                return;
+            }
+            if (sub === "settings") {
+                await runMwSettingsCommand(ctx, projectDir, trimmed.slice(sub.length).trim());
                 return;
             }
             if (sub === "thinking") {

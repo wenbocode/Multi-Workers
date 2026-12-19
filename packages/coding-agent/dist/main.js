@@ -403,7 +403,10 @@ async function promptForMissingSessionCwd(issue, settingsManager) {
 }
 export async function main(args, options) {
     resetTimings();
-    const extensionFactories = [...builtInExtensions, ...(options?.extensionFactories ?? [])];
+    const noBuiltinExtensions = args.includes("--no-builtin-extensions");
+    const extensionFactories = noBuiltinExtensions
+        ? [...(options?.extensionFactories ?? [])]
+        : [...builtInExtensions, ...(options?.extensionFactories ?? [])];
     const offlineMode = args.includes("--offline") || isTruthyEnvFlag(process.env.PI_OFFLINE);
     if (offlineMode) {
         process.env.PI_OFFLINE = "1";

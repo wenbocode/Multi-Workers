@@ -5,14 +5,19 @@
  * and after compaction the session is reloaded.
  */
 import type { AgentMessage, StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
-import { type RetryCallbacks, type RetryPolicy } from "@earendil-works/pi-ai";
+import { type OpenAIResponsesCompactionState, type RetryCallbacks, type RetryPolicy } from "@earendil-works/pi-ai";
 import type { AssistantMessage, Context, Model, SimpleStreamOptions, Usage } from "@earendil-works/pi-ai/compat";
 import { type SessionEntry } from "../session-manager.ts";
+import { type CompactionContextPrefix, type CompactionStrategy } from "./compaction-modes.ts";
 import { type FileOperations } from "./utils.ts";
 /** Details stored in CompactionEntry.details for file tracking */
 export interface CompactionDetails {
     readFiles: string[];
     modifiedFiles: string[];
+    /** Compaction strategy that produced this summary, when recorded. */
+    strategy?: CompactionStrategy;
+    /** Opaque OpenAI Responses `/responses/compact` state when produced by B2. */
+    openaiCompaction?: OpenAIResponsesCompactionState;
 }
 /** Result from compact() - SessionManager adds uuid/parentUuid when saving */
 export interface CompactionResult<T = unknown> {
@@ -124,14 +129,22 @@ export interface CompactionPreparation {
     fileOps: FileOperations;
     /** Compaction settions from settings.jsonl	*/
     settings: CompactionSettings;
+    /** Set by extensions when compaction routes to a different model/provider than the task model. */
+    heterogeneousCompactModel?: boolean;
 }
-export declare function prepareCompaction(pathEntries: SessionEntry[], settings: CompactionSettings): CompactionPreparation | undefined;
 /**
- * Generate summaries for compaction using prepared data.
- * Returns CompactionResult - SessionManager adds uuid/parentUuid when saving.
- *
- * @param preparation - Pre-calculated preparation from prepareCompaction()
- * @param customInstructions - Optional custom focus for the summary
+ * Returns true if the active session branch contains any OpenAI `/responses/compact`
+ * opaque checkpoint entry.
  */
-export declare function compact(preparation: CompactionPreparation, model: Model<any>, apiKey: string | undefined, headers?: Record<string, string>, customInstructions?: string, signal?: AbortSignal, thinkingLevel?: ThinkingLevel, streamFn?: StreamFn, env?: Record<string, string>, retry?: RetryPolicy, callbacks?: RetryCallbacks): Promise<CompactionResult>;
+export declare function hasOpenAICompactionEntry(pathEntries: readonly SessionEntry[]): boolean;
+/**
+ * Strip OpenAI `/responses/compact` entries from a root-to-leaf session branch while
+ * relinking `parentId` pointers so the returned slice remains a valid, unbroken path
+ * for `buildSessionContext()` and `prepareCompaction()`.
+ *
+ * Earlier non-opaque textual compaction entries are preserved.
+ */
+export declare function stripOpenAICompactionEntries(pathEntries: readonly SessionEntry[]): SessionEntry[];
+export declare function prepareCompaction(pathEntries: SessionEntry[], settings: CompactionSettings): CompactionPreparation | undefined;
+export declare function compact(preparation: CompactionPreparation, model: Model<any>, apiKey: string | undefined, headers?: Record<string, string>, customInstructions?: string, signal?: AbortSignal, thinkingLevel?: ThinkingLevel, streamFn?: StreamFn, env?: Record<string, string>, retry?: RetryPolicy, callbacks?: RetryCallbacks, inContextPrefix?: CompactionContextPrefix): Promise<CompactionResult>;
 //# sourceMappingURL=compaction.d.ts.map

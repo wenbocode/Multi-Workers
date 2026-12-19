@@ -613,8 +613,9 @@ function mapThinkingLevelToEffort(model, level) {
 export const streamSimple = (model, context, options) => {
     assertRequestAuth(model.provider, options?.apiKey, options?.headers);
     const base = buildBaseOptions(model, context, options, options?.apiKey);
+    const toolChoice = options?.toolChoice;
     if (!options?.reasoning) {
-        return stream(model, context, { ...base, thinkingEnabled: false });
+        return stream(model, context, { ...base, thinkingEnabled: false, toolChoice });
     }
     // For models with adaptive thinking: use an effort level.
     // For older models: use budget-based thinking.
@@ -624,6 +625,7 @@ export const streamSimple = (model, context, options) => {
             ...base,
             thinkingEnabled: true,
             effort,
+            toolChoice,
         });
     }
     // Undefined means the caller did not request an output cap; let the helper use the model cap.
@@ -635,6 +637,7 @@ export const streamSimple = (model, context, options) => {
         maxTokens,
         thinkingEnabled: true,
         thinkingBudgetTokens: Math.min(adjusted.thinkingBudget, Math.max(0, maxTokens - 1024)),
+        toolChoice,
     });
 };
 function isOAuthToken(apiKey) {

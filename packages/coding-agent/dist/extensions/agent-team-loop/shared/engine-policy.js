@@ -9,6 +9,7 @@ export function engineBuildArtifactRoots(engineRoot) {
         path.join(engineRoot, "Engine", "Saved"),
         path.join(engineRoot, "Engine", "DerivedDataCache"),
         path.join(engineRoot, "Engine", "Programs", "UnrealBuildTool"),
+        path.join(engineRoot, "Engine", "Programs", "AutomationTool", "Saved"),
         ...["Win64", "Linux", "LinuxArm64", "Mac", "DotNET"].map((platform) => path.join(engineRoot, "Engine", "Binaries", platform)),
     ];
 }

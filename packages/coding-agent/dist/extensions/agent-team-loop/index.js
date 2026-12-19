@@ -1,5 +1,6 @@
 import * as path from "node:path";
 import { initiatorRoleFromWorkerTask, registerAskDecisionTool } from "./pm/decision-tool.js";
+import { registerGoalCommand } from "./pm/goal-command.js";
 import { registerSubmitDecisionHandoffTool } from "./pm/host-submit.js";
 import { pmActivate } from "./pm/pm-orchestrator.js";
 import { registerAbsorbDecisionPreparation, registerRestrictedPrepareWorker, restrictedPrepareEnvelope, } from "./pm/prepare-tool.js";
@@ -13,6 +14,7 @@ import { registerModelConcurrency } from "./shared/model-concurrency-extension.j
 import { controlRootFromTaskPath } from "./shared/paths.js";
 import { registerProtectedConfigGuard } from "./shared/protected-config.js";
 import { registerToa } from "./shared/toa-provider.js";
+import { registerUserEnvGuard } from "./shared/user-env-guard.js";
 import { registerWorkspaceEngineGuard } from "./shared/workspace-engine-guard.js";
 import { registerWorktreeJunctionGuard } from "./shared/worktree-junction-guard.js";
 import { registerDecisionSignoffGuard, registerXkeyGateGuard } from "./shared/xkey-gate-guard.js";
@@ -47,6 +49,11 @@ async function compose(pi) {
     // register the listener. Hard block on write/edit/bash targeting the
     // protected agent config; reads pass through.
     registerProtectedConfigGuard(pi);
+    // Persistent host user/machine environment guard (2026-12-07 incident:
+    // ephemeral DOTNET_CLI_HOME runs appended 46 temporary .dotnet\tools entries
+    // to HKCU\Environment\Path, causing Windows to drop User Path after reboot).
+    // Registered in EVERY mode — PM, worker, and interactive windows.
+    registerUserEnvGuard(pi);
     // XKEY gate-dir guard (xkey-repair-mechanism D-008, AC-004): gate files
     // (.agenticdoc/_autopilot/gates/**) are the human-answer channel, so the
     // agent tool layer is refused (write/edit/bash, fail-closed) while reads
@@ -124,6 +131,7 @@ async function compose(pi) {
             runtimeHost: host.adapterHooks(),
         });
         pmActivate(pi, projectDir, host, submitHandle);
+        registerGoalCommand(pi, projectDir);
         registerSpecGoalCommand(pi, projectDir);
         // PM branch: the SAME entry, with the structural `pm` role. The PM is the
         // only initiator of dp2 (主动 checkpoint) and of the dp25 sign-off material

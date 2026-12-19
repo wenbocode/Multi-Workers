@@ -30,6 +30,7 @@ export interface Args {
     noBuiltinTools?: boolean;
     extensions?: string[];
     noExtensions?: boolean;
+    noBuiltinExtensions?: boolean;
     print?: boolean;
     export?: string;
     noSkills?: boolean;

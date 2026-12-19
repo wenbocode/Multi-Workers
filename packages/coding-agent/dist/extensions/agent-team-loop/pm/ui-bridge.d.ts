@@ -9,6 +9,7 @@ import { type PmStateClaimSyncResult } from "../shared/pm-state-claim.ts";
 import { type RunDetachedOptions, type RunDetachedResult } from "../shared/run-detached.ts";
 import type { WorkerEntry, WorkerStatus, WorkerStore } from "../shared/worker-store.ts";
 import { type WriteTargetShape } from "../shared/write-surface.ts";
+import { type ReplanEnvelopeLineage } from "./replan.ts";
 export { classifyWriteTargetShape, type WriteTargetShape } from "../shared/write-surface.ts";
 import { captureDecisionTaskState, type TaskStateSnapshot } from "./decision-task-state.ts";
 import { type DecisionLifecycleEnvelope, type LifecycleRunner } from "./decision-tool.ts";
@@ -813,6 +814,23 @@ export declare function cardWriteFaceEntries(sections: CardSections): string[] |
  * `entries` is non-empty by contract — the caller writes `write_face: -` for a
  * declared-but-empty face. */
 export declare function renderWriteFaceLine(entries: readonly string[]): string;
+/** Merge the bare `card_path:` / `card_sha256:` / `envelope_producer:` header
+ * lines into the same header region as `type:` (no `---` fence — the live PM
+ * convention). The identity line is appended last so the existing
+ * `card_path:` / `card_sha256:` line positions other suites pin stay fixed.
+ *
+ * W-08 (D-001): when the card declares a `## 写入允许面` section, its entries
+ * are rendered as the task.md `write_face:` head line, byte-identical to
+ * `dispatch.py::render_write_face_line` (a declared-but-empty section renders
+ * the `-` undeclared marker; the block-list carrier is used when an entry
+ * contains `,`). A card without the section keeps the pre-W-08 bytes. */
+export declare function validateContextRefs(agenticdocRoot: string, ownerKey: string, refs: string[] | undefined): {
+    ok: true;
+    refs: string[];
+} | {
+    ok: false;
+    reason: string;
+};
 /**
  * Normalize a dispatch's card reference to the key-relative `tasks/<name>.md`
  * form the traceability audit (T-06 `card_audit.py`) reads. A card outside the
@@ -973,6 +991,10 @@ export declare function writeDispatchTaskMd(deps: {
     /** `l2_read_byte_cap` value from `claimBudgetCaps`, same rule as
      * {@link readFileCap}. */
     readByteCap?: number;
+    /** Host-resolved runtime lineage (upstream completed runs + replan source). */
+    lineage?: ReplanEnvelopeLineage;
+    /** Validated read-only L0 dispatch evidence paths under `.agenticdoc/<key>/evidence/`. */
+    contextRefs?: string[];
 }): {
     ok: true;
     path: string;
@@ -1088,9 +1110,11 @@ export declare function runMwPartitionCommand(ctx: ExtensionCommandContext, proj
  * chain (mw-model-fallback-cli); the window face takes effect on the next
  * worker spawn too, since the launcher reads the chain per spawn. */
 export declare function runMwModelCommand(ctx: ExtensionCommandContext, projectDir: string, argsText: string, runner?: (projectDir: string, args: string[]) => MwCliResult): Promise<void>;
+/** /mw settings — open local Web UI for editing global (~/.mw/dispatch.yml) and project settings. */
+export declare function runMwSettingsCommand(ctx: ExtensionCommandContext, projectDir: string, argsText: string, runner?: (projectDir: string, args: string[]) => MwCliResult): Promise<void>;
 /** /mw command description (exported so the registration test can assert the
  * RAG branch stays documented — VC-311). */
-export declare const MW_COMMAND_DESCRIPTION = "Control mw: context / concurrency / proxy / build / init / start / stop / restart / status / version / runtime / doctor / update / target / ue-deploy / partition / ue-continue-develop-frame install / model / thinking / plan / decide / rag / stats / pm-state compact / run-detached / ack / trim [task] / replan [task] / issue (report|retry|status|update|reply|bind), dev inbox [id]";
+export declare const MW_COMMAND_DESCRIPTION = "Control mw: settings / context / concurrency / proxy / build / init / start / stop / restart / status / version / runtime / doctor / update / target / ue-deploy / partition / ue-continue-develop-frame install / model / thinking / plan / decide / rag / stats / pm-state compact / run-detached / ack / trim [task] / replan [task] / issue (report|retry|status|update|reply|bind), dev inbox [id]";
 /** Lines of `mw rag` output shown before truncation (D-307): the notify channel
  * is narrow, and `rag list` / `rag audit` outputs can be long. */
 export declare const RAG_OUTPUT_MAX_LINES = 30;

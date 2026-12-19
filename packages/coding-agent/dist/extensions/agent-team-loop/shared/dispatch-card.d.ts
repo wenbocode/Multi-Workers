@@ -100,7 +100,7 @@ export declare const TYPE_EXTRA_SECTIONS: Readonly<Record<string, readonly strin
  * `test/suite/dispatch-recovery-terminal.test.ts`. Adding a role means changing
  * this tuple once.
  */
-export declare const DISPATCH_TYPE_VOCABULARY: readonly ["coding", "review", "research", "rag-research", "vision", "decide_prepare", "verifier", "reviewer", "repair", "phase-writer", "roadmap-writer", "codex"];
+export declare const DISPATCH_TYPE_VOCABULARY: readonly ["coding", "review", "research", "rag-research", "vision", "decide_prepare", "ue-verify", "verifier", "reviewer", "repair", "phase-writer", "roadmap-writer", "codex"];
 /** Is `type` part of the single-source dispatch vocabulary? */
 export declare function isKnownDispatchType(type: string): boolean;
 /**

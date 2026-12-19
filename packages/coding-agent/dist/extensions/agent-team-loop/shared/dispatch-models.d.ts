@@ -21,17 +21,29 @@ export declare const DISPATCH_ROLE_BY_TYPE: Record<string, string>;
  * Every entry has a tool allowlist entry in worker-mode.ts. `rag-research` is
  * PM-dispatched here; the conductor refuses it on the Python side
  * (`conductor_dispatchable=False` in autopilot/dispatch.py). */
-export declare const DISPATCHABLE_TYPES: readonly ["coding", "review", "research", "rag-research", "vision", "decide_prepare"];
+export declare const DISPATCHABLE_TYPES: readonly ["coding", "review", "research", "rag-research", "vision", "decide_prepare", "ue-verify"];
 /** Role for a declared task type (unknown -> coding, same as the Python chain). */
 export declare function roleForTaskType(taskType: string): string;
 /** Whether the model can be applied without changing the worker's CLI. */
 export declare function modelValueCompatible(cli: string, value: string): boolean;
+export declare const GLOBAL_DISPATCH_ENV = "MW_GLOBAL_DISPATCH_YML";
+/** Built-in fallback dispatch defaults (mirror of packages/multi-workers/templates/dispatch.example.yml).
+ * Kept in sync with Python via automated parity tests. */
+export declare const BUILTIN_DISPATCH_MODELS: Readonly<Record<string, string>>;
+export declare const BUILTIN_DISPATCH_STRICT = false;
+export declare function globalDispatchYmlPath(homeDir?: string): string;
 /** Record the current window model for the launcher's inheritance chain
  * (.mw/window-model, "prefix/model-id", last writer wins). No-op outside
  * framework projects or for providers outside the mapped namespace (an
  * unmapped provider would be an inert value on the Python side anyway). */
 export declare function recordWindowModel(cwd: string, model: Model<any> | undefined): void;
-/** Read the same worker model settings and role values as the launcher. */
+/** Parse one dispatch.yml file (fail-soft: missing or broken -> valid=false). */
+export declare function readDispatchModelConfigFile(filePath: string): {
+    models: Record<string, string>;
+    strict?: boolean;
+    valid: boolean;
+};
+/** Read effective worker model settings across project > global (~/.mw/dispatch.yml) > builtin. */
 export declare function readDispatchModelConfig(cwd: string): {
     models: Record<string, string>;
     strict: boolean;

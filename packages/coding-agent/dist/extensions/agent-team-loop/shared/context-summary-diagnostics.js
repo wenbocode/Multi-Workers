@@ -16,10 +16,18 @@ const ERROR_TYPES = [
     ["unsupported_model", "model"],
     ["invalid_json", "request_format"],
     ["invalid_message", "request_format"],
+    ["overloaded_error", "overloaded"],
+    ["server_error", "server_error"],
+    ["internal_error", "server_error"],
+    ["service_unavailable", "server_error"],
+    ["UND_ERR_HEADERS_TIMEOUT", "timeout"],
+    ["UND_ERR_BODY_TIMEOUT", "timeout"],
+    ["UND_ERR_CONNECT_TIMEOUT", "timeout"],
+    ["ETIMEDOUT", "timeout"],
     ["ECONNRESET", "network"],
     ["ECONNREFUSED", "network"],
-    ["ETIMEDOUT", "network"],
     ["ENOTFOUND", "network"],
+    ["EAI_AGAIN", "network"],
 ];
 function dataField(value, field) {
     if (typeof value !== "object" || value === null)
@@ -65,7 +73,7 @@ export function projectSummaryFailure(value) {
         texts.push(value.slice(0, 4096));
     // Only explicit status syntax counts, never a bare number in a task or URL.
     for (const text of texts) {
-        const match = /^(?:HTTP(?: error)?\s+([1-5]\d{2})\b|([1-5]\d{2})(?=:| status code\b)|(?:(?:Azure )?OpenAI )?API error\s*\(([1-5]\d{2})\))/.exec(text);
+        const match = /^(?:HTTP(?:\/[\d.]+)?(?: error)?\s+([1-5]\d{2})\b|([1-5]\d{2})(?=:| status code\b|\s+\{|\s+(?:Bad Request|Unauthorized|Forbidden|Not Found|Request Timeout|Too Many Requests|Internal Server Error|Bad Gateway|Service Unavailable|Gateway Timeout|Overloaded)\b)|(?:(?:Azure )?OpenAI )?API error\s*\(([1-5]\d{2})\))/i.exec(text);
         if (httpStatus === undefined && match)
             httpStatus = Number(match[1] ?? match[2] ?? match[3]);
     }
@@ -84,8 +92,17 @@ export function projectSummaryFailure(value) {
         return { category: "auth", ...status };
     if (/\b(?:maximum context length|context window exceeded)\b/i.test(text))
         return { category: "context", ...status };
-    if (/\b(?:fetch failed|network error|socket hang up|connection refused)\b/i.test(text))
+    if (/\b(?:timed? out|timeout)\b/i.test(text) || httpStatus === 408 || httpStatus === 504 || httpStatus === 524)
+        return { category: "timeout", ...status };
+    if (/\b(?:overloaded|ResourceExhausted)\b/i.test(text) || httpStatus === 529)
+        return { category: "overloaded", ...status };
+    if (/\b(?:ended without|stream ended before|terminated|other side closed|socket connection was closed|http2 request did not get a response|websocket.?closed|websocket.?error)\b/i.test(text))
+        return { category: "stream_drop", ...status };
+    if (/\b(?:fetch failed|network.?error|socket hang up|connection.?refused|connection.?error|connection.?lost|getaddrinfo|upstream.?connect|reset before headers)\b/i.test(text))
         return { category: "network", ...status };
+    if (/\b(?:internal server error|service.?unavailable|bad gateway|server.?error|internal.?error)\b/i.test(text) ||
+        (httpStatus !== undefined && httpStatus >= 500 && httpStatus <= 599))
+        return { category: "server_error", ...status };
     if (httpStatus === 400) {
         if (/\b(?:unsupported|invalid|unknown|unrecognized|missing|required)\s+(?:parameter|argument|value)\b/i.test(text))
             return { category: "parameter", ...status };
@@ -95,6 +112,8 @@ export function projectSummaryFailure(value) {
             return { category: "request_format", ...status };
         return { category: "bad_request", ...status };
     }
+    if (/\bprovider.?returned.?error\b/i.test(text))
+        return { category: "provider_error", ...status };
     return { category: "unknown", ...status };
 }
 //# sourceMappingURL=context-summary-diagnostics.js.map

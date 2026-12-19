@@ -29,8 +29,8 @@ export function createCodexDispatchAdapter(agenticdocRoot, indexStore, expectedK
             if (!row || row.status !== "active" || row.claimId !== expectedClaimId) {
                 throw new Error("Lightweight dispatch requires an active matching claim");
             }
-            if (row.phase !== "EXECUTE" && !(cardType === "review" && row.phase === "VERIFY")) {
-                throw new Error("Lightweight dispatch requires EXECUTE; lightweight review also supports VERIFY");
+            if (row.phase !== "EXECUTE" && !((cardType === "review" || cardType === "vision") && row.phase === "VERIFY")) {
+                throw new Error("Lightweight dispatch requires EXECUTE; lightweight review/vision also supports VERIFY");
             }
             const keyDir = path.join(fs.realpathSync.native(agenticdocRoot), row.key);
             const mwFile = path.join(keyDir, "mw_lite.md");

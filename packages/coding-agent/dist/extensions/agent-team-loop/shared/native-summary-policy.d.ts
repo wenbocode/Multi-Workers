@@ -1,4 +1,4 @@
-import type { Api, AssistantMessage, Context, Model, SimpleStreamOptions, Usage } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, Context, Model, SimpleStreamOptions, ThinkingLevel, Usage } from "@earendil-works/pi-ai";
 export declare const NATIVE_SUMMARY_POLICY: {
     readonly minimumOutputTokens: 16384;
     readonly maxAttempts: 2;
@@ -8,7 +8,7 @@ export declare const NATIVE_SUMMARY_POLICY: {
 export interface NativeSummaryAttempt {
     attempt: number;
     maxTokens: number;
-    reasoning: "off";
+    reasoning: "off" | ThinkingLevel;
     status: AssistantMessage["stopReason"];
     usage: Pick<Usage, "input" | "output" | "cacheRead" | "cacheWrite"> | null;
     reasoningTokens: number | null;

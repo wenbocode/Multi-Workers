@@ -183,7 +183,25 @@ export function sessionEntryToContextMessages(entry) {
         return [createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp)];
     }
     if (entry.type === "compaction") {
-        return [createCompactionSummaryMessage(entry.summary, entry.tokensBefore, entry.timestamp)];
+        const rawCompaction = entry.details && typeof entry.details === "object"
+            ? entry.details.openaiCompaction
+            : undefined;
+        const openaiCompaction = rawCompaction &&
+            typeof rawCompaction === "object" &&
+            typeof rawCompaction.provider === "string" &&
+            typeof rawCompaction.baseUrl === "string" &&
+            typeof rawCompaction.encryptedContent === "string" &&
+            rawCompaction.encryptedContent.length > 0
+            ? {
+                provider: rawCompaction.provider,
+                baseUrl: rawCompaction.baseUrl,
+                ...(typeof rawCompaction.id === "string"
+                    ? { id: rawCompaction.id }
+                    : {}),
+                encryptedContent: rawCompaction.encryptedContent,
+            }
+            : undefined;
+        return [createCompactionSummaryMessage(entry.summary, entry.tokensBefore, entry.timestamp, openaiCompaction)];
     }
     return [];
 }
@@ -217,7 +235,7 @@ export function buildContextEntries(entries, leafId, byId) {
         if (entry.id === compaction.firstKeptEntryId) {
             foundFirstKept = true;
         }
-        if (foundFirstKept) {
+        if (foundFirstKept && entry.type !== "compaction") {
             contextEntries.push(entry);
         }
     }

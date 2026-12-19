@@ -5,6 +5,7 @@ import { Type } from "typebox";
 import { formatKeyGoalReanchor } from "../shared/key-goal.js";
 import { findMwPy, PYTHON_EXE } from "../shared/mw-runner.js";
 import { agenticdocRoot } from "../shared/paths.js";
+import { parseCardDependsOn } from "./parallel-frontier.js";
 export function requestReplan(project, args) {
     const mw = findMwPy();
     if (!mw)
@@ -28,15 +29,87 @@ export function requestReplan(project, args) {
     }
     return { ok: false, reason: "invalid replan response" };
 }
-export function replanAdmission(project, key, task, card, hash, hasFailure, supersedes) {
+function cardDeclaresDependsOn(keyDir, card) {
+    if (!card || !card.startsWith("tasks/"))
+        return false;
+    try {
+        const text = fs.readFileSync(path.join(keyDir, card), "utf8");
+        return parseCardDependsOn(text).length > 0;
+    }
+    catch {
+        return false;
+    }
+}
+export function validateContextRefsViaPython(project, ownerKey, refs) {
+    if (refs === undefined || refs.length === 0)
+        return { ok: true, refs: [] };
+    const result = requestReplan(project, {
+        operation: "validate-context-refs",
+        key: ownerKey,
+        context_refs: refs,
+    });
+    if (result.ok === true && Array.isArray(result.refs)) {
+        return {
+            ok: true,
+            refs: result.refs.filter((item) => typeof item === "string"),
+        };
+    }
+    return { ok: false, reason: String(result.reason ?? "context-refs-invalid: validation unavailable") };
+}
+export function replanAdmissionWithEnvelope(project, key, task, card, hash, hasFailure, supersedes) {
     const keyDir = path.join(project, ".agenticdoc", key);
     if (!hasFailure &&
+        !cardDeclaresDependsOn(keyDir, card) &&
         !fs.existsSync(path.join(keyDir, "spec.md")) &&
         !fs.existsSync(path.join(keyDir, "scope-review.json")) &&
         !fs.existsSync(path.join(keyDir, "evidence", "replan")))
-        return;
-    const result = requestReplan(project, { operation: "admission", key, task, card, card_hash: hash, supersedes });
-    return result.ok === true ? undefined : String(result.reason ?? "replan admission unavailable");
+        return {};
+    const result = requestReplan(project, {
+        operation: "admission",
+        key,
+        task,
+        card,
+        card_hash: hash,
+        supersedes,
+        include_envelope: true,
+    });
+    if (result.ok !== true) {
+        const reason = String(result.reason ?? "replan admission unavailable");
+        const detail = typeof result.detail === "string" && result.detail.trim() ? result.detail : undefined;
+        return { reason, detail };
+    }
+    const rawEnv = result.envelope;
+    if (typeof rawEnv !== "object" || rawEnv === null)
+        return {};
+    const env = rawEnv;
+    const upstreamRuns = Array.isArray(env.upstream_runs)
+        ? env.upstream_runs.filter((item) => typeof item === "object" &&
+            item !== null &&
+            typeof item.card === "string" &&
+            typeof item.run_id === "string")
+        : [];
+    const replanSourceRun = typeof env.replan_source_run === "string" && env.replan_source_run.trim()
+        ? env.replan_source_run.trim()
+        : undefined;
+    const rawCorrection = env.in_card_correction;
+    const inCardCorrection = typeof rawCorrection === "object" &&
+        rawCorrection !== null &&
+        typeof rawCorrection.attempt === "number" &&
+        typeof rawCorrection.source_task === "string" &&
+        typeof rawCorrection.correction === "string"
+        ? {
+            attempt: rawCorrection.attempt,
+            max_attempts: typeof rawCorrection.max_attempts === "number"
+                ? rawCorrection.max_attempts
+                : 2,
+            source_task: rawCorrection.source_task,
+            correction: rawCorrection.correction,
+        }
+        : undefined;
+    return { envelope: { upstreamRuns, replanSourceRun, ...(inCardCorrection ? { inCardCorrection } : {}) } };
+}
+export function replanAdmission(project, key, task, card, hash, hasFailure, supersedes) {
+    return replanAdmissionWithEnvelope(project, key, task, card, hash, hasFailure, supersedes).reason;
 }
 const unit = Type.Object({
     id: Type.String({ description: "Fresh task card stem under this key" }),
@@ -59,10 +132,11 @@ export function registerReplanTool(pi, project, claim) {
         description: "Replan when remaining work must change, a retry is refused by replan-required, or the user requests replanning. Inspect the specific task and reuse issue/snapshot until source evidence changes. Routine resume and successful completion follow the existing plan. Key inventory defaults to a bounded issues page and counts. Request section/offset only as needed. Preview the proposed change, then apply the frozen plan. " +
             "Apply split, narrow and direct-exec directly as the PM, with acceptance evidence for completed takeover work. A decision_id is optional for these actions. Escalate requires a matching dp-pm-steer decision_id. When preparing a steering decision, use preview.basis_id and omit DP task_key for an unstarted card. For a started card use facts.task. When applying escalations or decision-backed takeovers, first perform the action and pass its executed decision_receipt event_id as action_evidence. Schedule reorders existing independent work. " +
             "For changed historical deadline evidence, use inspect_deadline_recovery with card and exact parent run, review the observed differences, then authorize_deadline_recovery with the same card, parent, snapshot and recovery_reason. Dispatch an approved ordinary successor with its card timeout. A successor that declares a fixed child budget uses a fresh PM stage allocation. " +
-            "Three tiers: L0 normal resume, worker success and existing ready cards follow the current plan without replan_tasks; L1 use plan.action=amend once after a failed/needs-clarification/lost run to correct card text (wrong paths, delivery format) while keeping headers, write face, acceptance command, covers and dependencies unchanged, with parent_worker_run bound to the failed run; the framework freezes a machine amendment record instead of requiring hand-written scope-review approvals. L2 after a second unsuccessful run in the same card family, or for any scope/dependency/authority change, use narrow/split (and a dp-pm-steer decision for escalate); amend then refuses with escalation-required.",
+            "Three tiers: L0 normal resume, worker success and existing ready cards follow the current plan without replan_tasks; L1 (in-card execution loop, when plan assumptions still hold): use operation=authorize_in_card_retry (up to 2 bounded local fix attempts per frozen card, excluding infrastructure retries) with a concise correction note to re-dispatch the SAME frozen card under a fresh task key without creating new cards, or use plan.action=amend once to fix card text typos while keeping headers, write face, acceptance command, covers and dependencies unchanged. L2 (plan revision, only when reality invalidates a plan assumption or L1 retries are exhausted): use narrow/split (and a dp-pm-steer decision for escalate), record invalidated_assumption, and split only vertically by distinct AC/FLOW deliverables (never slice one target horizontally into serial prep->review->runtime cards).",
         parameters: Type.Object({
             operation: Type.Union([
                 Type.Literal("inspect"),
+                Type.Literal("authorize_in_card_retry"),
                 Type.Literal("preview"),
                 Type.Literal("apply"),
                 Type.Literal("inspect_deadline_recovery"),
@@ -77,6 +151,9 @@ export function registerReplanTool(pi, project, claim) {
             limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 50, description: "Inspect page size; default 20" })),
             issue: Type.Optional(Type.String()),
             snapshot: Type.Optional(Type.String()),
+            correction: Type.Optional(Type.String({
+                description: "Concise local defect correction note for authorize_in_card_retry (keeps frozen card scope/write_face/AC unchanged)",
+            })),
             card: Type.Optional(Type.String({ description: "Frozen tasks/<card>.md for deadline recovery" })),
             parent: Type.Optional(Type.String({ description: "Exact timed-out worker run ID for deadline recovery" })),
             recovery_reason: Type.Optional(Type.String({ description: "Why the reviewed historical recovery is valid" })),
@@ -93,6 +170,9 @@ export function registerReplanTool(pi, project, claim) {
                     Type.Literal("schedule"),
                 ]),
                 reason: Type.String(),
+                invalidated_assumption: Type.Optional(Type.String({
+                    description: "Which original plan assumption was invalidated by new facts, motivating this L2 route change",
+                })),
                 retained: Type.Optional(Type.Record(Type.String(), Type.String({
                     description: "Existing tasks/<card>.md owning the ID, or evidence/<file>.md recording its PASS",
                 }))),

@@ -17,7 +17,7 @@ import type { ImageContent, Model, TextContent } from "@earendil-works/pi-ai/com
 import { type BashResult } from "./bash-executor.ts";
 import { type CompactionResult } from "./compaction/index.ts";
 import { type CompactionRequestOptions, type ContextUsage, type ExtensionCommandContextActions, type ExtensionErrorListener, type ExtensionMode, ExtensionRunner, type ExtensionUIContext, type InputSource, type ReplacedSessionContext, type SessionStartEvent, type ShutdownHandler, type ToolDefinition, type ToolInfo } from "./extensions/index.ts";
-import type { CustomMessage } from "./messages.ts";
+import { type CustomMessage } from "./messages.ts";
 import type { ModelRuntime } from "./model-runtime.ts";
 import { type PromptTemplate } from "./prompt-templates.ts";
 import type { ResourceLoader } from "./resource-loader.ts";
@@ -209,6 +209,7 @@ export declare class AgentSession {
     private _compactionAbortController;
     private _autoCompactionAbortController;
     private _overflowRecoveryAttempted;
+    private _compactionUnavailableRecoveryAttempted;
     private _pendingCompactionRequests;
     private _requestedCompactionAbortController;
     private _promptPreparationAbortController;
@@ -492,6 +493,7 @@ export declare class AgentSession {
     /** Queue an explicit native compaction at the next safe request boundary. */
     requestCompaction(options?: CompactionRequestOptions): void;
     private _drainCompactionRequests;
+    private _buildCompactionContextPrefix;
     private _compactNow;
     /**
      * Cancel in-progress compaction (manual or auto).
@@ -503,6 +505,7 @@ export declare class AgentSession {
     abortBranchSummary(): void;
     private _checkCompaction;
     private _runAutoCompaction;
+    private _recoverFromUnavailableOpenAICompaction;
     /**
      * Toggle auto-compaction setting.
      */

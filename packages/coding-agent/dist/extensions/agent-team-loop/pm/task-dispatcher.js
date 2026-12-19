@@ -20,7 +20,7 @@ import { workerOwnerKey } from "../shared/worker-store.js";
 import { workspaceWriteFaceOptions } from "../shared/workspace-write-face.js";
 import { parseWriteFace, writeFacesOverlap, } from "../shared/write-face.js";
 import { PREPARE_PROFILE } from "./prepare-tool.js";
-import { replanAdmission, requestReplan } from "./replan.js";
+import { replanAdmissionWithEnvelope, requestReplan } from "./replan.js";
 import { buildMatterBudgetFromCard, dispatchParentRunRefusal, } from "./runtime-host-adapter.js";
 /** Sentinel opening the legacy (dual/single) profile block — makes
  * re-dispatch idempotent (the block is appended at most once per task.md).
@@ -546,12 +546,13 @@ export async function dispatchTask(entry, store, dispatchOptions = {}) {
             }
             approval = { ...result.approval };
         }
-        const reason = replanAdmission(controlRoot, owner, entry.taskKey, oldCard?.headerPath ?? readTaskHeaderScalar(prior, "card_path") ?? "", oldCard?.sha256 ?? readTaskHeaderScalar(prior, "card_sha256") ?? "", store
+        const admission = replanAdmissionWithEnvelope(controlRoot, owner, entry.taskKey, oldCard?.headerPath ?? readTaskHeaderScalar(prior, "card_path") ?? "", oldCard?.sha256 ?? readTaskHeaderScalar(prior, "card_sha256") ?? "", store
             .readAll()
             .some((row) => workerOwnerKey(row) === owner && ["failed", "lost", "needs-clarification"].includes(row.status)), readTaskHeaderScalar(prior, "supersedes") ?? undefined);
-        if (reason) {
+        if (admission.reason) {
+            const reason = admission.reason;
             const code = reason.startsWith("scope-review:") ? "scope-review" : "replan-required";
-            return { ok: false, code, reason, detail: reason };
+            return { ok: false, code, reason, detail: admission.detail ?? reason };
         }
         const beforePublish = checkStop();
         if (beforePublish)
@@ -572,7 +573,7 @@ export async function dispatchTask(entry, store, dispatchOptions = {}) {
             }
         }
         else {
-            dispatchOptions.publishCard?.();
+            dispatchOptions.publishCard?.(admission.envelope);
         }
         let content = "";
         try {
@@ -586,6 +587,14 @@ export async function dispatchTask(entry, store, dispatchOptions = {}) {
         if (refusal !== null)
             return refusal;
         const taskType = readTaskType(content).type ?? "";
+        if (taskType === "ue-verify" && taskConfig.mode !== "dual") {
+            return {
+                ok: false,
+                code: "resource-limited",
+                reason: "ue-verify-requires-dual",
+                detail: `${entry.taskKey}: type ue-verify requires dual mode (current mode=${taskConfig.mode})`,
+            };
+        }
         const imagesRequired = readTaskHeaderScalar(content, "images") === "yes";
         let vision;
         if (taskType === "vision" && imagesRequired) {

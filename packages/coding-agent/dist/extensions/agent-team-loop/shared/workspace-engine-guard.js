@@ -44,7 +44,7 @@ export function engineCopyBlockReason(config, cwd, command) {
     for (const token of tokens) {
         if (token.operator) {
             copying = false;
-            commandPosition = [";", "|", "||", "&&", "&"].includes(token.text);
+            commandPosition = [";", "|", "||", "&&", "&", "{", "("].includes(token.text);
             continue;
         }
         if (commandPosition) {
