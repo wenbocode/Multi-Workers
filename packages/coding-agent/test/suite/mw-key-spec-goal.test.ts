@@ -82,16 +82,15 @@ it("reads only the goal of the selected workflow when enabled and preserves it a
 	const keyDir = path.join(docRoot, "alpha");
 	const specFile = path.join(keyDir, "spec.md");
 	write(specFile, `# Example\n\n~~~markdown\n${spec("Example goal.")}\n~~~\n\n${spec(goalA)}`.replace(/\n/g, "\r\n"));
-	// Default OFF: no spec-goal.json -> neither system prompt nor re-anchor is injected.
-	expect(isKeySpecGoalEnabled(docRoot, "alpha")).toBe(false);
-	expect(appendKeyGoal("Base", docRoot, "alpha")).toBe("Base");
-	expect(formatKeyGoalReanchor(docRoot, "alpha")).toBe("");
-
-	writeKeySpecGoalEnabled(docRoot, "alpha", true);
+	// Default ON: no spec-goal.json -> system prompt and re-anchor are injected automatically.
 	expect(isKeySpecGoalEnabled(docRoot, "alpha")).toBe(true);
 	const before = appendKeyGoal("Base", docRoot, "alpha");
 	expect(before).toBe(`Base\n\n${marker} (alpha)\n\n${goalA}`);
 	expect(appendKeyGoal(before, docRoot, "alpha")).toBe(before);
+	expect(formatKeyGoalReanchor(docRoot, "alpha")).toContain(goalA);
+
+	writeKeySpecGoalEnabled(docRoot, "alpha", true);
+	expect(isKeySpecGoalEnabled(docRoot, "alpha")).toBe(true);
 
 	fs.mkdirSync(path.join(keyDir, "evidence", "replan"), { recursive: true });
 	fs.renameSync(specFile, path.join(keyDir, "evidence", "replan", "spec.md"));
@@ -120,6 +119,7 @@ it("omits the goal on a legacy, unrelated, disabled, or unbound key", () => {
 	write(path.join(docRoot, "_scratch", "spec.md"), spec(goalA));
 	write(path.join(docRoot, "blank", "spec.md"), spec("<!-- Write a goal. -->"));
 	write(path.join(docRoot, "disabled", "spec.md"), spec(goalA));
+	writeKeySpecGoalEnabled(docRoot, "disabled", false);
 	for (const key of ["legacy", "other", "blank"]) writeKeySpecGoalEnabled(docRoot, key, true);
 	for (const key of ["legacy", "other", "_scratch", "blank", "disabled", "missing", undefined]) {
 		expect(appendKeyGoal("Base", docRoot, key)).toBe("Base");
@@ -208,6 +208,7 @@ it("binds a Worker and its continuation to their owning lite key and preserves t
 	const docRoot = path.join(root, ".agenticdoc");
 	write(path.join(docRoot, "alpha", "spec.md"), spec(goalA));
 	write(path.join(docRoot, "disabled", "spec.md"), spec(goalA));
+	writeKeySpecGoalEnabled(docRoot, "disabled", false);
 	writeKeySpecGoalEnabled(docRoot, "alpha", true);
 	write(
 		path.join(docRoot, "beta", "codex_doc.md"),
@@ -344,6 +345,7 @@ it("appends goal re-anchor as a second text block on replan_tasks inspect/previe
 	const docRoot = path.join(root, ".agenticdoc");
 	write(path.join(docRoot, "alpha", "spec.md"), spec(goalA));
 	write(path.join(docRoot, "disabled", "spec.md"), spec(goalA));
+	writeKeySpecGoalEnabled(docRoot, "disabled", false);
 	writeKeySpecGoalEnabled(docRoot, "alpha", true);
 
 	const tools = new Map<

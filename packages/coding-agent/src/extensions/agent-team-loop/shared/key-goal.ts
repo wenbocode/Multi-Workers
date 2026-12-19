@@ -113,6 +113,7 @@ export function isKeySpecGoalEnabled(docRoot: string, key: string | undefined): 
 	try {
 		const root = fs.realpathSync(docRoot);
 		const expected = path.join(root, key, SPEC_GOAL_CONFIG_FILE);
+		if (!fs.existsSync(expected)) return true;
 		const resolved = fs.realpathSync(expected);
 		if (path.relative(expected, resolved) !== "" || !fs.statSync(resolved).isFile()) return false;
 		const parsed: unknown = JSON.parse(fs.readFileSync(resolved, "utf8").replace(/^\uFEFF/, ""));

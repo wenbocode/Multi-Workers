@@ -23,6 +23,138 @@ const INTERFACE_LINE = /^- (Phase|Claim-Id):/m;
 
 const PHASE_LINE = /^- Phase:\s*(.+?)\s*$/m;
 
+export const PM_STATE_ACTIVE_CONTEXT_HEADING = "Active Context";
+export const PM_STATE_ACTIVE_CONTEXT_MAX_BYTES = 1024;
+export const PM_STATE_SOFT_LIMIT_BYTES = 12 * 1024;
+export const PM_STATE_HARD_LIMIT_BYTES = 16 * 1024;
+
+export interface ActiveContextSlots {
+	raw: string;
+	bytes: number;
+	next: string;
+	open: string;
+	doNotRepeat: string;
+}
+
+/** Extract the optional `## Active Context` 3-slot block from `pm-state.md`. */
+export function extractActiveContextSection(content: string): ActiveContextSlots | undefined {
+	const lines = content
+		.replace(/^\uFEFF/, "")
+		.replace(/\r\n?/g, "\n")
+		.split("\n");
+	let start = -1;
+	let end = lines.length;
+	let fence = "";
+	for (let i = 0; i < lines.length; i++) {
+		const line = lines[i] ?? "";
+		const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+		if (fence) {
+			if (marker?.[0] === fence[0] && marker.length >= fence.length && line.trim() === marker) fence = "";
+			continue;
+		}
+		if (marker) {
+			fence = marker;
+			continue;
+		}
+		const heading = /^ {0,3}(#{1,6})[ \t]+(.+?)\s*#*\s*$/.exec(line);
+		if (!heading) continue;
+		const level = heading[1].length;
+		if (start !== -1 && level <= 2) {
+			end = i;
+			break;
+		}
+		if (
+			start === -1 &&
+			level === 2 &&
+			heading[2].trim().toLowerCase() === PM_STATE_ACTIVE_CONTEXT_HEADING.toLowerCase()
+		) {
+			start = i + 1;
+		}
+	}
+	if (start === -1) return undefined;
+	const raw = lines.slice(start, end).join("\n").trim();
+	const bytes = Buffer.byteLength(raw, "utf8");
+	const slots: Record<"next" | "open" | "doNotRepeat", string[]> = { next: [], open: [], doNotRepeat: [] };
+	let active: "next" | "open" | "doNotRepeat" | undefined;
+	for (const line of raw.split("\n")) {
+		const matched = /^\s*(?:[-*]\s+)?(Next|Open|Do-Not-Repeat)\s*[:：]\s*(.*)$/i.exec(line);
+		if (matched) {
+			const label = matched[1].toLowerCase();
+			active = label === "next" ? "next" : label === "open" ? "open" : "doNotRepeat";
+			const value = matched[2].trim();
+			if (value) slots[active].push(value);
+			continue;
+		}
+		if (active && /^\s+(?:[-*]\s+)?\S/.test(line)) {
+			slots[active].push(line.trim().replace(/^[-*]\s+/, ""));
+		}
+	}
+	return {
+		raw,
+		bytes,
+		next: slots.next.join("; ") || "无",
+		open: slots.open.join("; ") || "无",
+		doNotRepeat: slots.doNotRepeat.join("; ") || "无",
+	};
+}
+
+function simulatePmStateContent(toolName: string, args: unknown, current: string): string | undefined {
+	if (toolName === "write") {
+		const content = (args as { content?: unknown } | undefined)?.content;
+		return typeof content === "string" ? content : undefined;
+	}
+	if (toolName !== "edit") return undefined;
+	const rawArgs = args as { edits?: unknown; oldText?: unknown; newText?: unknown } | undefined;
+	let next = current;
+	if (Array.isArray(rawArgs?.edits)) {
+		for (const item of rawArgs.edits) {
+			const oldText = (item as { oldText?: unknown } | undefined)?.oldText;
+			const newText = (item as { newText?: unknown } | undefined)?.newText;
+			if (typeof oldText !== "string" || typeof newText !== "string") continue;
+			const idx = next.indexOf(oldText);
+			if (idx >= 0) next = next.slice(0, idx) + newText + next.slice(idx + oldText.length);
+		}
+		return next;
+	}
+	if (typeof rawArgs?.oldText === "string" && typeof rawArgs?.newText === "string") {
+		const idx = next.indexOf(rawArgs.oldText);
+		if (idx >= 0) return next.slice(0, idx) + rawArgs.newText + next.slice(idx + rawArgs.oldText.length);
+	}
+	return undefined;
+}
+
+/** Hard size guard for pm-state.md: Active Context <= 1 KiB and total <= 16 KiB unless shrinking. */
+export function pmStateSizeViolation(
+	toolName: string,
+	args: unknown,
+	projectDir: string,
+	agenticdocRoot: string,
+	readFile: (abs: string) => string | undefined = defaultReadFile,
+): string | undefined {
+	const target = pmStateTarget(toolName, args, projectDir, agenticdocRoot);
+	if (!target) return undefined;
+	const current = readFile(target.absPath) ?? "";
+	const next = simulatePmStateContent(toolName, args, current);
+	if (next === undefined) return undefined;
+	const active = extractActiveContextSection(next);
+	if (active && active.bytes > PM_STATE_ACTIVE_CONTEXT_MAX_BYTES) {
+		return (
+			`pm-state.md 的 ## ${PM_STATE_ACTIVE_CONTEXT_HEADING} 必传区为 ${active.bytes} 字节，` +
+			`超过 ${PM_STATE_ACTIVE_CONTEXT_MAX_BYTES} 字节上限（key: ${target.key}）。` +
+			"请精简为 Next / Open / Do-Not-Repeat 三行短句（原位覆盖，不写流水）。"
+		);
+	}
+	const curBytes = Buffer.byteLength(current, "utf8");
+	const nextBytes = Buffer.byteLength(next, "utf8");
+	if (nextBytes > PM_STATE_HARD_LIMIT_BYTES && nextBytes >= curBytes) {
+		return (
+			`pm-state.md 写入后为 ${nextBytes} 字节，超过 ${PM_STATE_HARD_LIMIT_BYTES} 字节（16 KiB）硬上限且未缩小体积（key: ${target.key}）。` +
+			"请原地覆盖精简旧条目，或运行 /mw pm-state compact 归档压缩。"
+		);
+	}
+	return undefined;
+}
+
 /** Phase ladder, matching advance_phase.py's PHASES (upper-case for compare). */
 export const PHASE_ORDER = ["SPEC", "DESIGN", "PLAN", "TASKS", "EXECUTE", "VERIFY", "DONE"] as const;
 
@@ -116,7 +248,9 @@ function defaultReadFile(abs: string): string | undefined {
 export function registerPmStateGuard(pi: ExtensionAPI, projectDir: string, agenticdocRoot: string): void {
 	pi.on("tool_call", (event) => {
 		if (event.toolName !== "write" && event.toolName !== "edit") return undefined;
-		const reason = pmStateInterfaceViolation(event.toolName, event.input, projectDir, agenticdocRoot);
+		const reason =
+			pmStateInterfaceViolation(event.toolName, event.input, projectDir, agenticdocRoot) ??
+			pmStateSizeViolation(event.toolName, event.input, projectDir, agenticdocRoot);
 		return reason ? { block: true, reason } : undefined;
 	});
 }

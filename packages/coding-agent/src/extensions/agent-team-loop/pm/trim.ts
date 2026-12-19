@@ -63,6 +63,10 @@ function compactPmState(project: string, key: string, claim: string, sha: string
 	);
 }
 
+export type TrimStarter = ((args: string, ctx: ExtensionCommandContext) => void) & {
+	isPending: () => boolean;
+};
+
 export function registerTrim(
 	pi: ExtensionAPI,
 	project: string,
@@ -70,7 +74,7 @@ export function registerTrim(
 	index: IndexStore,
 	watchedKey: () => string | undefined,
 	windowClaim: () => string,
-): (args: string, ctx: ExtensionCommandContext) => void {
+): TrimStarter {
 	let pending: TrimRequest | undefined;
 
 	function owner(req: Pick<TrimRequest, "key" | "claim">) {
@@ -240,7 +244,7 @@ export function registerTrim(
 		pending = undefined;
 	});
 
-	return (args, ctx) => {
+	const start = (args: string, ctx: ExtensionCommandContext) => {
 		if (!ctx.isIdle() || pending || (args && !taskName.test(args))) {
 			ctx.ui.notify("请在 PM 窗口空闲时运行 /mw trim [task]。", "warning");
 			return;
@@ -289,4 +293,5 @@ export function registerTrim(
 			ctx.ui.notify(error instanceof Error ? error.message : String(error), "warning");
 		}
 	};
+	return Object.assign(start, { isPending: () => pending !== undefined });
 }

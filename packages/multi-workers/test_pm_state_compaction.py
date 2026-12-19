@@ -157,3 +157,30 @@ def test_pi_parent_claim_applies_with_standard_input(project, case):
     assert report["applied"] and report["claim_id"] == claim and report["status"] == "active"
     assert b"- Claim-Id: " + claim_bytes + b"\r\n" in state.read_bytes()
     assert gzip.decompress((key_dir / report["archive"]).read_bytes()) == original
+
+
+def test_preserves_optional_active_context_and_enforces_1kib_limit(project):
+    root, key_dir = project
+    state = key_dir / "pm-state.md"
+    sha = hashlib.sha256(state.read_bytes()).hexdigest()
+    active_summary = (
+        "## Active Context\n\n"
+        "- Next: Verify T01 output\n"
+        "- Open: Waiting on review\n"
+        "- Do-Not-Repeat: Avoid editing legacy header\n\n"
+        + SUMMARY
+    )
+    (root / "summary.md").write_text(active_summary, encoding="utf-8")
+    applied = run(root, "--apply", sha)
+    assert applied.returncode == 0, applied.stderr
+    compacted = state.read_text(encoding="utf-8")
+    assert "## Active Context" in compacted
+    assert "- Next: Verify T01 output" in compacted
+    assert compacted.index("## Active Context") < compacted.index("## Notes")
+
+    # Active Context exceeding 1024 bytes must be refused.
+    bloated = "## Active Context\n\n- Next: " + ("x" * 1100) + "\n\n" + SUMMARY
+    (root / "summary.md").write_text(bloated, encoding="utf-8")
+    refused = run(root)
+    assert refused.returncode == 2
+    assert "Active Context section exceeds 1024 UTF-8 bytes" in refused.stderr

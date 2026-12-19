@@ -102,6 +102,7 @@ import {
 import { RECOVERY_CONTRACT_HEADING, recoveryContractSection } from "../worker/output-sections.ts";
 import { isSameOrUnder } from "../worker/read-scope.ts";
 import { runPlanModeCommand } from "./plan-mode-command.ts";
+import { buildPmContinuityAnchor } from "./pm-continuity.ts";
 import { type ReplanEnvelopeLineage, registerReplanTool, validateContextRefsViaPython } from "./replan.ts";
 import { registerTrim } from "./trim.ts";
 
@@ -4186,6 +4187,7 @@ export function registerSwitchKeyTool(
 	watch: PmWatchState,
 	refreshWatch: (ctx: ExtensionContext) => void,
 	agenticdocRoot: string,
+	workerStore?: WorkerStore,
 ): void {
 	pi.registerTool({
 		name: "switch_key",
@@ -4245,7 +4247,10 @@ export function registerSwitchKeyTool(
 					: "";
 			// pm-state.md mirror sync failure is visible but non-fatal (D-108).
 			const syncNote = claimSyncWarningText(trimmed, result.claimSync);
-			const goalAnchor = formatKeyGoalReanchor(agenticdocRoot, trimmed);
+			const goalAnchor = workerStore
+				? buildPmContinuityAnchor(agenticdocRoot, trimmed, workerStore, indexStore) ||
+					formatKeyGoalReanchor(agenticdocRoot, trimmed)
+				: formatKeyGoalReanchor(agenticdocRoot, trimmed);
 			return {
 				content: [
 					{
@@ -6587,7 +6592,10 @@ function registerOwnedPmStateCompaction(
 	agenticdocRoot: string,
 	indexStore: IndexStore,
 	watch: PmWatchState,
-): (ctx: ExtensionCommandContext) => void {
+): {
+	start: (ctx: ExtensionContext, options?: { auto?: boolean }) => boolean;
+	isPending: () => boolean;
+} {
 	const toolName = "submit_pm_state_summary";
 	let pending: { id: string; key: string; claim: string; sha: string } | undefined;
 	let sequence = 0;
@@ -6615,10 +6623,11 @@ function registerOwnedPmStateCompaction(
 		if (pending) ctx.ui.notify("PM 状态压缩未完成。可在窗口空闲后重新运行命令。", "warning");
 		pending = undefined;
 	});
-	return (ctx) => {
-		if (!ctx.isIdle() || pending) {
-			ctx.ui.notify("请在当前 pi PM 窗口空闲时运行压缩。", "warning");
-			return;
+	const start = (ctx: ExtensionContext, options?: { auto?: boolean }): boolean => {
+		const auto = options?.auto === true;
+		if (!ctx.isIdle() || (auto && ctx.hasPendingMessages()) || pending) {
+			if (!auto) ctx.ui.notify("请在当前 pi PM 窗口空闲时运行压缩。", "warning");
+			return false;
 		}
 		try {
 			const claim = windowClaimId();
@@ -6636,8 +6645,8 @@ function registerOwnedPmStateCompaction(
 				!PHASE_ORDER.some((phase) => phase === chosen.phase.toUpperCase()) ||
 				rows.filter((row) => normalizeKey(row.key) === normalizeKey(chosen.key)).length !== 1
 			) {
-				ctx.ui.notify("请先在当前窗口选中并认领一个完整 SDD key。", "warning");
-				return;
+				if (!auto) ctx.ui.notify("请先在当前窗口选中并认领一个完整 SDD key。", "warning");
+				return false;
 			}
 			const state = path.join(agenticdocRoot, chosen.key, "pm-state.md");
 			const sha = hashPmState("sha256").update(fs.readFileSync(state)).digest("hex");
@@ -6647,19 +6656,22 @@ function registerOwnedPmStateCompaction(
 			if (!activeTools.includes(toolName)) pi.setActiveTools([...activeTools, toolName]);
 			pi.sendUserMessage(
 				[
-					`压缩当前 key ${chosen.key} 的 PM 接续状态。源文件是 ${JSON.stringify(state)}。`,
+					`${auto ? "[mw auto-compact] pm-state.md 已超软水位，自动压缩" : "压缩"}当前 key ${chosen.key} 的 PM 接续状态。源文件是 ${JSON.stringify(state)}。`,
 					"只读核对当前 Snapshot、在途任务、最新计划与必要证据。按需分段读原文件，历史全文由工具归档。",
-					"生成 UTF-8 Markdown，最多 8 KiB。依次用四个二级标题 Notes、Task Status、Decisions、Evidence Ledger，每节至少一条。",
+					"生成 UTF-8 Markdown，最多 8 KiB。可选前置二级标题 Active Context（≤ 1 KiB，仅含 Next / Open / Do-Not-Repeat 三项短句），随后依次用四个二级标题 Notes、Task Status、Decisions、Evidence Ledger，每节至少一条。",
 					"保留当前目标、阻塞、下一步、在途任务、有效决定和证据引用，区分自验、独立复核与待验证。正文不要加机器字段、PASS 标记或外层代码围栏。",
 					`生成后直接调用 ${toolName}，request 传 ${JSON.stringify(id)}，summary 传 Markdown 正文。`,
 					"由工具归档并替换原文。不要自行改文件、切换或释放认领。根据工具结果报告压缩大小和归档路径。",
 				].join("\n"),
 			);
+			return true;
 		} catch (error) {
 			pending = undefined;
-			ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+			if (!auto) ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+			return false;
 		}
 	};
+	return { start, isPending: () => pending !== undefined };
 }
 
 /** `--module` value from split argv, for the UE-frame generation handoff. */
@@ -6679,13 +6691,18 @@ export function registerMwCommands(
 	agenticdocRoot: string,
 	issueDeps?: IssueWireDeps,
 	indexStore?: IndexStore,
-): void {
-	const startPmStateCompaction = indexStore
+): {
+	triggerPmStateCompaction?: (ctx: ExtensionContext, options?: { auto?: boolean }) => boolean;
+	hasPendingPmStateCompaction: () => boolean;
+	hasPendingTrim: () => boolean;
+} {
+	const pmStateCompaction = indexStore
 		? registerOwnedPmStateCompaction(pi, projectDir, agenticdocRoot, indexStore, watch)
 		: undefined;
 	const startTrim = indexStore
 		? registerTrim(pi, projectDir, agenticdocRoot, indexStore, () => watch.key, windowClaimId)
 		: undefined;
+	const startPmStateCompaction = pmStateCompaction?.start;
 	pi.registerCommand("mw", {
 		description: MW_COMMAND_DESCRIPTION,
 		handler: async (_args: string, ctx: ExtensionCommandContext) => {
@@ -7065,4 +7082,9 @@ export function registerMwCommands(
 			);
 		},
 	});
+	return {
+		triggerPmStateCompaction: startPmStateCompaction,
+		hasPendingPmStateCompaction: () => pmStateCompaction?.isPending() ?? false,
+		hasPendingTrim: () => startTrim?.isPending() ?? false,
+	};
 }

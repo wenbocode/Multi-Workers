@@ -21,6 +21,8 @@ from mw_common import acquire_lock, release_lock
 
 SUMMARY_LIMIT = 8 * 1024
 STATE_LIMIT = 16 * 1024
+ACTIVE_CONTEXT_LIMIT = 1024
+ACTIVE_CONTEXT_SECTION = "Active Context"
 SECTIONS = ("Notes", "Task Status", "Decisions", "Evidence Ledger")
 FIELDS = re.compile(rb"^- (Key|Phase|Claim-Id|Updated|Completed|PM mode):[^\n]*(?:\n|$)")
 PASS_ENTRY = re.compile(rb"^[ \t]*- PASS(?:\b|\xef\xbc\x9a)[^\n]*(?:\n|$)")
@@ -53,13 +55,16 @@ def validate_summary(text: str) -> bytes:
     if len(summary) > SUMMARY_LIMIT:
         raise ValueError(f"Summary exceeds {SUMMARY_LIMIT} UTF-8 bytes")
     headings = list(re.finditer(rb"^## ([^\n]+)\n", summary, re.MULTILINE))
-    if not headings or headings[0].start() or tuple(
-        match[1].decode() for match in headings
-    ) != SECTIONS:
+    names = tuple(match[1].decode() for match in headings)
+    valid_orders = (SECTIONS, (ACTIVE_CONTEXT_SECTION, *SECTIONS))
+    if not headings or headings[0].start() or names not in valid_orders:
         raise ValueError(f"Summary must contain these level-two headings in order: {', '.join(SECTIONS)}")
     for heading, end in zip(headings, [next_heading.start() for next_heading in headings[1:]] + [len(summary)]):
-        if not summary[heading.end():end].strip():
+        body = summary[heading.end():end].strip()
+        if not body:
             raise ValueError(f"Summary section {heading[1].decode()!r} is empty")
+        if heading[1].decode() == ACTIVE_CONTEXT_SECTION and len(body) > ACTIVE_CONTEXT_LIMIT:
+            raise ValueError(f"Active Context section exceeds {ACTIVE_CONTEXT_LIMIT} UTF-8 bytes")
     if any(FIELDS.match(line) or PASS_ENTRY.match(line) for line in summary.split(b"\n")):
         raise ValueError("The summary cannot supply machine fields or PASS entries")
     return summary

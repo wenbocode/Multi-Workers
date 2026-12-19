@@ -151,7 +151,7 @@ async function compose(pi: ExtensionAPI): Promise<AgentTeamLoopComposition> {
 			runtimeHost: host.adapterHooks(),
 			pmLiveSwitch: true,
 		});
-		pmActivate(pi, projectDir, host, submitHandle);
+		pmActivate(pi, projectDir, host, submitHandle, { progressiveDisclosure: true });
 		registerGoalCommand(pi, projectDir);
 		registerSpecGoalCommand(pi, projectDir);
 		// PM branch: the SAME entry, with the structural `pm` role. The PM is the

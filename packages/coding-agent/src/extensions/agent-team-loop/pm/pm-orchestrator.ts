@@ -20,6 +20,7 @@ import {
 	typeExtrasMissing,
 } from "../shared/dispatch-card.ts";
 import { registerMainWindowModel } from "../shared/dispatch-models.ts";
+import { buildWorkerFactPack } from "../shared/fact-pack.ts";
 import { acquireLock } from "../shared/file-lock.ts";
 import { formatHeartbeatAge, readTaskProgress } from "../shared/heartbeat.ts";
 import {
@@ -45,7 +46,7 @@ import { readLastProductSectionBody } from "../shared/output-sections.ts";
 import { agenticdocRoot as resolveAgenticdocRoot, SCRATCH_WORKERS_KEY } from "../shared/paths.ts";
 import { dispatchDocGaps, readPhaseDocs } from "../shared/phase-docs.ts";
 import { syncPmStateClaimId } from "../shared/pm-state-claim.ts";
-import { registerPmStateGuard } from "../shared/pm-state-guard.ts";
+import { PM_STATE_SOFT_LIMIT_BYTES, registerPmStateGuard } from "../shared/pm-state-guard.ts";
 import { type RollingBudgetSnapshot, readRollingBudget } from "../shared/rolling-budget.ts";
 import { registerRunDetachedTool } from "../shared/run-detached.ts";
 import {
@@ -90,6 +91,8 @@ import { PM_GATE_ROUTING_RULE } from "./gate-route.ts";
 import { isGoalEstablished, readGoal } from "./goal-reader.ts";
 import type { CurrentOfferCertificateScope, SubmitDecisionHostHandle, SubmitOfferMetadata } from "./host-submit.ts";
 import { runOfflineSignoff } from "./offline-signoff.ts";
+import { buildPmContinuityAnchor } from "./pm-continuity.ts";
+import { registerPmToolDisclosure } from "./pm-tool-disclosure.ts";
 import { formatRollingPlanSection, ROLLING_PLAN_PROTOCOL_MARKER, registerRollingGuard } from "./rolling-guard.ts";
 import {
 	type ProductionRuntimeHost,
@@ -2362,7 +2365,17 @@ export function startWorkerPollLoop(
 					(goalAnchor ? `\n\n${goalAnchor}` : "");
 				const body = readOutputBody(taskDir);
 				if (body) {
-					deliverWorkerResult(pi, `${header}:\n\n${body}\n\n${continuation}`);
+					const factPack = buildWorkerFactPack({
+						projectDir: path.dirname(agenticdocRoot),
+						agenticdocRoot,
+						key: watch.key,
+						taskKey: entry.taskKey,
+						taskDir,
+						status: entry.status,
+					});
+					const useCompactOnly = factPack.summary.complete || Buffer.byteLength(body, "utf8") > 1200;
+					const renderedBody = useCompactOnly ? factPack.text : `${body}\n\n${factPack.text}`;
+					deliverWorkerResult(pi, `${header}:\n\n${renderedBody}\n\n${continuation}`);
 				} else {
 					// Terminal but no output.md summary — never stay silent. Prefer the
 					// launcher's exact spawn-failure reason (e.g. missing credential) over
@@ -3522,11 +3535,16 @@ export function registerPmGateFollowup(
 	});
 }
 
+export interface PmActivateOptions {
+	progressiveDisclosure?: boolean;
+}
+
 export function pmActivate(
 	pi: ExtensionAPI,
 	projectDir = process.cwd(),
 	host?: ProductionRuntimeHost,
 	submitHandle?: SubmitDecisionHostHandle,
+	options?: PmActivateOptions,
 ): void {
 	const agenticdocRoot = resolveAgenticdocRoot(projectDir);
 	const workerStore = new WorkerStore(agenticdocRoot);
@@ -3556,7 +3574,16 @@ export function pmActivate(
 	// Register commands and tools during loading (safe — not action methods)
 	registerPmKeyCommands(pi, indexStore, watch, refreshWatch, agenticdocRoot);
 	registerPmSaveCommand(pi, indexStore, workerStore, watch, agenticdocRoot);
-	registerMwCommands(pi, projectDir, workerStore, ackStore, watch, agenticdocRoot, undefined, indexStore);
+	const mwCommands = registerMwCommands(
+		pi,
+		projectDir,
+		workerStore,
+		ackStore,
+		watch,
+		agenticdocRoot,
+		undefined,
+		indexStore,
+	);
 	registerMwTools(pi, projectDir);
 	registerAdvancePhaseTool(pi, projectDir, indexStore);
 	registerWorkerTools(
@@ -3573,7 +3600,7 @@ export function pmActivate(
 		host,
 	);
 	registerPmGateFollowup(pi, projectDir, workerStore, watch, undefined, { submitHandle, host });
-	registerSwitchKeyTool(pi, indexStore, watch, refreshWatch, agenticdocRoot);
+	registerSwitchKeyTool(pi, indexStore, watch, refreshWatch, agenticdocRoot, workerStore);
 	registerWorkerCommands(pi, workerStore, indexStore, agenticdocRoot, watch, projectDir);
 	// RAG tool surface (D-002): registration is structural — an empty enabled
 	// set registers nothing and probes nothing. A broken config must not take
@@ -3611,6 +3638,15 @@ export function pmActivate(
 		workerStore,
 		getWatchKey: () => watch.key,
 	});
+	if (options?.progressiveDisclosure) {
+		registerPmToolDisclosure(pi, {
+			agenticdocRoot,
+			workerStore,
+			getActiveKey: () => (watch.key ? claimedPmKey(projectDir, watch.key) : undefined),
+			hasPendingTrim: mwCommands.hasPendingTrim,
+			hasPendingPmStateCompaction: mwCommands.hasPendingPmStateCompaction,
+		});
+	}
 
 	let pendingCompactReanchor = false;
 	pi.on("session_compact", () => {
@@ -3628,7 +3664,9 @@ export function pmActivate(
 		let message: { customType: string; content: string; display: boolean } | undefined;
 		if (pendingCompactReanchor) {
 			pendingCompactReanchor = false;
-			const anchor = formatKeyGoalReanchor(agenticdocRoot, key);
+			const anchor =
+				buildPmContinuityAnchor(agenticdocRoot, key, workerStore, indexStore) ||
+				formatKeyGoalReanchor(agenticdocRoot, key);
 			if (anchor) {
 				message = { customType: GOAL_REANCHOR_ENTRY_TYPE, content: anchor, display: false };
 			}
@@ -3742,10 +3780,30 @@ export function pmActivate(
 	});
 	// Evidence-review notices fire once per (key, phase) per session.
 	const evidenceReviewNotified = new Set<string>();
+	let pendingAutoCompactKey: string | undefined;
+	let lastAutoCompactedSha: string | undefined;
 	pi.on("tool_execution_end", (event, ctx) => {
 		const pending = pendingToolArgs.get(event.toolCallId);
 		pendingToolArgs.delete(event.toolCallId);
 		if (!pending || event.isError) return;
+		const writtenPath = (pending.args as { path?: unknown } | undefined)?.path;
+		if (typeof writtenPath === "string" && writtenPath) {
+			const abs = path.resolve(projectDir, writtenPath);
+			const rel = path.relative(path.resolve(agenticdocRoot), abs);
+			const parts = rel.split(path.sep);
+			if (!rel.startsWith("..") && !path.isAbsolute(rel) && parts.length === 2 && parts[1] === "pm-state.md") {
+				const writtenKey = parts[0];
+				if (writtenKey && !writtenKey.startsWith("_") && !writtenKey.startsWith(".")) {
+					try {
+						if (fs.statSync(abs).size > PM_STATE_SOFT_LIMIT_BYTES) {
+							pendingAutoCompactKey = writtenKey;
+						}
+					} catch {
+						// File may have been moved or removed concurrently.
+					}
+				}
+			}
+		}
 		const target = docWriteTarget(pending.toolName, pending.args, projectDir, agenticdocRoot);
 		if (target) {
 			autoTakeOverFromDoc(pi, indexStore, watch, refreshWatch, target.key, target.doc, agenticdocRoot, ctx).catch(
@@ -3775,6 +3833,26 @@ export function pmActivate(
 		}
 	});
 
+	pi.on("agent_settled", (_event, ctx) => {
+		const candidate = pendingAutoCompactKey;
+		if (!candidate) return;
+		pendingAutoCompactKey = undefined;
+		const activeKey = watch.key ? claimedPmKey(projectDir, watch.key) : undefined;
+		if (!activeKey || activeKey !== candidate) return;
+		const statePath = path.join(agenticdocRoot, activeKey, "pm-state.md");
+		try {
+			const bytes = fs.readFileSync(statePath);
+			if (bytes.length <= PM_STATE_SOFT_LIMIT_BYTES) return;
+			const sha = createHash("sha256").update(bytes).digest("hex");
+			if (sha === lastAutoCompactedSha) return;
+			if (mwCommands.triggerPmStateCompaction?.(ctx, { auto: true })) {
+				lastAutoCompactedSha = sha;
+			}
+		} catch {
+			// Best-effort auto-compaction trigger.
+		}
+	});
+
 	// Defer action method calls to after runner.initialize() (session_start fires post-init)
 	pi.on("session_start", async (_event, ctx) => {
 		if (host !== undefined && submitHandle?.runtimeHost !== host)
@@ -3789,6 +3867,7 @@ export function pmActivate(
 		autoStartMonitor(ctx, projectDir);
 		// Resume the watched key this session had before restart/resume.
 		await restoreWatch(pi, watch, indexStore, workerStore, ackStore, agenticdocRoot, ctx);
+		if (watch.key) pendingCompactReanchor = true;
 		// Auto-init project if it hasn't been initialized yet. Gate on .agenticdoc
 		// (the project marker mw init creates), NOT on a project-local bundle copy:
 		// the extension is now installed GLOBALLY (mw setup), so no project-local

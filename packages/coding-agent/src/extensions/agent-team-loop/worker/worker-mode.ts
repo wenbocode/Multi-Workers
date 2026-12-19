@@ -74,6 +74,7 @@ import {
 } from "../shared/deliverable-evidence.ts";
 import { type Claim, claimBudgetCaps, DISPATCH_TYPE_VOCABULARY, parseClaimsBlock } from "../shared/dispatch-card.ts";
 import { roleForTaskType } from "../shared/dispatch-models.ts";
+import { WORKER_SUMMARY_HEAD_GUIDANCE, WORKER_SUMMARY_HEAD_MARKER } from "../shared/fact-pack.ts";
 import { openFixedAllocation } from "../shared/fixed-child-budget.ts";
 import { formatHeartbeatAge, HEARTBEAT_INTERVAL_MS } from "../shared/heartbeat.ts";
 import { IndexStore, normalizeKey } from "../shared/index-store.ts";
@@ -4012,7 +4013,12 @@ export async function workerModeActivate(pi: ExtensionAPI, options?: WorkerModeO
 
 	pi.on("before_agent_start", (event) => {
 		const base = event?.systemPrompt ?? "";
-		const systemPrompt = appendKeyGoal(base, meta.trueAgenticdocRoot, runState.owner_key);
+		const withGoal = appendKeyGoal(base, meta.trueAgenticdocRoot, runState.owner_key);
+		const systemPrompt = withGoal.includes(WORKER_SUMMARY_HEAD_MARKER)
+			? withGoal
+			: withGoal
+				? `${withGoal}\n\n${WORKER_SUMMARY_HEAD_GUIDANCE}`
+				: WORKER_SUMMARY_HEAD_GUIDANCE;
 		if (systemPrompt !== base) return { systemPrompt };
 	});
 

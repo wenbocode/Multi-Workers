@@ -85,8 +85,8 @@ it("uses the current model once and writes the edited and confirmed goal into a 
 		),
 	).toBe(specification);
 	expect(readKeyGoal(docs, "alpha")).toBe(goal);
-	expect(isKeySpecGoalEnabled(docs, "alpha")).toBe(false);
-	expect(appendKeyGoal("", docs, "alpha")).toBe("");
+	expect(isKeySpecGoalEnabled(docs, "alpha")).toBe(true);
+	expect(appendKeyGoal("", docs, "alpha")).toBe(`## [mw] Current key goal (alpha)\n\n${goal}`);
 	await harness.session.prompt("/mw-spec-goal");
 	expect(generate).toHaveBeenCalledTimes(1);
 	expect(editor).toHaveBeenCalledTimes(1);
@@ -115,9 +115,9 @@ it.each(["saved", "missing", "unowned"])("shows the %s goal without drafting or 
 	);
 	await harness.session.prompt("/mw-spec-goal show");
 	if (state === "saved") {
-		expect(notify).toHaveBeenCalledWith(`## [mw] Current key goal (alpha) [已关闭]\n\n${goal}`, "info");
+		expect(notify).toHaveBeenCalledWith(`## [mw] Current key goal (alpha) [已开启]\n\n${goal}`, "info");
 	} else if (state === "missing") {
-		expect(notify).toHaveBeenCalledWith("alpha 尚未填写 spec_goal（开关：已关闭）。", "warning");
+		expect(notify).toHaveBeenCalledWith("alpha 尚未填写 spec_goal（开关：已开启）。", "warning");
 	} else {
 		expect(notify).toHaveBeenCalledWith("请先在本窗口认领一个进行中的 SDD key。", "error");
 	}
@@ -184,25 +184,25 @@ it("toggles per-key spec_goal on and off via /mw-spec-goal on|off without touchi
 	const { file, docs, harness, notify, generate } = await setup(saved);
 	const toggleFile = path.join(docs, "alpha", SPEC_GOAL_CONFIG_FILE);
 
-	expect(isKeySpecGoalEnabled(docs, "alpha")).toBe(false);
-	expect(appendKeyGoal("", docs, "alpha")).toBe("");
-	expect(formatKeyGoalReanchor(docs, "alpha")).toBe("");
-
-	await harness.session.prompt("/mw-spec-goal on");
-	expect(generate).not.toHaveBeenCalled();
 	expect(isKeySpecGoalEnabled(docs, "alpha")).toBe(true);
-	expect(JSON.parse(fs.readFileSync(toggleFile, "utf8"))).toEqual({ enabled: true });
 	expect(appendKeyGoal("", docs, "alpha")).toBe(`## [mw] Current key goal (alpha)\n\n${goal}`);
 	expect(formatKeyGoalReanchor(docs, "alpha")).toContain(goal);
 
-	await harness.session.prompt("/mw-spec-goal show");
-	expect(notify).toHaveBeenLastCalledWith(`## [mw] Current key goal (alpha) [已开启]\n\n${goal}`, "info");
-
 	await harness.session.prompt("/mw-spec-goal off");
+	expect(generate).not.toHaveBeenCalled();
 	expect(isKeySpecGoalEnabled(docs, "alpha")).toBe(false);
 	expect(JSON.parse(fs.readFileSync(toggleFile, "utf8"))).toEqual({ enabled: false });
 	expect(appendKeyGoal("", docs, "alpha")).toBe("");
 	expect(formatKeyGoalReanchor(docs, "alpha")).toBe("");
+
+	await harness.session.prompt("/mw-spec-goal show");
+	expect(notify).toHaveBeenLastCalledWith(`## [mw] Current key goal (alpha) [已关闭]\n\n${goal}`, "info");
+
+	await harness.session.prompt("/mw-spec-goal on");
+	expect(isKeySpecGoalEnabled(docs, "alpha")).toBe(true);
+	expect(JSON.parse(fs.readFileSync(toggleFile, "utf8"))).toEqual({ enabled: true });
+	expect(appendKeyGoal("", docs, "alpha")).toBe(`## [mw] Current key goal (alpha)\n\n${goal}`);
+	expect(formatKeyGoalReanchor(docs, "alpha")).toContain(goal);
 	expect(fs.readFileSync(file, "utf8")).toBe(saved);
 });
 

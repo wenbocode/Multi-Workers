@@ -60,6 +60,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).parent))
 
 import mw_common
 import decision_prepare
+import dev_summary
 import replan_tasks
 import scope_review
 import review_observation
@@ -2488,6 +2489,7 @@ def _reconcile_orphans(
         try:
             _update_status(project_dir, key, status)
             replan_tasks.collect_terminal(project_dir, entry, status)
+            dev_summary.collect_terminal_best_effort(project_dir, entry)
         except Exception as exc:  # noqa: BLE001 — never kill the poll loop
             print(
                 f"[launcher] reconcile status update failed for {key!r}: {exc}",
@@ -2750,6 +2752,7 @@ def _poll_once(
         _update_status(project_dir, key, status)
         if entry is not None:
             replan_tasks.collect_terminal(project_dir, entry, status)
+            dev_summary.collect_terminal_best_effort(project_dir, entry)
         # Drain queue now a slot is free
         if pending_queue:
             next_entry = pending_queue.pop(0)
